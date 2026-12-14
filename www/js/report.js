@@ -1255,7 +1255,7 @@
           x2: x.toFixed(1),
           y2: (pad.top + graphH).toFixed(1),
           stroke: marker.definition.color,
-          "stroke-opacity": "0.9",
+          "stroke-opacity": "0.8",
           "stroke-width": "1",
           "vector-effect": "non-scaling-stroke",
           "pointer-events": "none",
@@ -5852,9 +5852,9 @@
     const reportEventDefs = [
       {code: 7, key: "CSR", label: "CSR", color: "#2563eb"},
       {code: 3, key: "CA", label: "Central Apnea", color: "#d946ef"},
-      {code: 4, key: "OA", label: "Obstructive Apnea", color: "#22d3ee"},
-      {code: 5, key: "UA", label: "Apnea", color: "#a78bfa"},
-      {code: 2, key: "H", label: "Hypopnea", color: "#fb923c"},
+      {code: 4, key: "OA", label: "Obstructive Apnea", color: "#75adff"},
+      {code: 5, key: "UA", label: "Apnea", color: "#ffafbc"},
+      {code: 2, key: "H", label: "Hypopnea", color: "#b4e864"},
       {code: 6, key: "Ar", label: "Arousal", color: "#cbd5e1"},
     ];
     const reportEventCountFields = [
