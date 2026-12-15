@@ -194,11 +194,10 @@ LineOutputPumpResult TcpBridge::pump_service_output(size_t idx) {
     if (!slot.output) return result;
 
     const size_t remaining = slot.output->size() - slot.output_pos;
-    const size_t chunk = std::min<size_t>(remaining, AC_TCP_WRITE_CHUNK);
     const uint8_t *data = slot.output->data() + slot.output_pos;
 
     result.written = write_line_nonblocking(clients_[idx], idx, "SERVICE", data,
-                                            chunk, result.fatal_error);
+                                            remaining, result.fatal_error);
     if (result.fatal_error || result.written == 0) return result;
 
     slot.output_pos += result.written;
