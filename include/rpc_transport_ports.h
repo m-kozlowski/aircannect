@@ -72,7 +72,8 @@ public:
     virtual ~RpcPassthroughPort() = default;
 
     virtual bool submit_raw_payload(const std::string &payload,
-                                    RpcSource source) = 0;
+                                    RpcSource source,
+                                    size_t client = 0) = 0;
     virtual bool send_request(const std::string &method,
                               const std::string &params_json,
                               RpcSource source,

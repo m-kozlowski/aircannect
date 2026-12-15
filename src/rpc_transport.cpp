@@ -109,7 +109,9 @@ void RpcTransport::process_link_events(size_t budget) {
     }
 }
 
-bool RpcTransport::submit_raw_payload(const std::string &payload, RpcSource source) {
+bool RpcTransport::submit_raw_payload(const std::string &payload,
+                                      RpcSource source,
+                                      size_t client) {
     if (as11_unavailable_) {
         if (interactive_source(source)) {
             push_text_event(RpcEventKind::Info,
@@ -156,7 +158,8 @@ bool RpcTransport::submit_raw_payload(const std::string &payload, RpcSource sour
             remember_raw_passthrough(request["id"].as<uint32_t>(), source, now_ms);
         }
         if (raw_request_observer_) {
-            raw_request_observer_(raw_request_context_, request, source, now_ms);
+            raw_request_observer_(raw_request_context_, request, source,
+                                  client, now_ms);
         }
     }
     return true;

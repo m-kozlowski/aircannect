@@ -8,7 +8,6 @@
 #include <stdio.h>
 #include <string.h>
 
-#include <ArduinoJson.h>
 #include <mbedtls/md.h>
 
 #include "as11_device_service.h"
@@ -49,14 +48,6 @@ bool valid_sha256(String value) {
     value.trim();
     if (!value.length()) return true;
     return sha256_text_valid(value.c_str());
-}
-
-bool json_result_true(RpcPayloadView json) {
-    JsonDocument doc;
-    const DeserializationError error = deserializeJson(
-        doc, json.data() ? json.data() : "", json.size());
-    return !error && doc["result"].is<bool>() &&
-           doc["result"].as<bool>();
 }
 
 String sha_to_hex(const uint8_t hash[32]) {
@@ -211,6 +202,8 @@ bool ResmedOtaManager::begin(RpcRequestPort &rpc,
 }
 
 void ResmedOtaManager::poll(bool fgbl_service_reported) {
+    passthrough_.poll(millis());
+
     ScopedLock lock(*this, 0);
     if (!lock || !cold_ || !rpc_) return;
 
@@ -826,6 +819,8 @@ bool ResmedOtaManager::active() const {
 }
 
 bool ResmedOtaManager::transport_active() const {
+    if (passthrough_.active()) return true;
+
     ScopedLock lock(*this, 50);
     if (!lock) return true;
     if (!cold_) return false;
@@ -876,21 +871,7 @@ bool ResmedOtaManager::queue_request(const char *method,
                                      bool probe_method) {
     if (!rpc_ || !method || rpc_ticket_.valid()) return false;
 
-    WaitingFor waiting = WaitingFor::None;
-    if (probe_method && !strcmp(method, "ApplyUpgrade")) {
-        waiting = WaitingFor::ProbePlain;
-    } else if (probe_method && !strcmp(method, "ApplyAuthenticatedUpgrade")) {
-        waiting = WaitingFor::ProbeAuthenticated;
-    } else if (!strcmp(method, "InitiateUpgrade")) {
-        waiting = WaitingFor::Initiate;
-    } else if (!strcmp(method, "UpgradeDataBlock")) {
-        waiting = WaitingFor::Block;
-    } else if (!strcmp(method, "CheckUpgradeFile")) {
-        waiting = WaitingFor::Check;
-    } else if (!strcmp(method, "ApplyUpgrade") ||
-               !strcmp(method, "ApplyAuthenticatedUpgrade")) {
-        waiting = WaitingFor::Apply;
-    }
+    const WaitingFor waiting = resmed_ota_request(method, probe_method);
     if (waiting == WaitingFor::None) return false;
 
     rpc_generation_++;
@@ -992,7 +973,7 @@ void ResmedOtaManager::handle_response(RpcPayloadView payload) {
         }
 
         case WaitingFor::Block:
-            if (!json_result_true(payload)) {
+            if (!resmed_ota_result_true(payload)) {
                 set_error("block_rejected");
                 return;
             }
@@ -1000,7 +981,7 @@ void ResmedOtaManager::handle_response(RpcPayloadView payload) {
             break;
 
         case WaitingFor::Check:
-            if (!json_result_true(payload)) {
+            if (!resmed_ota_result_true(payload)) {
                 set_error("check_rejected");
                 return;
             }

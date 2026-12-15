@@ -547,7 +547,7 @@ bool TcpBridge::accept_rpc_byte(size_t idx, uint8_t value,
         Log::log_payload(CAT_TCP, LOG_DEBUG, prefix, payload);
     }
 
-    if (!rpc.submit_raw_payload(payload, RpcSource::Tcp)) {
+    if (!rpc.submit_raw_payload(payload, RpcSource::Tcp, idx)) {
         Log::logf(CAT_TCP, LOG_WARN,
                   "[CLIENT %u] RPC transport rejected payload\n",
                   static_cast<unsigned>(idx));
@@ -571,6 +571,10 @@ void TcpBridge::poll_service_idle(uint32_t now_ms) {
 
 void TcpBridge::disconnect_slot(size_t idx) {
     if (idx >= AC_MAX_TCP_CLIENTS) return;
+
+    if (protocols_[idx] == TcpBridgeClientProtocol::Rpc && rpc_disconnected_) {
+        rpc_disconnected_(idx);
+    }
 
     if (modem_owner_ == idx) {
         (void)can_.set_modem_observer(nullptr, nullptr);

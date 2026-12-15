@@ -11,6 +11,7 @@
 #include "board.h"
 #include "operation_outcome.h"
 #include "resmed_firmware_preparer.h"
+#include "resmed_ota_rpc.h"
 #include "rpc_request_port.h"
 
 namespace aircannect {
@@ -125,6 +126,7 @@ public:
     void abort(const char *reason);
     bool reset_terminal_state();
 
+    ResmedOtaPassthrough &passthrough() { return passthrough_; }
     bool active() const;
     bool transport_active() const;
     bool storage_upload_active() const;
@@ -143,15 +145,7 @@ private:
         bool locked_ = false;
     };
 
-    enum class WaitingFor {
-        None,
-        ProbePlain,
-        ProbeAuthenticated,
-        Initiate,
-        Block,
-        Check,
-        Apply,
-    };
+    using WaitingFor = ResmedOtaRequest;
 
     enum class ServiceWaitingFor : uint8_t {
         None,
@@ -274,6 +268,7 @@ private:
     bool fgbl_service_reported_ = false;
 
     // RPC protocol
+    ResmedOtaPassthrough passthrough_;
     WaitingFor waiting_for_ = WaitingFor::None;
     OperationTicket rpc_ticket_;
     uint32_t rpc_generation_ = 0;

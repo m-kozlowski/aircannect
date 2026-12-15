@@ -620,11 +620,13 @@ static bool history_transfer_active(void *context) {
 static void route_tcp_raw_request(void *context,
                                   JsonVariantConst request,
                                   RpcSource source,
+                                  size_t client,
                                   uint32_t now_ms) {
     StreamBroker *stream = static_cast<StreamBroker *>(context);
     if (!stream || source != RpcSource::Tcp) return;
 
     stream->observe_external_request(request, now_ms);
+    resmed_ota_manager.passthrough().observe_request(client, request, now_ms);
 }
 
 static void route_as11_service_frame(void *context,
@@ -643,6 +645,7 @@ static void sync_rpc_transport_generation(uint32_t now_ms) {
 
     event_broker.transport_reset(rpc_transport, now_ms);
     stream_broker.transport_reset(rpc_transport, now_ms);
+    resmed_ota_manager.passthrough().reset();
     as11_device_service.refresh_warmup_state(now_ms);
     rpc_transport_generation_seen = generation;
 }
@@ -1156,8 +1159,10 @@ static void drain_rpc_events() {
 
         if (event.kind == RpcEventKind::RpcResponse &&
             event.source == RpcSource::Tcp && event.payload) {
-            stream_broker.observe_external_response(
-                rpc_payload_view(event.payload), millis());
+            const auto payload = rpc_payload_view(event.payload);
+            const uint32_t now_ms = millis();
+            stream_broker.observe_external_response(payload, now_ms);
+            resmed_ota_manager.passthrough().observe_response(event.id, payload, now_ms);
         }
 
         // Framing failures already reach Serial and persistent sinks through
@@ -1592,6 +1597,9 @@ void setup() {
         route_as11_service_frame, &as11_service_manager);
     rpc_transport.set_raw_request_observer(route_tcp_raw_request,
                                             &stream_broker);
+    tcp_bridge.set_rpc_disconnect_observer([](size_t client) {
+        resmed_ota_manager.passthrough().disconnect(client);
+    });
     rpc_transport_generation_seen = rpc_transport.transport_generation();
 
     live_chart_service.begin(stream_broker, as11_device_service.state(),

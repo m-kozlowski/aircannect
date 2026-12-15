@@ -19,6 +19,7 @@ namespace aircannect {
 using RpcRawRequestObserver = void (*)(void *context,
                                       JsonVariantConst request,
                                       RpcSource source,
+                                      size_t client,
                                       uint32_t now_ms);
 using RpcNotificationObserver = void (*)(void *context,
                                          RpcPayloadView payload,
@@ -40,7 +41,8 @@ public:
 
     // RPC submission
     bool submit_raw_payload(const std::string &payload,
-                            RpcSource source) override;
+                            RpcSource source,
+                            size_t client = 0) override;
 
     bool send_request(const std::string &method,
                       const std::string &params_json,

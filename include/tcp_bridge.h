@@ -35,6 +35,11 @@ public:
     void poll(RpcPassthroughPort &rpc, bool service_entry_allowed);
 
     // RPC transport
+    using DisconnectObserver = void (*)(size_t client);
+    void set_rpc_disconnect_observer(DisconnectObserver observer) {
+        rpc_disconnected_ = observer;
+    }
+
     void broadcast_rpc_payload(const RpcPayloadRef &payload);
 
     // Status
@@ -83,6 +88,7 @@ private:
     TcpBridgeClientProtocol protocols_[AC_MAX_TCP_CLIENTS] = {};
     String lines_[AC_MAX_TCP_CLIENTS];
 
+    DisconnectObserver rpc_disconnected_ = nullptr;
     FixedQueue<RpcPayloadRef, AC_TCP_TX_QUEUE_DEPTH>
         output_queues_[AC_MAX_TCP_CLIENTS];
     RpcPayloadRef output_current_[AC_MAX_TCP_CLIENTS];
