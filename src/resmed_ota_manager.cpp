@@ -208,6 +208,7 @@ void ResmedOtaManager::poll(bool fgbl_service_reported) {
     if (!lock || !cold_ || !rpc_) return;
 
     fgbl_service_reported_ = fgbl_service_reported;
+    cold_->status.bootloader = device_->state().bootloader();
 
     poll_preparer_result();
     poll_rpc_completion();

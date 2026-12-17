@@ -198,6 +198,19 @@ void build_resmed_ota_json(JsonOut &json,
     json_add_bool(json, "recovery_available", status.recovery_available);
     json_add_bool(json, "can_available", status.can_available);
     json_add_bool(json, "fgbl_service_reported", status.fgbl_service_reported);
+    const auto &boot = status.bootloader;
+    if (boot.openfgbl_version[0]) {
+        json_add_string(json, "openfgbl_version", boot.openfgbl_version);
+    }
+    if (boot.policy) json_add_int(json, "openfgbl_policy", *boot.policy);
+    if (boot.boot_info) json_add_bool(json, "boot_info", *boot.boot_info);
+    if (boot.secure_area) json_add_bool(json, "secure_area", *boot.secure_area);
+    if (boot.skf) {
+        char hex[9];
+        snprintf(hex, sizeof(hex), "%08lx", static_cast<unsigned long>(*boot.skf));
+        json_add_string(json, "skf", hex);
+    }
+
     json_add_int(json, "ota_key_result_id", status.ota_key_result_id);
     json_add_string(json, "prepare_state",
                     resmed_firmware_prepare_state_name(prepare.state));

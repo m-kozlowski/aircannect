@@ -178,6 +178,7 @@ bool As11DeviceState::set_availability(As11Availability availability,
 
     availability_ = availability;
     if (availability == As11Availability::Unavailable) {
+        invalidate_bootloader();
         invalidate_warmup();
         therapy_state_ = As11TherapyState::Unknown;
         runtime_event_state_ = As11TherapyState::Unknown;
@@ -205,6 +206,50 @@ void As11DeviceState::poll(uint32_t now_ms) {
         return;
     }
     clear_pending_therapy_command("confirm_timeout", now_ms);
+}
+
+void As11DeviceState::apply_bootloader_response(RpcPayloadView payload) {
+    bootloader_ = {};
+    if (model() != ResmedDeviceModel::AirSense11) return;
+    bootloader_.queried = true;
+
+    JsonDocument doc;
+    if (payload.empty() || deserializeJson(doc, payload.data(), payload.size())) return;
+
+    JsonObjectConst result = doc["result"].as<JsonObjectConst>();
+    if (!result && doc["error"]["code"] == -11201) {
+        result = doc["error"]["data"].as<JsonObjectConst>();
+    }
+    if (!result) return;
+
+    const auto value = [result](const char *name) -> JsonVariantConst {
+        for (JsonVariantConst invalid : result["InvalidObjects"].as<JsonArrayConst>()) {
+            if (invalid == name) return {};
+        }
+        return result[name];
+    };
+
+    const char *version = value("OpenFgblVersion").as<const char *>();
+    if (version && openfgbl_version_valid(version)) {
+        strcpy(bootloader_.openfgbl_version, version);
+    }
+
+    const auto policy = value("OpenFgblPolicy");
+    if (policy.is<uint8_t>() && policy.as<uint8_t>() <= 0x0f) {
+        bootloader_.policy = policy.as<uint8_t>();
+    }
+
+    const auto available = value("_SBA");
+    if (available == "No") bootloader_.boot_info = false;
+    if (available != "Yes") return;
+    bootloader_.boot_info = true;
+
+    const auto secure = value("_SBE");
+    if (secure == "On" || secure == "Off") bootloader_.secure_area = secure == "On";
+
+    const auto skf = value("_SKF");
+    if (skf.is<uint32_t>()) bootloader_.skf = skf.as<uint32_t>();
+    else if (skf.is<int32_t>()) bootloader_.skf = static_cast<uint32_t>(skf.as<int32_t>());
 }
 
 bool As11DeviceState::apply_status_get_response(RpcPayloadView payload,
@@ -250,6 +295,7 @@ bool As11DeviceState::apply_status_get_response(RpcPayloadView payload,
         updated = true;
     }
     if (get_string(result, identity.serial_number, text)) {
+        if (serial_number_ != text) invalidate_bootloader();
         serial_number_ = text;
         updated = true;
     }
@@ -267,6 +313,7 @@ bool As11DeviceState::apply_status_get_response(RpcPayloadView payload,
         updated = true;
     }
     if (get_string(result, identity.bootloader_identifier, text)) {
+        if (bootloader_identifier_ != text) invalidate_bootloader();
         bootloader_identifier_ = text;
         updated = true;
     }

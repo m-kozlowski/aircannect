@@ -15,13 +15,13 @@ flash regions require particular care.
 | Method | AS11 connection | Requirement | Notes |
 | --- | --- | --- | --- |
 | Native RPC | CAN or Bluetooth | Running stock or Airbreak application | The image is uploaded and verified by the running firmware before apply. |
-| Patched Bootloader | CAN only | A bootloader with the Airbreak service extension | Faster direct flash access. |
+| Bootloader service | CAN only | OpenFGBL or the Airbreak service extension | Faster direct flash access. |
 
-The Update tab preselects **Patched Bootloader** on CAN when the connected
-AirSense reports the Airbreak `fgbl-service` patch. Otherwise the default is
+The Update tab preselects **Bootloader service** on CAN when the connected
+AirSense reports OpenFGBL or the Airbreak `fgbl-service` patch. Otherwise the default is
 **Native RPC**. You can change the selection.
 
-AirMini supports Native RPC over CAN only. Patched Bootloader and
+AirMini supports Native RPC over CAN only. Bootloader service and
 **Dump firmware** are not available for AirMini.
 
 ### Stock firmware, Airbreak, and the OTA key
@@ -83,9 +83,9 @@ requiring it to be added to the repository first.
 
 ## Dumping current firmware
 
-**Dump firmware** reads the complete internal firmware through Patched
-Bootloader service mode and saves it in the repository. This requires physical
-CAN and a compatible patched bootloader. The resulting name has the form:
+**Dump firmware** reads the complete internal firmware through the
+bootloader service and saves it in the repository. This requires physical
+CAN and a compatible bootloader. The resulting name has the form:
 
 ```text
 dump-<family>-<firmware-version>_vid<NN>.bin
@@ -101,7 +101,7 @@ The service protocol itself is documented in
 
 ## Reading the OTA key
 
-**Read OTA key** in the **Patched Bootloader** section reads the connected
+**Read OTA key** in the **Bootloader service** section reads the connected
 Air11's key over CAN and restarts the device. It requires a compatible patched
 bootloader, with the same confirmed installation fallback as **Dump firmware**.
 

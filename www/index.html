@@ -848,7 +848,9 @@
               <span class="value" id="resmedOtaHash">--</span>
             </div>
             <div class="row">
-              <label data-i18n="ui.installation.method"></label>
+              <label><span data-i18n="ui.installation.method"></span>
+                <small id="resmedBootloader" hidden></small>
+              </label>
               <select id="resmedOtaTransport" data-change-action="resmed.transport">
                 <option value="rpc" selected data-i18n="ui.native.rpc"></option>
                 <option value="service" data-i18n="ui.patched.bootloader"></option>

@@ -54,6 +54,7 @@ public:
 
     // One-shot state read on capability discovery or transport recovery.
     void set_warmup_supported(bool supported, uint32_t now_ms);
+    void refresh_bootloader(RpcRequestPort &rpc, uint32_t now_ms);
     void refresh_warmup_state(uint32_t now_ms);
 
     bool apply_activity_event_frame(const As11EventFrame &frame,
@@ -80,6 +81,7 @@ private:
         Timezone,
         Clock,
         Humidifier,
+        Bootloader,
         Count,
     };
 

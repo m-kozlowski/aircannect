@@ -647,6 +647,7 @@ static void sync_rpc_transport_generation(uint32_t now_ms) {
     stream_broker.transport_reset(rpc_transport, now_ms);
     resmed_ota_manager.passthrough().reset();
     as11_device_service.refresh_warmup_state(now_ms);
+    as11_device_service.refresh_bootloader(rpc_transport, now_ms);
     rpc_transport_generation_seen = generation;
 }
 

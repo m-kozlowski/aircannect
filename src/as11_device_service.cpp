@@ -344,6 +344,18 @@ void As11DeviceService::set_warmup_supported(bool supported, uint32_t now_ms) {
     }
 }
 
+void As11DeviceService::refresh_bootloader(RpcRequestPort &rpc, uint32_t now_ms) {
+    if (active_query_kind_ == QueryKind::Bootloader) {
+        cancel_ticket(rpc, query_ticket_);
+        active_query_kind_ = QueryKind::None;
+    }
+
+    state_.invalidate_bootloader();
+    queries_[query_index(QueryKind::Bootloader)] = {};
+    schedule_query(QueryKind::Bootloader, now_ms, RpcSource::Scheduler);
+    note_change();
+}
+
 void As11DeviceService::refresh_warmup_state(uint32_t now_ms) {
     state_.invalidate_warmup();
     queries_[query_index(QueryKind::Humidifier)] = {};
@@ -567,6 +579,24 @@ bool As11DeviceService::submit_query(RpcRequestPort &rpc,
 void As11DeviceService::complete_query(
     const RpcRequestCompletion &completion,
     uint32_t now_ms) {
+    if (active_query_kind_ == QueryKind::Bootloader) {
+        // A stock APPL can return useful fields alongside InvalidObject.
+        // Unsupported selectors are final. A transport timeout still
+        // contributes to the device-wide consecutive timeout count.
+        if (completion.cause == RpcCompletionCause::Timeout) {
+            note_query_timeout(now_ms);
+        } else if (completion.cause == RpcCompletionCause::Response) {
+            note_query_response(now_ms);
+        }
+
+        if (unavailable()) return;
+        state_.apply_bootloader_response(
+            completion.cause == RpcCompletionCause::Response
+                ? rpc_payload_view(completion.payload) : RpcPayloadView{});
+        note_change();
+        return;
+    }
+
     if (active_query_kind_ == QueryKind::Humidifier) {
         // Optional one-shot read: never retry or overwrite a newer event/reset.
         if (completion_succeeded(completion) &&
@@ -626,6 +656,9 @@ void As11DeviceService::complete_query(
             }
             break;
         case QueryKind::Identity:
+            if (!state_.bootloader().queried) {
+                schedule_query(QueryKind::Bootloader, now_ms, active_query_source_);
+            }
             identity_revision_++;
             if (identity_revision_ == 0) identity_revision_++;
             break;
@@ -671,6 +704,7 @@ void As11DeviceService::complete_query(
             break;
         case QueryKind::None:
         case QueryKind::Humidifier:
+        case QueryKind::Bootloader:
         case QueryKind::Count:
             break;
     }
@@ -707,8 +741,9 @@ void As11DeviceService::note_query_timeout(uint32_t now_ms) {
         return;
     }
 
-    schedule_query(active_query_kind_, now_ms + QueryRetryMs,
-                   active_query_source_);
+    if (active_query_kind_ != QueryKind::Bootloader) {
+        schedule_query(active_query_kind_, now_ms + QueryRetryMs, active_query_source_);
+    }
 }
 
 void As11DeviceService::enter_unavailable(uint32_t now_ms) {
@@ -813,6 +848,9 @@ bool As11DeviceService::completion_succeeded(
 bool As11DeviceService::query_supported(QueryKind kind) const {
     if (kind == QueryKind::None || kind == QueryKind::Count) return false;
     if (kind == QueryKind::Platform) return true;
+    if (kind == QueryKind::Bootloader) {
+        return state_.model() == ResmedDeviceModel::AirSense11 && !unavailable();
+    }
     if (kind == QueryKind::Humidifier) {
         return warmup_supported_ && state_.model() == ResmedDeviceModel::AirSense11;
     }
@@ -832,6 +870,8 @@ std::string As11DeviceService::query_params(QueryKind kind) const {
         case QueryKind::MotorRuntime:
             return build_get_params({RESMED_MOTOR_RUNTIME});
         case QueryKind::Timezone: return build_get_params({protocol->timezone});
+        case QueryKind::Bootloader:
+            return R"(["OpenFgblVersion","OpenFgblPolicy","_SBA","_SBE","_SKF"])";
         case QueryKind::Humidifier: return "[\"_HUS\"]";
         case QueryKind::Clock:
         case QueryKind::None:

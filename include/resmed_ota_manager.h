@@ -10,6 +10,7 @@
 
 #include "board.h"
 #include "operation_outcome.h"
+#include "resmed_bootloader.h"
 #include "resmed_firmware_preparer.h"
 #include "resmed_ota_rpc.h"
 #include "rpc_request_port.h"
@@ -70,6 +71,7 @@ struct ResmedOtaStatus {
     bool recovery_available = false;
     bool can_available = false;
     bool fgbl_service_reported = false;
+    ResmedBootloaderInfo bootloader;
     uint32_t ota_key_result_id = 0;
     size_t total_size = 0;
     size_t uploaded_bytes = 0;

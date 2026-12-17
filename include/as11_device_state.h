@@ -6,6 +6,7 @@
 #include "as11_event_frame.h"
 #include "as11_therapy_state.h"
 #include "rpc_payload.h"
+#include "resmed_bootloader.h"
 #include "resmed_device_model.h"
 
 namespace aircannect {
@@ -65,6 +66,11 @@ public:
     bool clock_offset_valid() const { return clock_offset_valid_; }
     int64_t clock_offset_ms() const { return clock_offset_ms_; }
     bool estimate_device_epoch_ms(uint32_t now_ms, int64_t &epoch_ms) const;
+
+    // Optional Air11 boot information
+    const ResmedBootloaderInfo &bootloader() const { return bootloader_; }
+    void invalidate_bootloader() { bootloader_ = {}; }
+    void apply_bootloader_response(RpcPayloadView payload);
 
     // Identity and runtime facts
     const std::string &serial_number() const { return serial_number_; }
@@ -158,6 +164,7 @@ private:
     std::string software_identifier_;
     bool stock_warmup_supported_ = false;
     std::string bootloader_identifier_;
+    ResmedBootloaderInfo bootloader_;
     std::string active_therapy_profile_;
     std::string mhr_;
     bool platform_id_valid_ = false;

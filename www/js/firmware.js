@@ -691,11 +691,15 @@
 
     function renderResmedOta(data) {
       resmedCanAvailable = data.can_available !== false;
+      const bootloader = document.getElementById("resmedBootloader");
+      bootloader.hidden = !data.openfgbl_version;
+      bootloader.textContent = data.openfgbl_version ? "OpenFGBL " + data.openfgbl_version : "";
       const transport = document.getElementById("resmedOtaTransport");
       if (transport) {
         transport.disabled = data.active || resmedDirectUploadBusy;
         if (!resmedTransportChosen && !transport.disabled) {
-          transport.value = data.can_available === true && data.fgbl_service_reported === true
+          transport.value = resmedCanAvailable &&
+            (data.fgbl_service_reported === true || data.openfgbl_version)
             ? "service" : "rpc";
         }
       }
