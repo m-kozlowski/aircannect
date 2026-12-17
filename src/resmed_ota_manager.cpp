@@ -40,7 +40,6 @@ static constexpr size_t FirmwareDumpChunkBytes = 64 * 1024;
 static constexpr size_t FirmwareDumpReadBytes = 4080;
 static constexpr uint64_t FirmwareDumpFreeReserveBytes = 1024 * 1024;
 static constexpr uint32_t FirmwareDumpIdentityTimeoutMs = 30000;
-static constexpr uint32_t FirmwareDumpRecoveryBootTimeoutMs = 30000;
 static constexpr size_t ResmedOtaKeyBytes = 32;
 static constexpr uint32_t ResmedOtaKeyOffset = 0x100;
 
@@ -138,6 +137,7 @@ const char *resmed_ota_phase_name(ResmedOtaPhase phase) {
 
 struct ResmedOtaManager::ColdState {
     ResmedOtaStatus status;
+    ResmedApplicationReturn application;
     As11ServiceInfo service_info;
     As11ServiceSecurity service_security;
     uint32_t service_peer = 0;
@@ -224,8 +224,7 @@ void ResmedOtaManager::poll(bool fgbl_service_reported) {
     poll_rpc_completion();
     poll_service_completion();
     poll_service_read();
-    poll_recovery_boot();
-    poll_native_apply_boot();
+    poll_application_return();
     poll_prepared_transfer();
     poll_cleanup();
 
@@ -914,9 +913,7 @@ bool ResmedOtaManager::queue_request(const char *method,
 
     rpc_ticket_ = submission.ticket;
     waiting_for_ = waiting;
-    if (waiting == WaitingFor::Apply && ncp_upgrade_) {
-        native_apply_boot_revision_ = device_->boot_revision();
-    }
+    if (waiting == WaitingFor::Apply) cold_->application.arm(*device_);
     cold_->status.waiting = true;
     return true;
 }
@@ -938,10 +935,10 @@ void ResmedOtaManager::poll_rpc_completion() {
         return;
     }
 
-    if (ncp_upgrade_ && waiting_for_ == WaitingFor::Apply &&
+    if (waiting_for_ == WaitingFor::Apply && completion.dispatch_ms != 0 &&
         completion.cause == RpcCompletionCause::Cancelled &&
-        completion.reason == "device_boot" && completion.dispatch_ms != 0) {
-        wait_native_apply_boot(false);
+        (completion.reason == "device_boot" || completion.reason == "ble_disconnected")) {
+        wait_for_application(false);
         return;
     }
 
@@ -1022,15 +1019,11 @@ void ResmedOtaManager::handle_response(RpcPayloadView payload) {
             break;
 
         case WaitingFor::Apply:
-            if (dump_recovery_install_) {
-                cold_->status.phase = ResmedOtaPhase::Resetting;
-                cold_->status.last_result = "waiting_for_application";
-                recovery_boot_started_ms_ = millis();
-            } else if (ncp_upgrade_) {
-                wait_native_apply_boot(true);
-            } else {
-                cold_->status.phase = ResmedOtaPhase::Complete;
+            if (!ncp_upgrade_ && !resmed_air11_apply_accepted(payload)) {
+                set_error("apply_rejected");
+                return;
             }
+            wait_for_application(true);
             break;
 
         case WaitingFor::ProbePlain:
@@ -1113,8 +1106,6 @@ bool ResmedOtaManager::begin_recovery_install(
     prepared_transfer_ = true;
     apply_after_check_ = true;
     dump_recovery_install_ = true;
-    recovery_boot_revision_ = device_ ? device_->boot_revision() : 0;
-    recovery_boot_started_ms_ = 0;
 
     cold_->status.phase = ResmedOtaPhase::Opening;
     cold_->status.total_size =
@@ -1137,91 +1128,49 @@ bool ResmedOtaManager::begin_recovery_install(
     return true;
 }
 
-void ResmedOtaManager::wait_native_apply_boot(bool acknowledged) {
+void ResmedOtaManager::wait_for_application(bool acknowledged) {
     waiting_for_ = WaitingFor::None;
     cold_->status.waiting = false;
     cold_->status.phase = ResmedOtaPhase::Resetting;
-    native_apply_wait_ = NativeApplyWait::Boot;
-    native_apply_started_ms_ = millis();
-    if (!acknowledged) cold_->status.last_result = "apply_reply_not_observed";
+    cold_->status.last_result = acknowledged ? "waiting_for_application"
+                                              : "apply_reply_not_observed";
+    cold_->application.start(millis());
 
     Log::logf(CAT_OTA, acknowledged ? LOG_INFO : LOG_WARN,
-              "[RESMED] %s; waiting for application\n",
-              acknowledged ? "apply accepted" : "boot before apply reply");
+              "[RESMED] %s, waiting for application\n",
+              acknowledged ? "restart accepted" : "apply reply not observed");
 }
 
-void ResmedOtaManager::poll_native_apply_boot() {
-    if (native_apply_wait_ == NativeApplyWait::None || !device_) return;
+void ResmedOtaManager::poll_application_return() {
+    if (!cold_->application.active()) return;
 
-    const uint32_t now_ms = millis();
-    if (millis_elapsed_at_least(now_ms, native_apply_started_ms_,
-                                 AC_RESMED_OTA_VERIFY_TIMEOUT_MS)) {
-        set_error("application_return_not_verified");
-        return;
+    using Result = ResmedApplicationReturn::Result;
+    const auto now_ms = millis();
+    switch (cold_->application.poll(*device_, *rpc_, now_ms)) {
+        case Result::Waiting: return;
+        case Result::Mismatch: set_error("application_identity_mismatch"); return;
+        case Result::Timeout: set_error("application_return_not_verified"); return;
+        case Result::Returned: break;
     }
 
-    if (native_apply_wait_ == NativeApplyWait::Boot) {
-        if (device_->boot_revision() == native_apply_boot_revision_) return;
-
-        // Promote the normal bootstrap query while other background RPC is paused.
-        if (!device_->request_identity_refresh(*rpc_, RpcSource::ResmedOta,
-                                                now_ms)) return;
-        native_apply_wait_ = NativeApplyWait::Platform;
-    }
-
-    if (native_apply_wait_ == NativeApplyWait::Platform) {
-        if (device_->state().model() == ResmedDeviceModel::Unknown) return;
-
-        native_apply_identity_revision_ = device_->identity_revision();
-        if (!device_->request_healthcheck(*rpc_, RpcSource::ResmedOta, now_ms)) {
-            return;
-        }
-        native_apply_wait_ = NativeApplyWait::Identity;
-    }
-
-    const As11DeviceState &state = device_->state();
-    if (device_->identity_revision() == native_apply_identity_revision_ ||
-        !state.status_valid() ||
-        static_cast<int32_t>(state.status_updated_ms() -
-                             native_apply_started_ms_) <= 0) return;
-
-    if (state.model() != ResmedDeviceModel::AirMini ||
-        state.software_identifier().empty()) {
-        set_error("application_identity_mismatch");
-        return;
-    }
-
-    clear_native_apply_wait();
-    cold_->status.phase = ResmedOtaPhase::Complete;
+    cold_->application.clear(*device_, *rpc_, now_ms);
     Log::logf(CAT_OTA, LOG_INFO, "[RESMED] application returned version=%s\n",
-              state.software_identifier().c_str());
-}
+              device_->state().software_identifier().c_str());
 
-void ResmedOtaManager::clear_native_apply_wait() {
-    if (native_apply_wait_ == NativeApplyWait::None) return;
-
-    device_->cancel_queries_for_source(*rpc_, RpcSource::ResmedOta, millis());
-    native_apply_wait_ = NativeApplyWait::None;
-}
-
-void ResmedOtaManager::poll_recovery_boot() {
-    if (!dump_recovery_install_ || !device_ ||
-        cold_->status.phase != ResmedOtaPhase::Resetting ||
-        recovery_boot_started_ms_ == 0) {
-        return;
-    }
-
-    if (device_->boot_revision() != recovery_boot_revision_) {
+    if (dump_recovery_install_) {
         dump_recovery_install_ = false;
-        close_prepared_stream(true);
-        schedule_prepared_cleanup();
-        (void)begin_service_read_identity_refresh(true);
+        cold_->status.transport = ResmedFirmwareInstallTransport::Service;
+        cold_->status.target = cold_->status.operation == ResmedOtaOperation::ReadOtaKey
+            ? "SPIN" : "FGCB";
+        cold_->status.source_path = "";
+        cold_->status.filename = "";
+        prepare_service_read();
         return;
     }
 
-    if (millis_elapsed_at_least(millis(), recovery_boot_started_ms_,
-                                FirmwareDumpRecoveryBootTimeoutMs)) {
-        set_error("bootloader_application_not_observed");
+    cold_->status.phase = ResmedOtaPhase::Complete;
+    if (cold_->status.last_result != "apply_reply_not_observed") {
+        cold_->status.last_result = "application_returned";
     }
 }
 
@@ -1274,7 +1223,7 @@ void ResmedOtaManager::poll_service_read() {
     }
 }
 
-bool ResmedOtaManager::begin_service_read_identity_refresh(bool after_recovery) {
+bool ResmedOtaManager::begin_service_read_identity_refresh() {
     if (!device_ || !rpc_) return false;
 
     dump_identity_revision_ = device_->identity_revision();
@@ -1286,9 +1235,7 @@ bool ResmedOtaManager::begin_service_read_identity_refresh(bool after_recovery) 
     cold_->status.filename = "";
     cold_->status.source_path = "";
     cold_->status.last_error = "";
-    cold_->status.last_result = after_recovery
-        ? "refreshing_identity_after_bootloader_install"
-        : "refreshing_identity";
+    cold_->status.last_result = "refreshing_identity";
     cold_->status.confirmation_required = false;
     cold_->status.recovery_available = false;
     last_activity_ms_ = millis();
@@ -1807,12 +1754,21 @@ void ResmedOtaManager::poll_service_completion() {
 
     As11ServiceTransactionError error;
     if (service_->take_error(As11ServiceOwner::ResmedOta, error)) {
+        if (service_waiting_for_ == ServiceWaitingFor::Reset &&
+            error == As11ServiceTransactionError::ResponseTimeout &&
+            device_->boot_revision() != service_reset_boot_revision_) {
+            service_waiting_for_ = ServiceWaitingFor::None;
+            service_reset_accepted_ms_ = millis();
+            poll_service_reset();
+            return;
+        }
+
         if (service_waiting_for_ == ServiceWaitingFor::Probe &&
             error == As11ServiceTransactionError::ProbeSilent) {
             release_service();
             cold_->status.waiting = false;
             if (service_read_operation()) {
-                (void)begin_service_read_identity_refresh(false);
+                (void)begin_service_read_identity_refresh();
             } else {
                 (void)enter_service();
             }
@@ -2249,7 +2205,8 @@ bool ResmedOtaManager::submit_service_write_lz4(bool &submitted) {
 bool ResmedOtaManager::submit_service_reset() {
     cold_->status.phase = ResmedOtaPhase::Resetting;
     service_reset_accepted_ms_ = 0;
-    service_reset_boot_revision_ = device_ ? device_->boot_revision() : 0;
+    service_reset_boot_revision_ = device_->boot_revision();
+    if (!service_read_operation()) cold_->application.arm(*device_);
     const uint8_t attempt = service_reset_attempts_ + 1;
     if (!submit_service_request(AS11_SERVICE_COMMAND_RESET, nullptr, 0,
                                 ServiceWaitingFor::Reset)) {
@@ -2272,7 +2229,10 @@ void ResmedOtaManager::poll_service_reset() {
             dump_service_entered_ = false;
             complete_service_read();
         } else {
-            finish_service_install();
+            prepared_transfer_ = false;
+            schedule_prepared_cleanup();
+            release_service();
+            wait_for_application(true);
         }
         return;
     }
@@ -2322,22 +2282,6 @@ void ResmedOtaManager::log_service_progress() {
            service_next_progress_percent_ <= 100 - ServiceProgressLogStep) {
         service_next_progress_percent_ += ServiceProgressLogStep;
     }
-}
-
-void ResmedOtaManager::finish_service_install() {
-    const uint32_t elapsed_ms = millis() - service_started_ms_;
-    Log::logf(CAT_OTA, LOG_INFO,
-              "[RESMED] service install complete target=%s bytes=%u "
-              "elapsed_ms=%lu\n",
-              cold_->status.target.c_str(),
-              static_cast<unsigned>(cold_->status.uploaded_bytes),
-              static_cast<unsigned long>(elapsed_ms));
-
-    prepared_transfer_ = false;
-    cold_->status.phase = ResmedOtaPhase::Complete;
-    cold_->status.last_result = "application_ready";
-    schedule_prepared_cleanup();
-    release_service();
 }
 
 void ResmedOtaManager::release_service() {
@@ -2575,7 +2519,7 @@ bool ResmedOtaManager::finish_hash() {
 }
 
 void ResmedOtaManager::clear_session() {
-    clear_native_apply_wait();
+    cold_->application.clear(*device_, *rpc_, millis());
     ncp_upgrade_ = false;
     cancel_rpc_request();
     release_service();
@@ -2626,8 +2570,6 @@ void ResmedOtaManager::clear_session() {
     dump_recovery_prepare_pending_ = false;
     dump_recovery_install_ = false;
     dump_error_reset_pending_ = false;
-    recovery_boot_revision_ = 0;
-    recovery_boot_started_ms_ = 0;
 }
 
 void ResmedOtaManager::set_error(const char *error) {
@@ -2670,7 +2612,7 @@ void ResmedOtaManager::set_error(const char *error) {
 void ResmedOtaManager::finish_error(const char *error) {
     memset(cold_->read_ota_key, 0, sizeof(cold_->read_ota_key));
     cold_->status.ota_key_result_id = 0;
-    clear_native_apply_wait();
+    cold_->application.clear(*device_, *rpc_, millis());
     release_service();
     cancel_dump_upload();
     close_prepared_stream(false);

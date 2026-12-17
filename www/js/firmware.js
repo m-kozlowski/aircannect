@@ -1092,9 +1092,9 @@
           transport,
         });
         await waitResmedOtaStart(request.eventSerial);
-        await waitResmedOta((data) => data.phase === "complete", 4200,
+        const result = await waitResmedOta((data) => data.phase === "complete", 4200,
           request.eventSerial);
-        AirCANnect.ui.message("resmedRepositoryMsg", i18n.message("ota.complete"), true, true);
+        AirCANnect.ui.message("resmedRepositoryMsg", resmedOtaCompleteText(result), true, true);
       } catch (error) {
         AirCANnect.ui.message("resmedRepositoryMsg", i18n.error(error), false, true);
       }
@@ -1220,9 +1220,9 @@
           transport,
         });
         await waitResmedOtaStart(request.eventSerial);
-        await waitResmedOta((data) => data.phase === "complete", 4200,
+        const result = await waitResmedOta((data) => data.phase === "complete", 4200,
           request.eventSerial);
-        AirCANnect.ui.message("resmedOtaMsg", i18n.message("ota.complete"), true, true);
+        AirCANnect.ui.message("resmedOtaMsg", resmedOtaCompleteText(result), true, true);
       } catch (error) {
         AirCANnect.ui.message("resmedOtaMsg", i18n.error(error), false, true);
         loadResmedOta(false);
@@ -1237,6 +1237,7 @@
 
     function resmedOtaCompleteText(data) {
       if (data.operation === "dump") return resmedOtaDumpSavedText(data);
+      if (data.last_result === "apply_reply_not_observed") return i18n.message("ota.apply_unconfirmed");
       return i18n.message(data.operation === "read_ota_key" ?
         "ota.key_ready" : "ota.complete");
     }

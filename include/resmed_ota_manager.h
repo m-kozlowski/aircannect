@@ -171,8 +171,6 @@ private:
         Bootloader,
     };
 
-    enum class NativeApplyWait : uint8_t { None, Boot, Platform, Identity };
-
     bool begin_protocol(size_t total_size,
                         const String &expected_sha256,
                         const String &filename);
@@ -192,10 +190,8 @@ private:
 
     void poll_preparer_result();
     bool begin_recovery_install(const ResmedPreparedFirmware &firmware);
-    void poll_recovery_boot();
-    void wait_native_apply_boot(bool acknowledged);
-    void poll_native_apply_boot();
-    void clear_native_apply_wait();
+    void wait_for_application(bool acknowledged);
+    void poll_application_return();
 
     bool request_service_read(ResmedOtaOperation operation);
     bool service_read_operation() const;
@@ -204,7 +200,7 @@ private:
     void finish_ota_key_read(
         const std::shared_ptr<const LargeByteBuffer> &response,
         const As11ServicePacketHeader &header);
-    bool begin_service_read_identity_refresh(bool after_recovery);
+    bool begin_service_read_identity_refresh();
     bool capture_service_read_identity();
     bool request_dump_path_check(DumpPathCheck check);
     void poll_dump_path_check();
@@ -240,7 +236,6 @@ private:
     bool submit_service_reset();
     void poll_service_reset();
     void log_service_progress();
-    void finish_service_install();
     void release_service();
 
     void poll_prepared_transfer();
@@ -293,12 +288,6 @@ private:
     uint32_t last_activity_ms_ = 0;
     mbedtls_sha256_context sha_ctx_;
 
-    // Native apply acknowledgement precedes the actual device restart.
-    NativeApplyWait native_apply_wait_ = NativeApplyWait::None;
-    uint32_t native_apply_started_ms_ = 0;
-    uint32_t native_apply_boot_revision_ = 0;
-    uint32_t native_apply_identity_revision_ = 0;
-
     // Bootloader service protocol
     ServiceWaitingFor service_waiting_for_ = ServiceWaitingFor::None;
     uint32_t service_erase_offset_ = 0;
@@ -331,8 +320,6 @@ private:
     bool dump_recovery_prepare_pending_ = false;
     bool dump_recovery_install_ = false;
     bool dump_error_reset_pending_ = false;
-    uint32_t recovery_boot_revision_ = 0;
-    uint32_t recovery_boot_started_ms_ = 0;
 
     // Prepared storage source
     size_t prepared_block_bytes_ = 0;
