@@ -13,6 +13,9 @@ static constexpr const char *AC_RESMED_FIRMWARE_REPOSITORY_PATH =
 static constexpr const char *AC_RESMED_BOOTLOADER_REPOSITORY_PATH =
     "/aircannect/resmed-firmware/bootloaders";
 
+static constexpr const char *AC_RESMED_OPENFGBL_PATH =
+    "/aircannect/resmed-firmware/bootloaders/openfgbl.bin";
+
 enum class ResmedFirmwareNameHint : uint8_t {
     Abc,
     Raw,

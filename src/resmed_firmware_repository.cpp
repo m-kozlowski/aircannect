@@ -280,7 +280,8 @@ void ResmedFirmwareRepository::inspect_published_bootloader() {
 void ResmedFirmwareRepository::bootloader_stored() {
     Log::logf(CAT_OTA, LOG_INFO,
               "[RESMED] stored %s bootloader version=%s path=%s\n",
-              bootloader_inspector_.kind() == ResmedBootloaderKind::Stock
+              bootloader_inspector_.kind() == ResmedBootloaderKind::OpenFgbl
+                  ? "OpenFGBL" : bootloader_inspector_.kind() == ResmedBootloaderKind::Stock
                   ? "stock" : "patched",
               bootloader_version_, bootloader_destination_);
     finish_publication();
@@ -391,7 +392,8 @@ void ResmedFirmwareRepository::poll_completion() {
         return;
     }
     if (completed_action == Action::EnsureBootloaderRoot) {
-        publication_phase_ = PublicationPhase::EnsureBootloaderDirectory;
+        publication_phase_ = bootloader_inspector_.kind() == ResmedBootloaderKind::OpenFgbl
+            ? PublicationPhase::StoreBootloader : PublicationPhase::EnsureBootloaderDirectory;
         return;
     }
     if (completed_action == Action::EnsureBootloaderDirectory) {

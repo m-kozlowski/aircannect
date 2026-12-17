@@ -72,10 +72,10 @@ Use **Add** to upload raw `.bin`/`.img` images or ready `.abc` containers.
 Recognized bootloader-only images are moved into
 `bootloaders/<bootloader-version>/`: stock bootloaders become `stock.bin`, and
 bootloaders with the Airbreak service extension become `patched.bin` for
-service-mode recovery. Unrecognized images stay at their uploaded path.
+service-mode recovery. OpenFGBL uses a single file at
+`bootloaders/openfgbl.bin`. Unrecognized images stay at their uploaded path.
 Uploading a raw 2 MiB Air11 full image also extracts its recognized bootloader into that directory while
-keeping the full image unchanged. If the matching `stock.bin` or `patched.bin`
-already exists, it is left unchanged. To replace it, upload the bootloader-only
+keeping the full image unchanged. An existing bootloader file is left unchanged. To replace it, upload the bootloader-only
 image.
 
 The **Install another image** control uploads and installs one file without

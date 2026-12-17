@@ -378,10 +378,18 @@ bool resmed_firmware_identify_fgbl(
 bool ResmedBootloaderInspector::begin(const uint8_t *data, size_t size) {
     *this = {};
 
-    if (!data || size != AC_RESMED_FGBL_BYTES ||
-        !resmed_firmware_identify_fgbl(
-            size, data + AC_RESMED_FGBL_BOOT_ID_OFFSET,
-            AC_RESMED_FGBL_BOOT_ID_BYTES, version_, sizeof(version_))) {
+    if (!data || size != AC_RESMED_FGBL_BYTES) return false;
+
+    // OpenFGBL boot_contract.md: the legacy BID is a compatibility ID.
+    const uint8_t *manifest = data + 0x4024;
+    openfgbl_ = memcmp(manifest, "OpenFGBL", 8) == 0;
+    if (openfgbl_) {
+        snprintf(version_, sizeof(version_), "%u.%u.%u",
+                 manifest[8], manifest[9], manifest[10]);
+        policy_ = manifest[11];
+    } else if (!resmed_firmware_identify_fgbl(
+                   size, data + AC_RESMED_FGBL_BOOT_ID_OFFSET,
+                   AC_RESMED_FGBL_BOOT_ID_BYTES, version_, sizeof(version_))) {
         return false;
     }
 
@@ -415,7 +423,9 @@ bool ResmedBootloaderInspector::poll() {
         (static_cast<uint16_t>(data_[PayloadBytes]) << 8) |
         data_[PayloadBytes + 1];
 
-    if (service_cookie_) {
+    if (openfgbl_) {
+        if (crc_ == stored_crc) kind_ = ResmedBootloaderKind::OpenFgbl;
+    } else if (service_cookie_) {
         kind_ = ResmedBootloaderKind::Patched;
     } else if (memcmp(data_ + AC_RESMED_FGBL_BOOT_ID_OFFSET,
                       StockBootId, sizeof(StockBootId)) == 0 &&

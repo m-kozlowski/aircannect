@@ -60,10 +60,20 @@ bool resmed_firmware_bootloader_path(
     size_t directory_out_size,
     char *path_out,
     size_t path_out_size) {
+    if (!directory_out || !directory_out_size || !path_out || !path_out_size) return false;
+
+    if (kind == ResmedBootloaderKind::OpenFgbl) {
+        if (strlen(AC_RESMED_BOOTLOADER_REPOSITORY_PATH) >= directory_out_size ||
+            strlen(AC_RESMED_OPENFGBL_PATH) >= path_out_size) return false;
+
+        strcpy(directory_out, AC_RESMED_BOOTLOADER_REPOSITORY_PATH);
+        strcpy(path_out, AC_RESMED_OPENFGBL_PATH);
+        return true;
+    }
+
     if ((kind != ResmedBootloaderKind::Stock &&
          kind != ResmedBootloaderKind::Patched) ||
-        !bootloader_version || !bootloader_version[0] || !directory_out ||
-        directory_out_size == 0 || !path_out || path_out_size == 0) {
+        !bootloader_version || !bootloader_version[0]) {
         return false;
     }
 

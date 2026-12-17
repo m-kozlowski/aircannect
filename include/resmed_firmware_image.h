@@ -147,6 +147,7 @@ enum class ResmedBootloaderKind : uint8_t {
     Unknown,
     Stock,
     Patched,
+    OpenFgbl,
 };
 
 // The caller retains the immutable FGBL bytes until inspection completes.
@@ -157,11 +158,14 @@ public:
 
     ResmedBootloaderKind kind() const { return kind_; }
     const char *version() const { return version_; }
+    uint8_t openfgbl_policy() const { return policy_; }
 
 private:
     const uint8_t *data_ = nullptr;
     size_t offset_ = 0;
     uint16_t crc_ = 0xffff;
+    bool openfgbl_ = false;
+    uint8_t policy_ = 0;
     bool service_cookie_ = false;
     ResmedBootloaderKind kind_ = ResmedBootloaderKind::Unknown;
     char version_[16] = {};
