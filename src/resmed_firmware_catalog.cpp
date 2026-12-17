@@ -112,6 +112,76 @@ bool resmed_firmware_patched_bootloader_path(
         directory_out, directory_out_size, path_out, path_out_size);
 }
 
+void ResmedBootloaderChoices::begin(StorageReadPort &port, const char *bid) {
+    clear();
+    loader_.begin(port);
+    char directory[AC_STORAGE_PATH_MAX] = {};
+    strcpy(openfgbl_.path, AC_RESMED_OPENFGBL_PATH);
+
+    const bool versioned = resmed_firmware_bootloader_version_from_text(
+        bid, compatibility_version_, sizeof(compatibility_version_)) &&
+        resmed_firmware_patched_bootloader_path(
+            compatibility_version_, directory, sizeof(directory),
+            patched_.path, sizeof(patched_.path));
+
+    checking_ = versioned ? ResmedBootloaderKind::Patched
+                          : ResmedBootloaderKind::OpenFgbl;
+}
+
+bool ResmedBootloaderChoices::poll() {
+    if (checking_ == ResmedBootloaderKind::Unknown) return true;
+
+    const bool patched = checking_ == ResmedBootloaderKind::Patched;
+    Image &image = patched ? patched_ : openfgbl_;
+    if (!image.bytes) {
+        using Load = StorageBoundedFileLoadState;
+        const auto &status = loader_.status();
+        if (status.state == Load::Idle) {
+            if (++generation_ == 0) ++generation_;
+
+            if (loader_.start(image.path, AC_RESMED_FGBL_BYTES, generation_,
+                              StorageReadLane::Foreground) != OperationAdmission::Accepted) {
+                strcpy(error_, "bootloader_read_rejected");
+                return true;
+            }
+        }
+
+        loader_.poll();
+        if (!status.terminal()) return false;
+        if (status.state == Load::Ready && status.file_size == AC_RESMED_FGBL_BYTES) {
+            image.bytes = loader_.take_completed();
+            if (image.bytes && inspector_.begin(image.bytes->data(), image.bytes->size())) {
+                return false;
+            }
+            image.bytes.reset();
+        } else if (status.state != Load::Missing && status.state != Load::Ready) {
+            snprintf(error_, sizeof(error_), "%s", status.error);
+            return true;
+        }
+
+        loader_.reset();
+    } else {
+        if (!inspector_.poll()) return false;
+        if (inspector_.usable_for_recovery(checking_, compatibility_version_)) {
+            strcpy(image.version, inspector_.version());
+        } else {
+            image.bytes.reset();
+        }
+    }
+
+    checking_ = patched ? ResmedBootloaderKind::OpenFgbl : ResmedBootloaderKind::Unknown;
+    return !patched;
+}
+
+void ResmedBootloaderChoices::clear() {
+    loader_.reset();
+    inspector_ = {};
+    patched_ = {};
+    openfgbl_ = {};
+    checking_ = ResmedBootloaderKind::Unknown;
+    error_[0] = '\0';
+}
+
 ResmedFirmwareCatalogSnapshot::~ResmedFirmwareCatalogSnapshot() {
     Memory::free(entries_);
     Memory::free(paths_);

@@ -621,7 +621,7 @@
       if (phase === "publishing") return data.operation === "dump" ?
         i18n.message("ota.saving_dump") : i18n.message("ota.publishing");
       if (phase === "bootloader_required") {
-        return i18n.message("ota.bootloader_required");
+        return i18n.message(data.waiting ? "ota.reading_identity" : "ota.bootloader_required");
       }
       if (phase === "preparing_bootloader") {
         return i18n.message("ota.preparing_bootloader");
@@ -752,12 +752,12 @@
           resmedDirectUploadBusy || resmedKeyBusy || resmedKeySaving;
       }
 
-      const dumpConfirm = document.getElementById("resmedOtaDumpConfirmBtn");
-      if (dumpConfirm) {
-        dumpConfirm.hidden = !data.confirmation_required;
-        dumpConfirm.disabled = !data.confirmation_required ||
-          !data.recovery_available;
-      }
+      const confirmable = data.confirmation_required && data.recovery_available;
+      document.getElementById("resmedOtaDumpConfirmBtn").hidden =
+        !confirmable || !data.recovery_path;
+      document.getElementById("resmedOtaOpenFgblConfirmBtn").hidden =
+        !confirmable || !data.openfgbl_path;
+
       const target = document.getElementById("resmedOtaTarget");
       if (target) {
         target.disabled = data.active || resmedDirectUploadBusy;
@@ -1370,19 +1370,21 @@
       }
     }
 
-    async function resmedOtaConfirmBootloader() {
+    async function resmedOtaConfirmBootloader(openFgbl) {
       const current = await getResmedOta();
       if (!current.confirmation_required || !current.recovery_available) return;
+      const path = openFgbl ? current.openfgbl_path : current.recovery_path;
+      if (!path) return;
+
       const prompt = current.operation === "read_ota_key" ?
         "ota.key_recovery_confirm" : "ota.recovery_confirm";
-      if (!confirm(i18n.t(prompt, {path: current.recovery_path}))) {
-        return;
-      }
+      const image = openFgbl ? path + " (OpenFGBL " + current.openfgbl_candidate + ")" : path;
+      if (!confirm(i18n.t(prompt, {path: image}))) return;
 
       try {
         const request = await postResmedOta(
           "/api/resmed-ota/dump/confirm", {
-          confirm: "INSTALL_PATCHED_BOOTLOADER",
+            confirm: openFgbl ? "INSTALL_OPENFGBL" : "INSTALL_PATCHED_BOOTLOADER",
         });
         const result = await waitResmedOta(
           (data) => data.phase === "complete", 4200,
@@ -1439,8 +1441,8 @@
     });
     AirCANnect.actions.register("resmed.repository-refresh", () =>
       loadResmedRepository(true));
-    AirCANnect.actions.register("resmed.dump-confirm", () =>
-      resmedOtaConfirmBootloader());
+    AirCANnect.actions.register("resmed.dump-confirm", (_event, element) =>
+      resmedOtaConfirmBootloader(element.dataset.image === "openfgbl"));
     AirCANnect.actions.register(
       "resmed.repository-files", (_event, element) =>
         resmedRepositoryFilesSelected(element));

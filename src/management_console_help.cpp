@@ -215,7 +215,8 @@ void ManagementConsole::print_help(Print &out, const String &topic_arg) {
         out.println("  resmed-ota abort          abort current AS11 OTA flow");
         out.println("  resmed-ota dump           dump current FGCB to repository");
         out.println("  resmed-ota dump confirm INSTALL_PATCHED_BOOTLOADER");
-        out.println("                            install matching FGBL and retry dump");
+        out.println("  resmed-ota dump confirm INSTALL_OPENFGBL");
+        out.println("                            install the chosen FGBL and retry the read");
         out.println("  resmed-ota install [rpc|service] [TARGET] PATH");
         out.println("                            verify and install an image");
         out.println("  resmed-ota repository     list repository images");

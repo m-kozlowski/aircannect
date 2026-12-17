@@ -18,8 +18,8 @@ flash regions require particular care.
 | Bootloader service | CAN only | OpenFGBL or the Airbreak service extension | Faster direct flash access. |
 
 The Update tab preselects **Bootloader service** on CAN when the connected
-AirSense reports OpenFGBL or the Airbreak `fgbl-service` patch. Otherwise the default is
-**Native RPC**. You can change the selection.
+AirSense reports OpenFGBL or the Airbreak `fgbl-service` patch. Otherwise
+the default is **Native RPC**. You can change the selection.
 
 AirMini supports Native RPC over CAN only. Bootloader service and
 **Dump firmware** are not available for AirMini.
@@ -74,9 +74,9 @@ Recognized bootloader-only images are moved into
 bootloaders with the Airbreak service extension become `patched.bin` for
 service-mode recovery. OpenFGBL uses a single file at
 `bootloaders/openfgbl.bin`. Unrecognized images stay at their uploaded path.
-Uploading a raw 2 MiB Air11 full image also extracts its recognized bootloader into that directory while
-keeping the full image unchanged. An existing bootloader file is left unchanged. To replace it, upload the bootloader-only
-image.
+Uploading a raw 2 MiB Air11 full image keeps the full image and extracts
+its recognized bootloader if the corresponding file is missing. To replace
+an existing bootloader file, upload the bootloader-only image.
 
 The **Install another image** control uploads and installs one file without
 requiring it to be added to the repository first.
@@ -93,10 +93,10 @@ the Air11 stays in it. The resulting name has the form:
 dump-<family>-<firmware-version>_vid<NN>.bin
 ```
 
-If service mode is unavailable, AirCANnect can offer to install a matching
-patched bootloader through Native RPC and retry. Recovery bootloaders are kept
-under `bootloaders/<bootloader-version>/patched.bin`. This fallback is
-performed only after explicit confirmation.
+If entering service mode times out, AirCANnect may offer to install a
+bootloader from the repository and retry. If both are available, choose
+between the matching Airbreak bootloader and OpenFGBL. Confirm only if you
+intend to replace the Air11 bootloader.
 
 The service protocol itself is documented in
 [airbreak-plus](https://github.com/m-kozlowski/airbreak-plus/blob/master/docs/as11/bootloader_service_protocol.md).
@@ -104,8 +104,8 @@ The service protocol itself is documented in
 ## Reading the OTA key
 
 **Read OTA key** in the **Bootloader service** section reads the connected
-Air11's key over CAN. It requires a compatible service
-bootloader, with the same confirmed installation fallback as **Dump firmware**.
+Air11's key over CAN. It uses the same bootloader and recovery options as
+**Dump firmware**.
 
 The result dialog shows the key and lets you copy it or save it as
 `as11_ota_key`. Saving replaces an existing key.

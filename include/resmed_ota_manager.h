@@ -20,10 +20,12 @@ namespace aircannect {
 
 static constexpr char AC_RESMED_DUMP_BOOTLOADER_CONFIRM[] =
     "INSTALL_PATCHED_BOOTLOADER";
+static constexpr char AC_RESMED_OPENFGBL_CONFIRM[] = "INSTALL_OPENFGBL";
 
 class As11DeviceService;
 class As11ServiceManager;
 class LargeByteBuffer;
+class StorageReadPort;
 class StoragePathPort;
 class StorageStreamPort;
 class StorageUploadPort;
@@ -90,6 +92,8 @@ struct ResmedOtaStatus {
     String source_path;
     String output_path;
     String recovery_path;
+    String openfgbl_path;
+    String openfgbl_candidate;
     String last_result;
     String last_error;
 };
@@ -102,6 +106,7 @@ public:
                ResmedFirmwarePreparer &preparer,
                StorageStreamPort &stream_port,
                StoragePathPort &path_port,
+               StorageReadPort &read_port,
                StorageUploadPort &upload_port,
                const String &ota_key);
     void poll(bool fgbl_service_reported);
@@ -114,7 +119,7 @@ public:
     bool begin_prepared_install(const ResmedPreparedFirmware &firmware);
     bool discard_prepared_firmware(const ResmedPreparedFirmware &firmware);
 
-    // Patched-bootloader reads and explicit recovery
+    // Service reads and explicit recovery
     bool request_firmware_dump();
     bool request_ota_key_read();
     bool take_ota_key(uint32_t result_id, String &key,
@@ -202,7 +207,10 @@ private:
         const As11ServicePacketHeader &header);
     bool begin_service_read_identity_refresh();
     bool capture_service_read_identity();
-    bool request_dump_path_check(DumpPathCheck check);
+    bool request_dump_path_check();
+    void poll_bootloader_choices();
+    bool recovery_device_ready();
+    void clear_bootloader_choices();
     void poll_dump_path_check();
     void prepare_service_read();
     bool begin_service_read();
@@ -267,6 +275,7 @@ private:
     ResmedFirmwarePreparer *preparer_ = nullptr;
     StorageStreamPort *stream_port_ = nullptr;
     StoragePathPort *path_port_ = nullptr;
+    StorageReadPort *read_port_ = nullptr;
     StorageUploadPort *upload_port_ = nullptr;
     const String *ota_key_ = nullptr;
     mutable SemaphoreHandle_t mutex_ = nullptr;

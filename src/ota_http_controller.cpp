@@ -257,6 +257,10 @@ void build_resmed_ota_json(JsonOut &json,
     json_add_string(json, "source_path", status.source_path.c_str());
     json_add_string(json, "output_path", status.output_path.c_str());
     json_add_string(json, "recovery_path", status.recovery_path.c_str());
+    if (status.openfgbl_path.length()) {
+        json_add_string(json, "openfgbl_path", status.openfgbl_path.c_str());
+        json_add_string(json, "openfgbl_candidate", status.openfgbl_candidate.c_str());
+    }
     json_add_string(json, "last_result", status.last_result.c_str());
     json_add_string(json, "last_error", status.last_error.c_str());
     json += '}';
@@ -1009,7 +1013,7 @@ void OtaHttpController::execute(Command &command) {
             if (!resmed_ota_->confirm_service_bootloader(
                     String(command.confirmation.c_str()))) {
                 Log::logf(CAT_OTA, LOG_WARN,
-                          "[RESMED] patched bootloader confirmation "
+                          "[RESMED] bootloader confirmation "
                           "rejected\n");
             }
             break;
@@ -1030,7 +1034,6 @@ void OtaHttpController::execute(Command &command) {
             break;
 
         case CommandKind::ResmedAbort:
-            resmed_preparer_->cancel();
             resmed_ota_->abort("aborted");
             break;
     }

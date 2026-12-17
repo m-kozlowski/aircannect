@@ -14,6 +14,7 @@
 namespace aircannect {
 
 class As11DeviceState;
+class LargeByteBuffer;
 class StoragePathPort;
 class StorageStreamPort;
 class StorageUploadPort;
@@ -78,6 +79,8 @@ public:
                  ResmedFirmwareTarget target,
                  ResmedFirmwareInstallTransport transport =
                      AC_RESMED_FIRMWARE_DEFAULT_TRANSPORT);
+    bool request_bootloader(const char *path,
+                            std::shared_ptr<const LargeByteBuffer> bytes);
     void cancel();
     bool set_storage_suspended(bool suspended);
 
@@ -100,6 +103,7 @@ private:
         char path[AC_STORAGE_PATH_MAX] = {};
         char filename[96] = {};
         Device device;
+        std::shared_ptr<const LargeByteBuffer> bootloader;
         bool transient_source = false;
         ResmedFirmwareTarget target =
             AC_RESMED_FIRMWARE_DEFAULT_TARGET;
@@ -113,6 +117,9 @@ private:
     static bool operation_should_abort(void *context);
     void run();
 
+    bool enqueue(const char *path, const char *filename, bool transient_source,
+                 ResmedFirmwareTarget target, ResmedFirmwareInstallTransport transport,
+                 std::shared_ptr<const LargeByteBuffer> bootloader);
     bool inspect_source(const Request &request,
                         ResmedFirmwareImageInfo &info,
                         char *error,
@@ -127,6 +134,9 @@ private:
                              size_t length,
                              char *error,
                              size_t error_size);
+    bool submit_owned_chunk(uint32_t upload_id, uint64_t offset,
+                            std::shared_ptr<const LargeByteBuffer> bytes,
+                            char *error, size_t error_size);
     bool wait_for_upload(uint32_t upload_id,
                          uint64_t committed_bytes,
                          bool terminal,

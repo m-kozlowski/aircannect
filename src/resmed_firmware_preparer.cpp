@@ -99,6 +99,21 @@ bool ResmedFirmwarePreparer::request(const char *path,
                                      bool transient_source,
                                      ResmedFirmwareTarget target,
                                      ResmedFirmwareInstallTransport transport) {
+    return enqueue(path, filename, transient_source, target, transport, {});
+}
+
+bool ResmedFirmwarePreparer::request_bootloader(
+    const char *path, std::shared_ptr<const LargeByteBuffer> bytes) {
+    if (!bytes) return false;
+
+    return enqueue(path, nullptr, false, ResmedFirmwareTarget::Fgbl,
+                   ResmedFirmwareInstallTransport::Rpc, std::move(bytes));
+}
+
+bool ResmedFirmwarePreparer::enqueue(
+    const char *path, const char *filename, bool transient_source,
+    ResmedFirmwareTarget target, ResmedFirmwareInstallTransport transport,
+    std::shared_ptr<const LargeByteBuffer> bootloader) {
     if (!cold_ || !path || !stream_port_ || !upload_port_ || !path_port_ ||
         !storage_user_path_valid(path) || !lock(100)) {
         return false;
@@ -114,6 +129,7 @@ bool ResmedFirmwarePreparer::request(const char *path,
     copy_cstr(cold_->request.filename, sizeof(cold_->request.filename),
               filename && filename[0] ? filename : path_filename(path));
     cold_->request.device = cold_->device;
+    cold_->request.bootloader = std::move(bootloader);
     cold_->request.transient_source = transient_source;
     cold_->request.target = target;
     cold_->request.transport = transport;
@@ -133,6 +149,7 @@ bool ResmedFirmwarePreparer::request(const char *path,
         AC_RESMED_PREPARE_TASK_PRIORITY, &task_,
         AC_RESMED_PREPARE_TASK_CORE);
     if (created != pdPASS) {
+        cold_->request = {};
         task_ = nullptr;
         cold_->status.state = ResmedFirmwarePrepareState::Error;
         copy_cstr(cold_->status.error, sizeof(cold_->status.error),
@@ -267,7 +284,7 @@ void ResmedFirmwarePreparer::run() {
                     "prepare_lock_failed", nullptr);
         return;
     }
-    request = cold_->request;
+    request = std::move(cold_->request);
     unlock();
 
     char error[AC_STORAGE_ERROR_MAX] = {};
@@ -351,10 +368,10 @@ bool ResmedFirmwarePreparer::inspect_source(
     operation.timeout_policy = BackgroundOperationTimeoutPolicy::NoProgress;
     operation.should_abort = operation_should_abort;
     operation.ctx = this;
-    if (!reader.open(operation, error, error_size)) return false;
+    if (!request.bootloader && !reader.open(operation, error, error_size)) return false;
     operation.note_progress(millis());
 
-    const uint64_t input_size = reader.size();
+    const uint64_t input_size = request.bootloader ? request.bootloader->size() : reader.size();
     if (input_size == 0 || input_size > AC_RESMED_OTA_MAX_FILE_BYTES) {
         copy_cstr(error, error_size, "bad_image_size");
         reader.close(false);
@@ -370,36 +387,48 @@ bool ResmedFirmwarePreparer::inspect_source(
         return false;
     }
 
-    std::unique_ptr<LargeByteBuffer> scratch =
-        LargeByteBuffer::allocate(AC_RESMED_PREPARE_CHUNK_BYTES);
-    if (!scratch) {
-        copy_cstr(error, error_size, "prepare_buffer_alloc_failed");
-        reader.close(false);
-        return false;
-    }
-
-    uint64_t offset = 0;
-    while (offset < input_size) {
-        const size_t wanted = static_cast<size_t>(std::min<uint64_t>(
-            scratch->size(), input_size - offset));
-        if (!reader.read_exact(scratch->data(), wanted, operation,
-                               error, error_size) ||
-            !inspector.consume(offset, scratch->data(), wanted)) {
-            if (!error[0]) copy_cstr(error, error_size, inspector.error());
+    if (request.bootloader) {
+        if (!inspector.consume(0, request.bootloader->data(), input_size)) {
+            copy_cstr(error, error_size, inspector.error());
+            return false;
+        }
+    } else {
+        std::unique_ptr<LargeByteBuffer> scratch =
+            LargeByteBuffer::allocate(AC_RESMED_PREPARE_CHUNK_BYTES);
+        if (!scratch) {
+            copy_cstr(error, error_size, "prepare_buffer_alloc_failed");
             reader.close(false);
             return false;
         }
-        operation.note_progress(millis());
 
-        offset += wanted;
-        publish_state(ResmedFirmwarePrepareState::Inspecting,
-                      input_size, offset);
+        uint64_t offset = 0;
+        while (offset < input_size) {
+            const size_t wanted = static_cast<size_t>(std::min<uint64_t>(
+                scratch->size(), input_size - offset));
+            if (!reader.read_exact(scratch->data(), wanted, operation,
+                                   error, error_size) ||
+                !inspector.consume(offset, scratch->data(), wanted)) {
+                if (!error[0]) copy_cstr(error, error_size, inspector.error());
+                reader.close(false);
+                return false;
+            }
+            operation.note_progress(millis());
+
+            offset += wanted;
+            publish_state(ResmedFirmwarePrepareState::Inspecting,
+                          input_size, offset);
+        }
+        reader.close(true);
     }
-    reader.close(true);
 
     if (!inspector.finish() ||
         !inspector.match_device(request.device.boot, request.device.digest_hex)) {
         copy_cstr(error, error_size, inspector.error());
+        return false;
+    }
+
+    if (request.bootloader && inspector.info().kind != ResmedFirmwareImageKind::Raw) {
+        copy_cstr(error, error_size, "invalid_bootloader_image");
         return false;
     }
 
@@ -449,6 +478,17 @@ bool ResmedFirmwarePreparer::convert_raw(
                              error, error_size)) {
         (void)upload_port_->cancel(upload_id);
         return false;
+    }
+
+    // Stage the exact immutable sector shown in the confirmation dialog.
+    if (request.bootloader) {
+        if (!submit_owned_chunk(upload_id, prefix_size, request.bootloader,
+                                error, error_size)) {
+            (void)upload_port_->cancel(upload_id);
+            return false;
+        }
+
+        return wait_for_upload(upload_id, info.prepared_size, true, error, error_size);
     }
 
     StorageStreamCommand command;
@@ -571,10 +611,18 @@ bool ResmedFirmwarePreparer::submit_upload_chunk(
     }
     memcpy(owned->data(), data, length);
 
+    return submit_owned_chunk(upload_id, offset, LargeByteBuffer::freeze(std::move(owned)),
+                              error, error_size);
+}
+
+bool ResmedFirmwarePreparer::submit_owned_chunk(
+    uint32_t upload_id, uint64_t offset, std::shared_ptr<const LargeByteBuffer> bytes,
+    char *error, size_t error_size) {
+    const size_t length = bytes->size();
     StorageUploadChunkCommand command;
     command.id = upload_id;
     command.offset = offset;
-    command.bytes = LargeByteBuffer::freeze(std::move(owned));
+    command.bytes = std::move(bytes);
     const StorageUploadChunkResult submitted = upload_port_->submit(command);
     if (!submitted.accepted()) {
         copy_cstr(error, error_size,

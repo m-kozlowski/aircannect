@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "resmed_firmware_image.h"
+#include "storage_bounded_file_loader.h"
 #include "storage_scan_port.h"
 
 namespace aircannect {
@@ -34,8 +36,6 @@ const char *resmed_firmware_name_hint_name(ResmedFirmwareNameHint hint);
 ResmedFirmwareNameHint resmed_firmware_name_hint_for_filename(
     const char *filename);
 
-enum class ResmedBootloaderKind : uint8_t;
-
 bool resmed_firmware_bootloader_path(
     const char *bootloader_version,
     ResmedBootloaderKind kind,
@@ -49,6 +49,33 @@ bool resmed_firmware_patched_bootloader_path(
     size_t directory_out_size,
     char *path_out,
     size_t path_out_size);
+
+// Frozen candidates for one explicit recovery confirmation.
+class ResmedBootloaderChoices {
+public:
+    struct Image {
+        char path[AC_STORAGE_PATH_MAX] = {};
+        char version[16] = {};
+        std::shared_ptr<const LargeByteBuffer> bytes;
+    };
+
+    void begin(StorageReadPort &port, const char *bid);
+    bool poll();
+    void clear();
+
+    const Image &patched() const { return patched_; }
+    const Image &openfgbl() const { return openfgbl_; }
+    const char *error() const { return error_; }
+
+private:
+    StorageBoundedFileLoader loader_;
+    ResmedBootloaderInspector inspector_;
+    Image patched_, openfgbl_;
+    char compatibility_version_[16] = {};
+    char error_[AC_STORAGE_ERROR_MAX] = {};
+    uint32_t generation_ = 0;
+    ResmedBootloaderKind checking_ = ResmedBootloaderKind::Unknown;
+};
 
 class ResmedFirmwareCatalogSnapshot {
 public:

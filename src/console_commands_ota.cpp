@@ -216,20 +216,18 @@ void handle_resmed_ota(Print &out,
                        info.major, info.minor, info.patch, info.build);
         }
         if (status.output_path.length()) {
-            out.print("[RESMED dump] output=\"");
-            out.print(status.output_path);
-            out.print("\"");
-            if (status.confirmation_required) {
-                out.print(" confirmation=");
-                out.print(AC_RESMED_DUMP_BOOTLOADER_CONFIRM);
-            }
-            if (status.recovery_path.length()) {
-                out.print(" bootloader=\"");
-                out.print(status.recovery_path);
-                out.print("\"");
-            }
-            out.println();
+            out.printf("[RESMED dump] output=\"%s\"\n", status.output_path.c_str());
         }
+        if (status.confirmation_required && status.recovery_path.length()) {
+            out.printf("[RESMED] bootloader=%s confirmation=%s\n",
+                       status.recovery_path.c_str(), AC_RESMED_DUMP_BOOTLOADER_CONFIRM);
+        }
+        if (status.confirmation_required && status.openfgbl_path.length()) {
+            out.printf("[RESMED] bootloader=%s version=%s confirmation=%s\n",
+                       status.openfgbl_path.c_str(), status.openfgbl_candidate.c_str(),
+                       AC_RESMED_OPENFGBL_CONFIRM);
+        }
+
         out.print("[RESMED prepare] state=");
         out.print(resmed_firmware_prepare_state_name(prepare.state));
         out.print(" file=\"");
@@ -263,7 +261,6 @@ void handle_resmed_ota(Print &out,
     }
 
     if (command == "abort") {
-        preparer.cancel();
         resmed_ota.abort("aborted_by_console");
         out.println("[RESMED OTA] aborted");
         return;
@@ -288,7 +285,7 @@ void handle_resmed_ota(Print &out,
         String confirm = rest.substring(strlen("dump confirm "));
         trim_inplace(confirm);
         if (resmed_ota.confirm_service_bootloader(confirm)) {
-            out.println("[RESMED OTA] patched bootloader install queued");
+            out.println("[RESMED OTA] bootloader install queued");
         } else {
             const ResmedOtaStatus status = resmed_ota.status();
             out.print("[RESMED OTA] confirmation rejected");
@@ -397,7 +394,7 @@ void handle_resmed_ota(Print &out,
 
         if (transport == ResmedFirmwareInstallTransport::Service &&
             !resmed_ota.status().can_available) {
-            out.println("[RESMED OTA] patched bootloader requires CAN");
+            out.println("[RESMED OTA] bootloader service requires CAN");
             return;
         }
 

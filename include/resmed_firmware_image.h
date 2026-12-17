@@ -165,6 +165,8 @@ public:
     ResmedBootloaderKind kind() const { return kind_; }
     const char *version() const { return version_; }
     uint8_t openfgbl_policy() const { return policy_; }
+    bool usable_for_recovery(ResmedBootloaderKind expected,
+                             const char *compatibility_version) const;
 
 private:
     const uint8_t *data_ = nullptr;
@@ -173,6 +175,7 @@ private:
     bool openfgbl_ = false;
     uint8_t policy_ = 0;
     bool service_cookie_ = false;
+    bool crc_valid_ = false;
     ResmedBootloaderKind kind_ = ResmedBootloaderKind::Unknown;
     char version_[16] = {};
 };

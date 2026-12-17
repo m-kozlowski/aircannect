@@ -1715,6 +1715,7 @@ void setup() {
                                   resmed_firmware_preparer,
                                   StorageService::stream_port(),
                                   StorageService::path_port(),
+                                  StorageService::read_port(),
                                   StorageService::upload_port(),
                                   config.as11_ota_key)) {
         Log::logf(CAT_OTA, LOG_ERROR,

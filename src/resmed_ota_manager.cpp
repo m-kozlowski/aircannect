@@ -154,6 +154,12 @@ struct ResmedOtaManager::ColdState {
     bool read_ota_key_configured = false;
     bool read_ota_key_matches = false;
     ResmedFirmwareDumpIdentity dump_identity;
+    ResmedBootloaderChoices choices;
+    std::string read_serial;
+    std::string read_bid;
+    bool service_known = false;
+    ResmedBootloaderKind recovery_kind = ResmedBootloaderKind::Unknown;
+    char recovery_version[16] = {};
     std::unique_ptr<LargeByteBuffer> dump_buffer;
     std::shared_ptr<const LargeByteBuffer> dump_pending_chunk;
     char dump_pending_error[AC_STORAGE_ERROR_MAX] = {};
@@ -178,6 +184,7 @@ bool ResmedOtaManager::begin(RpcRequestPort &rpc,
                              ResmedFirmwarePreparer &preparer,
                              StorageStreamPort &stream_port,
                              StoragePathPort &path_port,
+                             StorageReadPort &read_port,
                              StorageUploadPort &upload_port,
                              const String &ota_key) {
     if (cold_) return true;
@@ -199,6 +206,7 @@ bool ResmedOtaManager::begin(RpcRequestPort &rpc,
     preparer_ = &preparer;
     stream_port_ = &stream_port;
     path_port_ = &path_port;
+    read_port_ = &read_port;
     upload_port_ = &upload_port;
     ota_key_ = &ota_key;
     mbedtls_sha256_init(&sha_ctx_);
@@ -229,6 +237,7 @@ void ResmedOtaManager::poll(bool fgbl_service_reported) {
     poll_cleanup();
 
     const bool idle_timeout_phase =
+        cold_->status.phase == ResmedOtaPhase::BootloaderRequired ||
         cold_->status.phase == ResmedOtaPhase::Opening ||
         cold_->status.phase == ResmedOtaPhase::Ready ||
         cold_->status.phase == ResmedOtaPhase::Uploaded;
@@ -411,29 +420,26 @@ bool ResmedOtaManager::confirm_service_bootloader(const String &confirm) {
     ScopedLock lock(*this, 1000);
     if (!lock || !cold_ || !preparer_ ||
         !service_read_operation() ||
-        cold_->status.phase != ResmedOtaPhase::BootloaderRequired) {
+        cold_->status.phase != ResmedOtaPhase::BootloaderRequired ||
+        !cold_->status.confirmation_required || !recovery_device_ready()) {
         return false;
     }
-    if (confirm != AC_RESMED_DUMP_BOOTLOADER_CONFIRM) {
+    const bool open = confirm == AC_RESMED_OPENFGBL_CONFIRM;
+    const auto &image = open ? cold_->choices.openfgbl() : cold_->choices.patched();
+    if ((!open && confirm != AC_RESMED_DUMP_BOOTLOADER_CONFIRM) || !image.bytes) {
         cold_->status.last_error = "confirmation_required";
         return false;
     }
-    if (!cold_->status.recovery_available ||
-        !cold_->dump_identity.patched_bootloader_path[0]) {
-        set_error("patched_bootloader_not_found");
-        return false;
-    }
 
-    cold_->status.confirmation_required = false;
+    cold_->recovery_kind = open ? ResmedBootloaderKind::OpenFgbl
+                                : ResmedBootloaderKind::Patched;
+    copy_cstr(cold_->recovery_version, sizeof(cold_->recovery_version), image.version);
     cold_->status.phase = ResmedOtaPhase::PreparingBootloader;
     cold_->status.last_error = "";
-    cold_->status.last_result = "preparing_patched_bootloader";
-    dump_recovery_prepare_pending_ = true;
-    if (!preparer_->request(cold_->dump_identity.patched_bootloader_path,
-                            "patched.bin", false,
-                            ResmedFirmwareTarget::Fgbl,
-                            ResmedFirmwareInstallTransport::Rpc)) {
-        dump_recovery_prepare_pending_ = false;
+    cold_->status.last_result = "preparing_bootloader";
+    dump_recovery_prepare_pending_ = preparer_->request_bootloader(image.path, image.bytes);
+    clear_bootloader_choices();
+    if (!dump_recovery_prepare_pending_) {
         set_error("bootloader_prepare_rejected");
         return false;
     }
@@ -788,6 +794,7 @@ void ResmedOtaManager::abort(const char *reason) {
     ScopedLock lock(*this, 1000);
     if (!lock || !cold_) return;
 
+    if (preparer_) preparer_->cancel();
     const char *result = reason ? reason : "aborted";
     if (service_read_operation() &&
         dump_service_entered_) {
@@ -1064,13 +1071,14 @@ void ResmedOtaManager::poll_preparer_result() {
     if (dump_recovery_prepare_pending_) {
         dump_recovery_prepare_pending_ = false;
         if (cancelled || !firmware.valid()) {
-            (void)discard_prepared_firmware(firmware);
+            cold_->prepared = firmware;
             set_error(cancelled ? "bootloader_prepare_cancelled"
                                 : "bootloader_prepare_failed");
             return;
         }
         if (!begin_recovery_install(firmware)) {
-            (void)discard_prepared_firmware(firmware);
+            cold_->prepared = firmware;
+            schedule_prepared_cleanup();
             if (cold_->status.phase != ResmedOtaPhase::Error) {
                 set_error("bootloader_install_rejected");
             }
@@ -1100,7 +1108,7 @@ bool ResmedOtaManager::begin_recovery_install(
         set_error("can_transport_required");
         return false;
     }
-    if (!guard_device_idle_for_upgrade()) return false;
+    if (!recovery_device_ready()) return false;
 
     cold_->prepared = firmware;
     prepared_transfer_ = true;
@@ -1118,13 +1126,13 @@ bool ResmedOtaManager::begin_recovery_install(
     cold_->status.transport = ResmedFirmwareInstallTransport::Rpc;
     cold_->status.target = firmware.image.target;
     cold_->status.source_path = firmware.path;
-    cold_->status.last_result = "installing_patched_bootloader";
+    cold_->status.last_result = "installing_bootloader";
     last_activity_ms_ = millis();
 
     Log::logf(CAT_OTA, LOG_WARN,
-              "[RESMED] installing confirmed patched bootloader "
+              "[RESMED] installing confirmed bootloader "
               "version=%s path=%s\n",
-              cold_->dump_identity.bootloader_version, firmware.path);
+              cold_->recovery_version, firmware.source_path);
     return true;
 }
 
@@ -1193,6 +1201,18 @@ void ResmedOtaManager::poll_service_read() {
             poll_dump_path_check();
             return;
 
+        case ResmedOtaPhase::BootloaderRequired:
+            // ENTER can restart APPL. This phase lets the device service
+            // refresh identity, boot metadata and runtime over normal RPC.
+            if (!recovery_device_ready() || cold_->status.confirmation_required) return;
+
+            cold_->status.waiting = false;
+            cold_->status.confirmation_required = true;
+            cold_->status.recovery_available = true;
+            cold_->status.last_result = "bootloader_available";
+            cold_->status.last_error = "service_entry_timeout";
+            return;
+
         case ResmedOtaPhase::Dumping:
         case ResmedOtaPhase::Publishing:
             if (cold_->status.operation == ResmedOtaOperation::Dump) {
@@ -1207,7 +1227,6 @@ void ResmedOtaManager::poll_service_read() {
         case ResmedOtaPhase::Idle:
         case ResmedOtaPhase::Opening:
         case ResmedOtaPhase::EnteringService:
-        case ResmedOtaPhase::BootloaderRequired:
         case ResmedOtaPhase::PreparingBootloader:
         case ResmedOtaPhase::Erasing:
         case ResmedOtaPhase::Initiating:
@@ -1258,29 +1277,15 @@ void ResmedOtaManager::prepare_service_read() {
 
     cold_->status.phase = ResmedOtaPhase::CheckingStorage;
     dump_path_check_ = DumpPathCheck::Output;
-    (void)request_dump_path_check(dump_path_check_);
+    (void)request_dump_path_check();
 }
 
 bool ResmedOtaManager::capture_service_read_identity() {
     const As11DeviceState &state = device_->state();
     if (cold_->status.operation == ResmedOtaOperation::ReadOtaKey) {
-        char directory[AC_STORAGE_PATH_MAX] = {};
-        auto &identity = cold_->dump_identity;
-        if (!resmed_firmware_bootloader_version_from_text(
-                state.bootloader_identifier().c_str(),
-                identity.bootloader_version, sizeof(identity.bootloader_version)) ||
-            !resmed_firmware_patched_bootloader_path(
-                identity.bootloader_version, directory, sizeof(directory),
-                identity.patched_bootloader_path,
-                sizeof(identity.patched_bootloader_path))) {
-            set_error("firmware_identity_invalid");
-            return false;
-        }
-
         cold_->status.total_size = ResmedOtaKeyBytes;
         cold_->status.uploaded_bytes = 0;
         cold_->status.progress_percent = 0;
-        cold_->status.recovery_path = identity.patched_bootloader_path;
         cold_->status.last_result = "identity_ready";
         return true;
     }
@@ -1289,7 +1294,7 @@ bool ResmedOtaManager::capture_service_read_identity() {
         !resmed_firmware_dump_identity(
             state.product_name().c_str(),
             state.software_identifier().c_str(),
-            state.bootloader_identifier().c_str(), state.variant_id(),
+            state.variant_id(),
             cold_->dump_identity)) {
         set_error("firmware_identity_invalid");
         return false;
@@ -1310,32 +1315,22 @@ bool ResmedOtaManager::capture_service_read_identity() {
     cold_->status.progress_percent = 0;
     cold_->status.filename = cold_->dump_identity.filename;
     cold_->status.output_path = cold_->dump_identity.output_path;
-    cold_->status.recovery_path =
-        cold_->dump_identity.patched_bootloader_path;
     cold_->status.last_result = "identity_ready";
     return true;
 }
 
-bool ResmedOtaManager::request_dump_path_check(DumpPathCheck check) {
-    if (!path_port_ || dump_path_ticket_.valid() ||
-        check == DumpPathCheck::None) {
-        return false;
-    }
+bool ResmedOtaManager::request_dump_path_check() {
+    if (!path_port_ || dump_path_ticket_.valid()) return false;
 
-    const char *path = cold_->dump_identity.patched_bootloader_path;
-    if (check == DumpPathCheck::Output) {
-        path = cold_->dump_identity.output_path;
-    }
     dump_path_generation_++;
     if (dump_path_generation_ == 0) dump_path_generation_++;
 
     StoragePathCommand command;
     command.operation = StoragePathOperation::Stat;
-    command.source = path;
+    command.source = cold_->dump_identity.output_path;
     command.generation = dump_path_generation_;
     const OperationSubmission submission = path_port_->request(command);
     if (submission.accepted()) {
-        dump_path_check_ = check;
         dump_path_ticket_ = submission.ticket;
         cold_->status.waiting = true;
         return true;
@@ -1347,12 +1342,16 @@ bool ResmedOtaManager::request_dump_path_check(DumpPathCheck check) {
 }
 
 void ResmedOtaManager::poll_dump_path_check() {
+    if (dump_path_check_ == DumpPathCheck::Bootloader) {
+        poll_bootloader_choices();
+        return;
+    }
     if (dump_path_check_ == DumpPathCheck::None) {
         set_error("firmware_path_check_missing");
         return;
     }
     if (!dump_path_ticket_.valid()) {
-        (void)request_dump_path_check(dump_path_check_);
+        (void)request_dump_path_check();
         return;
     }
 
@@ -1368,31 +1367,24 @@ void ResmedOtaManager::poll_dump_path_check() {
         return;
     }
 
-    const DumpPathCheck completed = dump_path_check_;
     dump_path_check_ = DumpPathCheck::None;
-    if (completed == DumpPathCheck::Output) {
-        if (completion.exists) {
-            set_error("firmware_dump_exists");
-            return;
-        }
-        (void)begin_service_read();
+    if (completion.exists) {
+        set_error("firmware_dump_exists");
         return;
     }
 
-    if (!completion.exists || completion.directory || completion.size == 0) {
-        set_error("patched_bootloader_not_found");
-        return;
-    }
-
-    cold_->status.phase = ResmedOtaPhase::BootloaderRequired;
-    cold_->status.confirmation_required = true;
-    cold_->status.recovery_available = true;
-    cold_->status.last_result = "patched_bootloader_available";
-    cold_->status.last_error = "service_entry_timeout";
+    (void)begin_service_read();
 }
 
 bool ResmedOtaManager::begin_service_read() {
-    if (!service_owned_) return enter_service();
+    if (!service_owned_) {
+        const auto &state = device_->state();
+        cold_->read_serial = state.serial_number();
+        cold_->read_bid = state.bootloader_identifier();
+        cold_->service_known = state.bootloader().openfgbl_version[0] ||
+                               cold_->service_info.openfgbl || fgbl_service_reported_;
+        return enter_service();
+    }
 
     return cold_->status.operation == ResmedOtaOperation::ReadOtaKey
         ? submit_ota_key_read() : begin_dump_upload();
@@ -1621,12 +1613,90 @@ void ResmedOtaManager::finish_dump_read(
 void ResmedOtaManager::require_service_bootloader() {
     release_service();
     dump_service_entered_ = false;
+    if (cold_->service_known || cold_->recovery_kind != ResmedBootloaderKind::Unknown) {
+        set_error("service_entry_timeout");
+        return;
+    }
+
+    if (cold_->read_serial.empty()) {
+        set_error("firmware_identity_invalid");
+        return;
+    }
+
     cold_->status.phase = ResmedOtaPhase::CheckingStorage;
-    cold_->status.waiting = false;
-    cold_->status.last_result = "checking_patched_bootloader";
-    cold_->status.last_error = "service_entry_timeout";
+    cold_->status.waiting = true;
+    cold_->status.last_result = "checking_bootloaders";
     dump_path_check_ = DumpPathCheck::Bootloader;
-    (void)request_dump_path_check(dump_path_check_);
+    cold_->choices.begin(*read_port_, cold_->read_bid.c_str());
+}
+
+void ResmedOtaManager::poll_bootloader_choices() {
+    auto &choices = cold_->choices;
+    if (!choices.poll()) return;
+
+    dump_path_check_ = DumpPathCheck::None;
+    if (*choices.error()) {
+        set_error(choices.error());
+        return;
+    }
+
+    const auto &patched = choices.patched();
+    const auto &open = choices.openfgbl();
+    if (!patched.bytes && !open.bytes) {
+        set_error("service_bootloader_not_found");
+        return;
+    }
+
+    auto &status = cold_->status;
+    if (patched.bytes) status.recovery_path = patched.path;
+    if (open.bytes) {
+        status.openfgbl_path = open.path;
+        status.openfgbl_candidate = open.version;
+    }
+
+    last_activity_ms_ = millis();
+    status.phase = ResmedOtaPhase::BootloaderRequired;
+    status.last_result = "waiting_for_application";
+}
+
+bool ResmedOtaManager::recovery_device_ready() {
+    const auto &state = device_->state();
+    const auto &boot = state.bootloader();
+
+    if (!boot.queried || state.therapy_state() == As11TherapyState::Unknown) {
+        if (!cold_->status.waiting) set_error("recovery_device_unavailable");
+        return false;
+    }
+
+    if (state.model() != ResmedDeviceModel::AirSense11 ||
+        state.serial_number() != cold_->read_serial ||
+        state.bootloader_identifier() != cold_->read_bid) {
+        set_error("recovery_device_changed");
+        return false;
+    }
+
+    if (boot.openfgbl_version[0] || fgbl_service_reported_) {
+        set_error("service_entry_timeout");
+        return false;
+    }
+
+    if (boot.unsupported_policy ||
+        (boot.policy.value_or(0) & OpenFgblDenyBootloader0005)) {
+        set_error("bootloader_replacement_denied");
+        return false;
+    }
+
+    return guard_device_idle_for_upgrade();
+}
+
+void ResmedOtaManager::clear_bootloader_choices() {
+    cold_->choices.clear();
+    auto &status = cold_->status;
+    status.recovery_path = "";
+    status.openfgbl_path = "";
+    status.openfgbl_candidate = "";
+    status.confirmation_required = false;
+    status.recovery_available = false;
 }
 
 void ResmedOtaManager::complete_service_read() {
@@ -1898,11 +1968,6 @@ void ResmedOtaManager::handle_service_response(
     if (completed == ServiceWaitingFor::Enter &&
         service_read_operation() &&
         header.status == AS11_SERVICE_STATUS_ENTRY_TIMEOUT) {
-        if (cold_->status.bootloader.openfgbl_version[0] ||
-            cold_->service_info.openfgbl || fgbl_service_reported_) {
-            set_error("service_entry_timeout");
-            return;
-        }
         require_service_bootloader();
         return;
     }
@@ -1931,6 +1996,14 @@ void ResmedOtaManager::handle_service_response(
         }
 
         const auto &info = cold_->service_info;
+        if (cold_->recovery_kind != ResmedBootloaderKind::Unknown &&
+            ((cold_->recovery_kind == ResmedBootloaderKind::OpenFgbl) != info.openfgbl ||
+             (info.openfgbl && strcmp(info.build + strlen("OpenFGBL "),
+                                      cold_->recovery_version)))) {
+            set_error("bootloader_identity_mismatch");
+            return;
+        }
+
         Log::logf(CAT_OTA, LOG_INFO,
                   "[RESMED] service %s version=%u.%u.%u build=%s\n",
                   completed == ServiceWaitingFor::Probe ? "attached" : "entered",
@@ -2557,6 +2630,11 @@ void ResmedOtaManager::clear_session() {
     memset(cold_->read_ota_key, 0, sizeof(cold_->read_ota_key));
     cold_->read_ota_key_configured = false;
     cold_->read_ota_key_matches = false;
+    clear_bootloader_choices();
+    cold_->read_serial.clear();
+    cold_->read_bid.clear();
+    cold_->service_known = false;
+    cold_->recovery_kind = ResmedBootloaderKind::Unknown;
     cold_->dump_identity = {};
     cold_->dump_pending_error[0] = '\0';
     dump_identity_revision_ = 0;
@@ -2610,6 +2688,11 @@ void ResmedOtaManager::set_error(const char *error) {
 }
 
 void ResmedOtaManager::finish_error(const char *error) {
+    if (dump_recovery_prepare_pending_) {
+        preparer_->cancel();
+        dump_recovery_prepare_pending_ = false;
+    }
+
     memset(cold_->read_ota_key, 0, sizeof(cold_->read_ota_key));
     cold_->status.ota_key_result_id = 0;
     cold_->application.clear(*device_, *rpc_, millis());
@@ -2624,6 +2707,7 @@ void ResmedOtaManager::finish_error(const char *error) {
     cold_->status.phase = ResmedOtaPhase::Error;
     cold_->status.waiting = false;
     cold_->status.last_error = error ? error : "error";
+    clear_bootloader_choices();
     waiting_for_ = WaitingFor::None;
     pending_block_offset_ = 0;
     pending_block_bytes_ = 0;

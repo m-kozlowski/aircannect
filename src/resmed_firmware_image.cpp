@@ -424,8 +424,9 @@ bool ResmedBootloaderInspector::poll() {
         (static_cast<uint16_t>(data_[PayloadBytes]) << 8) |
         data_[PayloadBytes + 1];
 
+    crc_valid_ = crc_ == stored_crc;
     if (openfgbl_) {
-        if (crc_ == stored_crc) kind_ = ResmedBootloaderKind::OpenFgbl;
+        if (crc_valid_) kind_ = ResmedBootloaderKind::OpenFgbl;
     } else if (service_cookie_) {
         kind_ = ResmedBootloaderKind::Patched;
     } else if (memcmp(data_ + AC_RESMED_FGBL_BOOT_ID_OFFSET,
@@ -436,6 +437,15 @@ bool ResmedBootloaderInspector::poll() {
 
     data_ = nullptr;
     return true;
+}
+
+bool ResmedBootloaderInspector::usable_for_recovery(
+    ResmedBootloaderKind expected, const char *compatibility_version) const {
+    if (!crc_valid_ || kind_ != expected) return false;
+    if (kind_ == ResmedBootloaderKind::OpenFgbl) return !(policy_ & 0xf0);
+
+    return kind_ == ResmedBootloaderKind::Patched && compatibility_version &&
+           !strcmp(version_, compatibility_version);
 }
 
 const char *resmed_firmware_image_kind_name(ResmedFirmwareImageKind kind) {
