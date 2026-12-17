@@ -85,7 +85,9 @@ requiring it to be added to the repository first.
 
 **Dump firmware** reads the complete internal firmware through the
 bootloader service and saves it in the repository. This requires physical
-CAN and a compatible bootloader. The resulting name has the form:
+CAN and a compatible bootloader. If AirCANnect enters service mode for a read,
+it restarts the Air11 afterwards. If service mode was already active,
+the Air11 stays in it. The resulting name has the form:
 
 ```text
 dump-<family>-<firmware-version>_vid<NN>.bin
@@ -102,7 +104,7 @@ The service protocol itself is documented in
 ## Reading the OTA key
 
 **Read OTA key** in the **Bootloader service** section reads the connected
-Air11's key over CAN and restarts the device. It requires a compatible patched
+Air11's key over CAN. It requires a compatible service
 bootloader, with the same confirmed installation fallback as **Dump firmware**.
 
 The result dialog shows the key and lets you copy it or save it as

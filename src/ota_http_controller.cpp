@@ -198,6 +198,21 @@ void build_resmed_ota_json(JsonOut &json,
     json_add_bool(json, "recovery_available", status.recovery_available);
     json_add_bool(json, "can_available", status.can_available);
     json_add_bool(json, "fgbl_service_reported", status.fgbl_service_reported);
+    const auto &service = status.service_info;
+    if (service.build[0]) {
+        char version[12];
+        snprintf(version, sizeof(version), "%u.%u.%u", service.major,
+                 service.minor, service.patch);
+        json_add_string(json, "service_version", version);
+        json_add_string(json, "service_build", service.build);
+
+        const auto &flags = status.service_security;
+        json_add_int(json, "service_security", flags.security);
+        json_add_int(json, "service_secure_area", flags.secure_area);
+        json_add_int(json, "service_signed_regions", flags.signed_regions);
+        json_add_int(json, "service_allow_loader_0005", flags.allow_loader_0005);
+    }
+
     const auto &boot = status.bootloader;
     if (boot.openfgbl_version[0]) {
         json_add_string(json, "openfgbl_version", boot.openfgbl_version);

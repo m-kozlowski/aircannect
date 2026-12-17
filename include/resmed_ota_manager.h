@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <string>
 
+#include "as11_service_protocol.h"
 #include "board.h"
 #include "operation_outcome.h"
 #include "resmed_bootloader.h"
@@ -22,7 +23,6 @@ static constexpr char AC_RESMED_DUMP_BOOTLOADER_CONFIRM[] =
 
 class As11DeviceService;
 class As11ServiceManager;
-struct As11ServicePacketHeader;
 class LargeByteBuffer;
 class StoragePathPort;
 class StorageStreamPort;
@@ -72,6 +72,8 @@ struct ResmedOtaStatus {
     bool can_available = false;
     bool fgbl_service_reported = false;
     ResmedBootloaderInfo bootloader;
+    As11ServiceInfo service_info;
+    As11ServiceSecurity service_security;
     uint32_t ota_key_result_id = 0;
     size_t total_size = 0;
     size_t uploaded_bytes = 0;
@@ -151,7 +153,9 @@ private:
 
     enum class ServiceWaitingFor : uint8_t {
         None,
+        Probe,
         Enter,
+        Security,
         Read,
         Erase,
         Write,
@@ -204,7 +208,9 @@ private:
     bool capture_service_read_identity();
     bool request_dump_path_check(DumpPathCheck check);
     void poll_dump_path_check();
+    void prepare_service_read();
     bool begin_service_read();
+    void complete_service_read();
     bool begin_dump_upload();
     void poll_dump_upload();
     bool submit_dump_read();
@@ -215,6 +221,9 @@ private:
     void finish_firmware_dump();
     void cancel_dump_upload();
 
+    bool probe_service();
+    bool enter_service();
+    void service_ready();
     bool begin_service_install();
     void poll_service_completion();
     void poll_service_transfer();
@@ -223,7 +232,8 @@ private:
                                 size_t payload_size,
                                 ServiceWaitingFor waiting_for);
     void handle_service_response(
-        const std::shared_ptr<const LargeByteBuffer> &response);
+        const std::shared_ptr<const LargeByteBuffer> &response,
+        const As11ServicePacketHeader &header);
     bool submit_service_erase();
     bool submit_service_write();
     bool submit_service_write_lz4(bool &submitted);

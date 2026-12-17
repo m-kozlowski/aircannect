@@ -30,6 +30,30 @@ static constexpr uint8_t AS11_SERVICE_COMMAND_WRITE = 0x05;
 static constexpr uint8_t AS11_SERVICE_COMMAND_RESET = 0x06;
 static constexpr uint8_t AS11_SERVICE_COMMAND_READ_LZ4 = 0x07;
 static constexpr uint8_t AS11_SERVICE_COMMAND_WRITE_LZ4 = 0x08;
+static constexpr uint8_t AS11_SERVICE_COMMAND_SECURITY_INFO = 0x09;
+
+struct As11ServiceInfo {
+    uint8_t major = 0, minor = 0, patch = 0;
+    char build[17] = {};
+    bool openfgbl = false;
+
+    bool common_security() const { return major || minor >= 16; }
+};
+
+struct As11ServiceSecurity {
+    static constexpr uint8_t Unknown = 0xff;
+    uint8_t security = Unknown;
+    uint8_t secure_area = Unknown;
+    uint8_t signed_loader = Unknown;
+    uint8_t signed_regions = Unknown;
+    uint8_t signed_container = Unknown;
+    uint8_t allow_loader_0005 = Unknown;
+    uint8_t allow_loader_0006 = Unknown;
+};
+
+bool as11_service_info(const uint8_t *payload, size_t size, As11ServiceInfo &out);
+bool as11_service_security(const uint8_t *payload, size_t size, bool common,
+                           As11ServiceSecurity &out);
 
 // Response status
 static constexpr uint8_t AS11_SERVICE_STATUS_OK = 0x00;

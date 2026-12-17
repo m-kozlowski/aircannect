@@ -29,6 +29,7 @@ const char *as11_service_transaction_error_name(
             return "flow_control_failed";
         case As11ServiceTransactionError::FlowControlOverflow:
             return "flow_control_overflow";
+        case As11ServiceTransactionError::ProbeSilent: return "probe_silent";
         case As11ServiceTransactionError::FlowControlTimeout:
             return "flow_control_timeout";
         case As11ServiceTransactionError::ReassemblyFailed:
@@ -437,6 +438,7 @@ void As11ServiceManager::handle_request_flow_control(
         return;
     }
 
+    flow_control_seen_ = true;
     const bool entry_ready = state_ == State::EntryProbing;
     phase_activity_ms_ = now_ms;
     if (flow_control.status == As11IsoTpFlowStatus::Wait) {
@@ -703,6 +705,7 @@ void As11ServiceManager::handle_complete_response(size_t packet_size,
         begin_tcp_reset_boot_wait(now_ms);
     }
 
+    response_header_ = header;
     if (entry_info_pending_ &&
         !translate_entry_info_response(header, now_ms)) {
         return;
@@ -777,6 +780,8 @@ bool As11ServiceManager::publish_entry_response(
         return false;
     }
 
+    response_header_ = {entry_protocol_version_, AS11_SERVICE_COMMAND_ENTER, status,
+                        entry_sequence_, static_cast<uint16_t>(payload_size)};
     response_ = LargeByteBuffer::freeze(std::move(response));
     close_after_response_ = close_after_send;
     return true;
@@ -901,6 +906,13 @@ void As11ServiceManager::poll(uint32_t now_ms) {
     if (state_ == State::WaitingRequestFlowControl &&
         millis_elapsed_at_least(now_ms, phase_activity_ms_,
                                 AC_AS11_SERVICE_REASSEMBLY_TIMEOUT_MS)) {
+        if (owner_ == As11ServiceOwner::ResmedOta &&
+            request_command_ == AS11_SERVICE_COMMAND_INFO &&
+            !flow_control_seen_ && !entry_info_pending_) {
+            fail(As11ServiceTransactionError::ProbeSilent);
+            return;
+        }
+
         Log::logf(CAT_CAN, LOG_WARN,
                   "[SERVICE] flow control timeout command=%u sequence=%u "
                   "tx_frames=%u elapsed_ms=%lu\n",
@@ -931,13 +943,15 @@ void As11ServiceManager::poll(uint32_t now_ms) {
 bool As11ServiceManager::take_response(
     As11ServiceOwner owner,
     std::shared_ptr<const LargeByteBuffer> &response,
-    bool &close_after_send) {
+    bool &close_after_send,
+    As11ServicePacketHeader *header) {
     response.reset();
     close_after_send = false;
     if (release_pending_) return false;
     if (owner == As11ServiceOwner::None || owner_ != owner) return false;
     if (state_ != State::ResponseReady || !response_) return false;
 
+    if (header) *header = response_header_;
     response = std::move(response_);
     close_after_send = close_after_response_;
     clear_transaction();
@@ -993,6 +1007,7 @@ void As11ServiceManager::clear_transaction() {
     request_st_min_ms_ = 0;
     request_frame_count_ = 0;
     response_frame_count_ = 0;
+    flow_control_seen_ = false;
     request_sequence_ = 0;
     request_command_ = 0;
     entry_info_pending_ = false;

@@ -210,6 +210,11 @@ void handle_resmed_ota(Print &out,
             out.print(status.last_error);
         }
         out.println();
+        if (status.service_info.build[0]) {
+            const auto &info = status.service_info;
+            out.printf("[RESMED] service=%u.%u.%u build=%s\n",
+                       info.major, info.minor, info.patch, info.build);
+        }
         if (status.output_path.length()) {
             out.print("[RESMED dump] output=\"");
             out.print(status.output_path);

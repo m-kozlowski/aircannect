@@ -692,14 +692,17 @@
     function renderResmedOta(data) {
       resmedCanAvailable = data.can_available !== false;
       const bootloader = document.getElementById("resmedBootloader");
-      bootloader.hidden = !data.openfgbl_version;
-      bootloader.textContent = data.openfgbl_version ? "OpenFGBL " + data.openfgbl_version : "";
+      bootloader.textContent = data.service_build
+        ? data.service_build + " · " + data.service_version
+        : data.openfgbl_version ? "OpenFGBL " + data.openfgbl_version : "";
+      bootloader.hidden = !bootloader.textContent;
+
       const transport = document.getElementById("resmedOtaTransport");
       if (transport) {
         transport.disabled = data.active || resmedDirectUploadBusy;
         if (!resmedTransportChosen && !transport.disabled) {
           transport.value = resmedCanAvailable &&
-            (data.fgbl_service_reported === true || data.openfgbl_version)
+            (data.fgbl_service_reported === true || data.openfgbl_version || data.service_build)
             ? "service" : "rpc";
         }
       }

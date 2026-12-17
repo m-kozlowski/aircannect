@@ -8,6 +8,7 @@
 #include "crc16.h"
 #include "crc32.h"
 #include "little_endian.h"
+#include "resmed_bootloader.h"
 #include "runtime_clock.h"
 
 namespace aircannect {
@@ -35,6 +36,74 @@ bool service_protocol_supported(uint8_t protocol_version) {
 }
 
 }  // namespace
+
+bool as11_service_info(const uint8_t *payload, size_t size, As11ServiceInfo &out) {
+    if (!payload || size != 19) return false;
+
+    As11ServiceInfo info{payload[0], payload[1], payload[2]};
+    for (size_t i = 0; i < 16 && payload[3 + i]; ++i) {
+        const uint8_t c = payload[3 + i];
+        if (c < 0x20 || c > 0x7e) return false;
+        info.build[i] = static_cast<char>(c);
+    }
+
+    const std::string_view build(info.build);
+    constexpr std::string_view prefix("OpenFGBL ");
+    info.openfgbl = build.substr(0, prefix.size()) == prefix &&
+                    openfgbl_version_valid(build.substr(prefix.size()));
+    out = info;
+    return true;
+}
+
+bool as11_service_security(const uint8_t *p, size_t size, bool common,
+                           As11ServiceSecurity &out) {
+    if (!p || size < 3) return false;
+
+    As11ServiceSecurity result;
+    result.security = p[0];
+    result.secure_area = p[1];
+    size_t header = 0;
+
+    // fgbl-service-core SECURITY_INFO. The legacy selector identifies
+    // its layout by length, independently of the compatibility BID.
+    if (common) {
+        if (size != 7 && size != 39 && size != 71) return false;
+
+        header = 7;
+        result.signed_loader = p[2];
+        result.signed_regions = p[3];
+        result.signed_container = p[4];
+        result.allow_loader_0005 = p[5];
+        result.allow_loader_0006 = p[6];
+    } else if (size == 4 || size == 36) {
+        header = 4;
+        result.signed_loader = result.signed_regions = p[2];
+        result.signed_container = p[3];
+    } else {
+        if ((size != 3 && size != 35 && size != 67) || (p[2] & 0xf0)) return false;
+
+        header = 3;
+        result.signed_loader = 0;
+        result.signed_regions = (p[2] & OpenFgblRequireSignedRegions) != 0;
+        result.signed_container = p[2] & 1;
+        result.allow_loader_0005 = !(p[2] & OpenFgblDenyBootloader0005);
+        result.allow_loader_0006 = !(p[2] & 8);
+    }
+
+    for (size_t i = 0; i < (header == 3 ? 2 : header); ++i) {
+        const bool ota = common ? i >= 4 : i == 3;
+        if (p[i] != As11ServiceSecurity::Unknown && p[i] > (ota ? 2 : 1)) return false;
+    }
+
+    if (size == header && header != 4 &&
+        (result.signed_loader == 1 || result.signed_regions == 1 ||
+         result.signed_container == 1)) return false;
+
+    if (size == header + 64 && !memcmp(p + header, p + header + 32, 32)) return false;
+
+    out = result;
+    return true;
+}
 
 const char *as11_service_packet_error_name(As11ServicePacketError error) {
     switch (error) {

@@ -138,6 +138,10 @@ const char *resmed_ota_phase_name(ResmedOtaPhase phase) {
 
 struct ResmedOtaManager::ColdState {
     ResmedOtaStatus status;
+    As11ServiceInfo service_info;
+    As11ServiceSecurity service_security;
+    uint32_t service_peer = 0;
+
     uint8_t pending_block[AC_RESMED_OTA_MAX_BLOCK_BYTES] = {};
 
     ResmedPreparedFirmware prepared;
@@ -209,6 +213,12 @@ void ResmedOtaManager::poll(bool fgbl_service_reported) {
 
     fgbl_service_reported_ = fgbl_service_reported;
     cold_->status.bootloader = device_->state().bootloader();
+    const uint32_t peer = device_->state().bootloader_revision();
+    if (peer != cold_->service_peer) {
+        cold_->service_peer = peer;
+        cold_->service_info = {};
+        cold_->service_security = {};
+    }
 
     poll_preparer_result();
     poll_rpc_completion();
@@ -251,7 +261,13 @@ void ResmedOtaManager::set_can_available(bool available) {
     ScopedLock lock(*this, 1000);
     if (!lock) return;
 
-    if (can_available_ != available) fgbl_service_reported_ = false;
+    if (can_available_ != available) {
+        fgbl_service_reported_ = false;
+        if (cold_) {
+            cold_->service_info = {};
+            cold_->service_security = {};
+        }
+    }
     can_available_ = available;
     if (available || !cold_) return;
 
@@ -385,7 +401,11 @@ bool ResmedOtaManager::request_service_read(ResmedOtaOperation operation) {
     cold_->status.operation = operation;
     if (!guard_device_idle_for_upgrade()) return false;
 
-    return begin_service_read_identity_refresh(false);
+    cold_->status.transport = ResmedFirmwareInstallTransport::Service;
+    cold_->status.target = operation == ResmedOtaOperation::ReadOtaKey
+        ? "SPIN" : "FGCB";
+    service_started_ms_ = millis();
+    return probe_service();
 }
 
 bool ResmedOtaManager::confirm_service_bootloader(const String &confirm) {
@@ -856,6 +876,10 @@ ResmedOtaStatus ResmedOtaManager::status() const {
     ResmedOtaStatus status = cold_ ? cold_->status : ResmedOtaStatus{};
     status.can_available = can_available_;
     status.fgbl_service_reported = fgbl_service_reported_;
+    if (cold_ && can_available_) {
+        status.service_info = cold_->service_info;
+        status.service_security = cold_->service_security;
+    }
     return status;
 }
 
@@ -1207,16 +1231,7 @@ void ResmedOtaManager::poll_service_read() {
     switch (cold_->status.phase) {
         case ResmedOtaPhase::ReadingIdentity:
             if (device_->identity_revision() != dump_identity_revision_) {
-                if (!capture_service_read_identity()) return;
-
-                if (cold_->status.operation == ResmedOtaOperation::ReadOtaKey) {
-                    (void)begin_service_read();
-                    return;
-                }
-
-                cold_->status.phase = ResmedOtaPhase::CheckingStorage;
-                dump_path_check_ = DumpPathCheck::Output;
-                (void)request_dump_path_check(dump_path_check_);
+                prepare_service_read();
                 return;
             }
             if (millis_elapsed_at_least(millis(), dump_identity_started_ms_,
@@ -1284,6 +1299,19 @@ bool ResmedOtaManager::begin_service_read_identity_refresh(bool after_recovery) 
         return false;
     }
     return true;
+}
+
+void ResmedOtaManager::prepare_service_read() {
+    if (!capture_service_read_identity()) return;
+
+    if (cold_->status.operation == ResmedOtaOperation::ReadOtaKey) {
+        (void)begin_service_read();
+        return;
+    }
+
+    cold_->status.phase = ResmedOtaPhase::CheckingStorage;
+    dump_path_check_ = DumpPathCheck::Output;
+    (void)request_dump_path_check(dump_path_check_);
 }
 
 bool ResmedOtaManager::capture_service_read_identity() {
@@ -1417,21 +1445,10 @@ void ResmedOtaManager::poll_dump_path_check() {
 }
 
 bool ResmedOtaManager::begin_service_read() {
-    if (!service_ || !service_->acquire(As11ServiceOwner::ResmedOta)) {
-        set_error("service_busy");
-        return false;
-    }
+    if (!service_owned_) return enter_service();
 
-    service_owned_ = true;
-    service_started_ms_ = millis();
-    service_reset_attempts_ = 0;
-    service_reset_accepted_ms_ = 0;
-    service_reset_boot_revision_ = 0;
-    dump_service_entered_ = false;
-    cold_->status.phase = ResmedOtaPhase::EnteringService;
-    cold_->status.last_result = "entering_service";
-    return submit_service_request(AS11_SERVICE_COMMAND_ENTER, nullptr, 0,
-                                  ServiceWaitingFor::Enter);
+    return cold_->status.operation == ResmedOtaOperation::ReadOtaKey
+        ? submit_ota_key_read() : begin_dump_upload();
 }
 
 bool ResmedOtaManager::begin_dump_upload() {
@@ -1515,7 +1532,7 @@ void ResmedOtaManager::poll_dump_upload() {
             cold_->status.uploaded_bytes = cold_->status.total_size;
             update_progress();
             cold_->status.last_result = "dump_published";
-            (void)submit_service_reset();
+            complete_service_read();
             return;
 
         case StorageUploadState::Cancelled:
@@ -1560,7 +1577,7 @@ void ResmedOtaManager::finish_ota_key_read(
 
     cold_->status.uploaded_bytes = ResmedOtaKeyBytes;
     update_progress();
-    (void)submit_service_reset();
+    complete_service_read();
 }
 
 bool ResmedOtaManager::submit_dump_read() {
@@ -1665,6 +1682,40 @@ void ResmedOtaManager::require_service_bootloader() {
     (void)request_dump_path_check(dump_path_check_);
 }
 
+void ResmedOtaManager::complete_service_read() {
+    // Restore the application only when this operation initiated ENTER.
+    if (dump_service_entered_) {
+        (void)submit_service_reset();
+        return;
+    }
+
+    if (dump_error_reset_pending_) {
+        dump_error_reset_pending_ = false;
+        finish_error(cold_->dump_pending_error);
+        return;
+    }
+
+    if (cold_->status.operation == ResmedOtaOperation::ReadOtaKey) {
+        cold_->status.phase = ResmedOtaPhase::Complete;
+        cold_->status.waiting = false;
+        cold_->status.last_result = "ota_key_ready";
+        // ConfigService mutates its String on this same main loop;
+        // the HTTP result consumer must not read that String concurrently.
+        cold_->read_ota_key_configured = ota_key_ && ota_key_->length() != 0;
+        cold_->read_ota_key_matches = cold_->read_ota_key_configured &&
+            ota_key_->equalsIgnoreCase(cold_->read_ota_key);
+
+        if (++ota_key_result_generation_ > INT32_MAX) {
+            ota_key_result_generation_ = 1;
+        }
+        cold_->status.ota_key_result_id = ota_key_result_generation_;
+        dump_service_entered_ = false;
+        release_service();
+    } else {
+        finish_firmware_dump();
+    }
+}
+
 void ResmedOtaManager::finish_firmware_dump() {
     const uint32_t elapsed_ms = millis() - service_started_ms_;
     Log::logf(CAT_OTA, LOG_INFO,
@@ -1700,13 +1751,7 @@ bool ResmedOtaManager::begin_service_install() {
         set_error("service_range_invalid");
         return false;
     }
-    if (!service_owned_ &&
-        !service_->acquire(As11ServiceOwner::ResmedOta)) {
-        set_error("service_busy");
-        return false;
-    }
 
-    service_owned_ = true;
     service_erase_offset_ = cold_->prepared.image.flash_start;
     service_started_ms_ = millis();
     service_reset_attempts_ = 0;
@@ -1716,7 +1761,6 @@ bool ResmedOtaManager::begin_service_install() {
     service_write_lz4_supported_ = true;
     cold_->service_lz4_state.reset();
     cold_->status.xfer_block_size = AS11_SERVICE_V2_WRITE_DATA_MAX_BYTES;
-    cold_->status.phase = ResmedOtaPhase::EnteringService;
 
     Log::logf(
         CAT_OTA, LOG_INFO,
@@ -1728,6 +1772,32 @@ bool ResmedOtaManager::begin_service_install() {
         static_cast<unsigned>(cold_->status.total_size /
                               ServiceFgcbEraseBytes));
 
+    return probe_service();
+}
+
+bool ResmedOtaManager::probe_service() {
+    if (!service_owned_ && !service_->acquire(As11ServiceOwner::ResmedOta)) {
+        set_error("service_busy");
+        return false;
+    }
+
+    service_owned_ = true;
+    cold_->status.phase = ResmedOtaPhase::EnteringService;
+    cold_->status.last_result = "probing_service";
+    return submit_service_request(AS11_SERVICE_COMMAND_INFO, nullptr, 0,
+                                  ServiceWaitingFor::Probe);
+}
+
+bool ResmedOtaManager::enter_service() {
+    if (!guard_device_idle_for_upgrade()) return false;
+    if (!service_->acquire(As11ServiceOwner::ResmedOta)) {
+        set_error("service_busy");
+        return false;
+    }
+
+    service_owned_ = true;
+    cold_->status.phase = ResmedOtaPhase::EnteringService;
+    cold_->status.last_result = "entering_service";
     return submit_service_request(AS11_SERVICE_COMMAND_ENTER, nullptr, 0,
                                   ServiceWaitingFor::Enter);
 }
@@ -1737,6 +1807,18 @@ void ResmedOtaManager::poll_service_completion() {
 
     As11ServiceTransactionError error;
     if (service_->take_error(As11ServiceOwner::ResmedOta, error)) {
+        if (service_waiting_for_ == ServiceWaitingFor::Probe &&
+            error == As11ServiceTransactionError::ProbeSilent) {
+            release_service();
+            cold_->status.waiting = false;
+            if (service_read_operation()) {
+                (void)begin_service_read_identity_refresh(false);
+            } else {
+                (void)enter_service();
+            }
+            return;
+        }
+
         char reason[64];
         snprintf(reason, sizeof(reason), "service_%s",
                  as11_service_transaction_error_name(error));
@@ -1746,13 +1828,13 @@ void ResmedOtaManager::poll_service_completion() {
 
     std::shared_ptr<const LargeByteBuffer> response;
     bool close_after_send = false;
+    As11ServicePacketHeader header;
     if (!service_->take_response(As11ServiceOwner::ResmedOta, response,
-                                 close_after_send)) {
+                                 close_after_send, &header)) {
         return;
     }
 
-    (void)close_after_send;
-    handle_service_response(response);
+    handle_service_response(response, header);
 }
 
 void ResmedOtaManager::poll_service_transfer() {
@@ -1828,50 +1910,26 @@ bool ResmedOtaManager::submit_service_request(
 }
 
 void ResmedOtaManager::handle_service_response(
-    const std::shared_ptr<const LargeByteBuffer> &response) {
+    const std::shared_ptr<const LargeByteBuffer> &response,
+    const As11ServicePacketHeader &header) {
     if (!response || service_waiting_for_ == ServiceWaitingFor::None) {
         set_error("service_response_missing");
         return;
     }
 
-    As11ServicePacketHeader header;
-    const As11ServicePacketError packet_error = as11_service_validate_packet(
-        response->data(), response->size(), header);
+    // As11ServiceManager has checked framing, command and sequence.
     const ServiceWaitingFor completed = service_waiting_for_;
     service_waiting_for_ = ServiceWaitingFor::None;
     cold_->status.waiting = false;
     last_activity_ms_ = millis();
 
-    uint8_t expected_command = 0;
-    switch (completed) {
-        case ServiceWaitingFor::Enter:
-            expected_command = AS11_SERVICE_COMMAND_ENTER;
-            break;
-        case ServiceWaitingFor::Read:
-            expected_command = AS11_SERVICE_COMMAND_READ;
-            break;
-        case ServiceWaitingFor::Erase:
-            expected_command = AS11_SERVICE_COMMAND_ERASE;
-            break;
-        case ServiceWaitingFor::Write:
-            expected_command = AS11_SERVICE_COMMAND_WRITE;
-            break;
-        case ServiceWaitingFor::WriteLz4:
-            expected_command = AS11_SERVICE_COMMAND_WRITE_LZ4;
-            break;
-        case ServiceWaitingFor::Reset:
-            expected_command = AS11_SERVICE_COMMAND_RESET;
-            break;
-        case ServiceWaitingFor::None:
-            break;
-    }
-
-    if (packet_error != As11ServicePacketError::None ||
-        header.command != expected_command ||
-        header.sequence != service_sequence_) {
-        set_error("service_response_invalid");
+    if (completed == ServiceWaitingFor::Security &&
+        header.status == AS11_SERVICE_STATUS_BAD_COMMAND &&
+        !cold_->service_info.common_security()) {
+        service_ready();
         return;
     }
+
     if (completed == ServiceWaitingFor::WriteLz4 &&
         header.status == AS11_SERVICE_STATUS_BAD_COMMAND) {
         service_write_lz4_supported_ = false;
@@ -1884,6 +1942,11 @@ void ResmedOtaManager::handle_service_response(
     if (completed == ServiceWaitingFor::Enter &&
         service_read_operation() &&
         header.status == AS11_SERVICE_STATUS_ENTRY_TIMEOUT) {
+        if (cold_->status.bootloader.openfgbl_version[0] ||
+            cold_->service_info.openfgbl || fgbl_service_reported_) {
+            set_error("service_entry_timeout");
+            return;
+        }
         require_service_bootloader();
         return;
     }
@@ -1903,32 +1966,63 @@ void ResmedOtaManager::handle_service_response(
         }
         return;
     }
-    if (completed != ServiceWaitingFor::Enter && header.payload_length != 0) {
+    const uint8_t *payload = response->data() + AS11_SERVICE_PACKET_HEADER_BYTES;
+    if (completed == ServiceWaitingFor::Probe || completed == ServiceWaitingFor::Enter) {
+        dump_service_entered_ = service_read_operation() && completed == ServiceWaitingFor::Enter;
+        if (!as11_service_info(payload, header.payload_length, cold_->service_info)) {
+            set_error("service_info_invalid");
+            return;
+        }
+
+        const auto &info = cold_->service_info;
+        Log::logf(CAT_OTA, LOG_INFO,
+                  "[RESMED] service %s version=%u.%u.%u build=%s\n",
+                  completed == ServiceWaitingFor::Probe ? "attached" : "entered",
+                  info.major, info.minor, info.patch, info.build);
+        cold_->service_security = {};
+        const uint8_t selector = 1;
+
+        (void)submit_service_request(AS11_SERVICE_COMMAND_SECURITY_INFO,
+                                     &selector, info.common_security() ? 1 : 0,
+                                     ServiceWaitingFor::Security);
+        return;
+    }
+
+    if (completed == ServiceWaitingFor::Security) {
+        if (!as11_service_security(payload, header.payload_length,
+                                   cold_->service_info.common_security(),
+                                   cold_->service_security)) {
+            set_error("service_security_invalid");
+            return;
+        }
+
+        const auto &security = cold_->service_security;
+        if (security.security == As11ServiceSecurity::Unknown ||
+            security.secure_area == As11ServiceSecurity::Unknown) {
+            set_error("service_security_unknown");
+            return;
+        }
+
+        if (security.secure_area == 1 &&
+            (cold_->status.target == "FGBL" || cold_->status.target == "FGCB")) {
+            set_error("service_secure_area");
+            return;
+        }
+
+        service_ready();
+        return;
+    }
+
+    if (header.payload_length != 0) {
         set_error("service_response_payload");
         return;
     }
 
     cold_->status.last_result = "ok";
     switch (completed) {
+        case ServiceWaitingFor::Probe:
         case ServiceWaitingFor::Enter:
-            if (service_read_operation()) {
-                dump_service_entered_ = true;
-                Log::logf(CAT_OTA, LOG_INFO,
-                          "[RESMED] service entered for %s\n",
-                          resmed_ota_operation_name(cold_->status.operation));
-                if (cold_->status.operation == ResmedOtaOperation::ReadOtaKey) {
-                    (void)submit_ota_key_read();
-                } else {
-                    (void)begin_dump_upload();
-                }
-            } else {
-                cold_->status.phase = ResmedOtaPhase::Erasing;
-                Log::logf(CAT_OTA, LOG_INFO,
-                          "[RESMED] service entered target=%s\n",
-                          cold_->status.target.c_str());
-            }
-            break;
-
+        case ServiceWaitingFor::Security:
         case ServiceWaitingFor::Read:
             break;
 
@@ -1967,6 +2061,16 @@ void ResmedOtaManager::handle_service_response(
         case ServiceWaitingFor::None:
             break;
     }
+}
+
+void ResmedOtaManager::service_ready() {
+    if (service_read_operation()) {
+        if (dump_service_entered_) (void)begin_service_read();
+        else prepare_service_read();
+        return;
+    }
+
+    cold_->status.phase = ResmedOtaPhase::Erasing;
 }
 
 bool ResmedOtaManager::submit_service_erase() {
@@ -2165,31 +2269,8 @@ void ResmedOtaManager::poll_service_reset() {
 
     if (device_->boot_revision() != service_reset_boot_revision_) {
         if (service_read_operation()) {
-            if (dump_error_reset_pending_) {
-                char error[AC_STORAGE_ERROR_MAX] = {};
-                copy_cstr(error, sizeof(error), cold_->dump_pending_error);
-                dump_error_reset_pending_ = false;
-                cold_->dump_pending_error[0] = '\0';
-                finish_error(error[0] ? error : "firmware_dump_failed");
-            } else if (cold_->status.operation == ResmedOtaOperation::ReadOtaKey) {
-                cold_->status.phase = ResmedOtaPhase::Complete;
-                cold_->status.waiting = false;
-                cold_->status.last_result = "ota_key_ready";
-                // ConfigService mutates its String on this same main loop;
-                // the HTTP result consumer must not read that String concurrently.
-                cold_->read_ota_key_configured = ota_key_ && ota_key_->length() != 0;
-                cold_->read_ota_key_matches = cold_->read_ota_key_configured &&
-                    ota_key_->equalsIgnoreCase(cold_->read_ota_key);
-
-                if (++ota_key_result_generation_ > INT32_MAX) {
-                    ota_key_result_generation_ = 1;
-                }
-                cold_->status.ota_key_result_id = ota_key_result_generation_;
-                dump_service_entered_ = false;
-                release_service();
-            } else {
-                finish_firmware_dump();
-            }
+            dump_service_entered_ = false;
+            complete_service_read();
         } else {
             finish_service_install();
         }

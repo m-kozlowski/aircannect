@@ -23,6 +23,7 @@ enum class As11ServiceTransactionError : uint8_t {
     FlowControlFailed,
     FlowControlOverflow,
     FlowControlTimeout,
+    ProbeSilent,
     ReassemblyFailed,
     InvalidResponse,
     ResponseMismatch,
@@ -71,7 +72,8 @@ public:
     // Completion
     bool take_response(As11ServiceOwner owner,
                        std::shared_ptr<const LargeByteBuffer> &response,
-                       bool &close_after_send);
+                       bool &close_after_send,
+                       As11ServicePacketHeader *header = nullptr);
     bool take_error(As11ServiceOwner owner,
                     As11ServiceTransactionError &error);
     bool pending() const;
@@ -139,6 +141,7 @@ private:
     std::unique_ptr<LargeByteBuffer> reassembly_buffer_;
     As11IsoTpReceiver receiver_;
     std::shared_ptr<const LargeByteBuffer> response_;
+    As11ServicePacketHeader response_header_;
 
     uint32_t request_started_ms_ = 0;
     uint32_t phase_activity_ms_ = 0;
@@ -159,6 +162,7 @@ private:
         As11ServiceTransactionError::None;
     bool session_exclusive_ = false;
     bool release_pending_ = false;
+    bool flow_control_seen_ = false;
     bool entry_info_pending_ = false;
     bool tcp_reset_boot_wait_ = false;
     bool close_after_response_ = false;
