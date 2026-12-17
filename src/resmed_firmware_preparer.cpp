@@ -5,6 +5,7 @@
 #include <new>
 #include <string.h>
 
+#include "as11_device_state.h"
 #include "background_operation_control.h"
 #include "debug_log.h"
 #include "large_byte_buffer.h"
@@ -54,7 +55,7 @@ struct ResmedFirmwarePreparer::ColdState {
     Request request;
     ResmedPreparedFirmware result;
     ResmedFirmwarePrepareStatus status;
-    char device_identifier[96] = {};
+    Device device;
     bool result_pending = false;
 };
 
@@ -112,8 +113,7 @@ bool ResmedFirmwarePreparer::request(const char *path,
     copy_cstr(cold_->request.path, sizeof(cold_->request.path), path);
     copy_cstr(cold_->request.filename, sizeof(cold_->request.filename),
               filename && filename[0] ? filename : path_filename(path));
-    copy_cstr(cold_->request.device_identifier,
-              sizeof(cold_->request.device_identifier), cold_->device_identifier);
+    cold_->request.device = cold_->device;
     cold_->request.transient_source = transient_source;
     cold_->request.target = target;
     cold_->request.transport = transport;
@@ -187,16 +187,27 @@ void ResmedFirmwarePreparer::publish_activity(
                               std::memory_order_release);
 }
 
-void ResmedFirmwarePreparer::publish_device_identifier(
-    const char *identifier) {
+void ResmedFirmwarePreparer::publish_device(
+    const As11DeviceState &state, const char *digest_hex) {
     if (!cold_ || !lock(0)) return;
 
-    if (!strcmp(cold_->device_identifier, identifier ? identifier : "")) {
-        unlock();
-        return;
+    Device &device = cold_->device;
+    const char *identifier = state.software_identifier().c_str();
+    if (!digest_hex) digest_hex = "";
+
+    if (device.boot_revision != state.bootloader_revision() ||
+        strcmp(device.identifier, identifier) ||
+        strcmp(device.digest_hex, digest_hex)) {
+        if (task_ || cold_->result_pending) {
+            cancel_requested_.store(true, std::memory_order_release);
+        }
+
+        copy_cstr(device.identifier, sizeof(device.identifier), identifier);
+        copy_cstr(device.digest_hex, sizeof(device.digest_hex), digest_hex);
+        device.boot = state.bootloader();
+        device.boot_revision = state.bootloader_revision();
     }
 
-    copy_cstr(cold_->device_identifier, sizeof(cold_->device_identifier), identifier);
     unlock();
 }
 
@@ -352,7 +363,7 @@ bool ResmedFirmwarePreparer::inspect_source(
 
     ResmedFirmwareInspector inspector;
     if (!inspector.begin(input_size, request.filename,
-                         request.device_identifier, request.target,
+                         request.device.identifier, request.target,
                          request.transport)) {
         copy_cstr(error, error_size, inspector.error());
         reader.close(false);
@@ -386,7 +397,8 @@ bool ResmedFirmwarePreparer::inspect_source(
     }
     reader.close(true);
 
-    if (!inspector.finish()) {
+    if (!inspector.finish() ||
+        !inspector.match_device(request.device.boot, request.device.digest_hex)) {
         copy_cstr(error, error_size, inspector.error());
         return false;
     }

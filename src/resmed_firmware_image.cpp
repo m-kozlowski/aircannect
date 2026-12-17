@@ -9,6 +9,7 @@
 
 #include "crc16.h"
 #include "crc32.h"
+#include "hex_util.h"
 #include "large_allocator.h"
 #include "little_endian.h"
 
@@ -1044,6 +1045,7 @@ bool ResmedFirmwareInspector::parse_abc_0005_header() {
         return fail("abc_descriptor_crc_mismatch");
     }
 
+    memcpy(info_.security_digest.data(), descriptor + 0x10, info_.security_digest.size());
     info_.payload_size = expected_rest_size;
     info_.source_offset = AC_RESMED_ABC_0005_HEADER_BYTES;
     rest_crc_state_ = crc32_ieee_initial_state();
@@ -1132,6 +1134,55 @@ bool ResmedFirmwareInspector::finish() {
     return true;
 }
 
+bool ResmedFirmwareInspector::match_device(const ResmedBootloaderInfo &boot,
+                                            const char *digest_hex) {
+    if (info_.profile != ResmedFirmwareImageProfile::AirSense11 ||
+        transport_ != ResmedFirmwareInstallTransport::Rpc ||
+        info_.kind == ResmedFirmwareImageKind::Abc0006) return true;
+
+    if (boot.unsupported_policy) return fail("unsupported_bootloader_policy");
+
+    const bool replaces_loader = requested_target_ == ResmedFirmwareTarget::Fgbl ||
+                                 requested_target_ == ResmedFirmwareTarget::Fgcb;
+    if (replaces_loader && (boot.policy.value_or(0) & OpenFgblDenyBootloader0005)) {
+        return fail("bootloader_replacement_denied");
+    }
+
+    // Only an explicit absence of boot-info establishes the legacy default.
+    if (!boot.boot_info) return fail("boot_info_unavailable");
+    if (!*boot.boot_info) return true;
+    if (!boot.skf) return fail("device_skf_unavailable");
+
+    // Air11 OTA 0005, SHA-256 of the fixed-width ResMed RSA public key.
+    static constexpr ResmedPublicDigest ResmedKey = {
+        0x37, 0x90, 0xe1, 0xcf, 0xf2, 0x9e, 0x40, 0x36,
+        0x21, 0x0a, 0xcf, 0x7a, 0xf0, 0xa9, 0x96, 0x40,
+        0xf4, 0xbf, 0xa1, 0x7c, 0xc1, 0xbd, 0x79, 0x7d,
+        0x94, 0x52, 0x43, 0xac, 0x55, 0x13, 0xf0, 0x2f,
+    };
+
+    ResmedPublicDigest digest{};
+    if (digest_hex && *digest_hex) {
+        size_t bytes = 0;
+        if (!hex_decode(digest_hex, strlen(digest_hex), digest.data(),
+                        digest.size(), bytes) || bytes != digest.size() ||
+            get_le32(digest.data(), 0) != *boot.skf) {
+            return fail("fg_digest_skf_mismatch");
+        }
+    } else if (*boot.skf == get_le32(ResmedKey.data(), 0)) {
+        digest = ResmedKey;
+    } else if (*boot.skf != 0) {
+        return fail("unknown_device_skf");
+    }
+
+    if (info_.kind == ResmedFirmwareImageKind::Abc0005) {
+        return info_.security_digest == digest || fail("abc_device_digest_mismatch");
+    }
+
+    info_.security_digest = digest;
+    return true;
+}
+
 bool ResmedFirmwareInspector::fail(const char *error) {
     copy_text(error_, sizeof(error_), error ? error : "invalid_image");
     return false;
@@ -1185,7 +1236,7 @@ bool resmed_build_raw_abc_prefix(const ResmedFirmwareImageInfo &info,
     memcpy(descriptor + 0x04, info.target, 4);
     put_le32(descriptor, 0x08, info.descriptor_word_2);
     put_le32(descriptor, 0x0C, info.descriptor_word_3);
-    put_le32(descriptor, 0x10, 0);
+    memcpy(descriptor + 0x10, info.security_digest.data(), info.security_digest.size());
     put_le32(descriptor, 0x40, static_cast<uint32_t>(rest_size));
     put_le32(descriptor, 0x44, info.rest_crc);
     put_le32(descriptor, 0x48, segment_count);

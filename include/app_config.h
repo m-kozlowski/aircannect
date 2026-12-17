@@ -31,6 +31,7 @@ struct AppConfigData {
     String as11_ble_client_id;
     String as11_ble_master_key;
     String as11_ota_key;
+    String as11_fg_digest;
     bool psu_90w_enabled = false;
 
     bool tcp_bridge_enabled = AC_DEFAULT_TCP_BRIDGE_ENABLED != 0;
@@ -128,6 +129,8 @@ private:
                                   const String &client_id,
                                   const String &master_key);
     bool set_as11_ota_key(const String &key);
+    bool set_as11_fg_digest(const String &digest);
+    bool set_as11_hex_value(String &field, String value);
     bool set_psu_90w_enabled(bool enabled);
     bool set_tcp_bridge(bool enabled, uint16_t port);
     bool set_softap_mode(SoftApMode mode);

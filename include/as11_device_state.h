@@ -69,7 +69,11 @@ public:
 
     // Optional Air11 boot information
     const ResmedBootloaderInfo &bootloader() const { return bootloader_; }
-    void invalidate_bootloader() { bootloader_ = {}; }
+    uint32_t bootloader_revision() const { return bootloader_revision_; }
+    void invalidate_bootloader() {
+        bootloader_ = {};
+        ++bootloader_revision_;
+    }
     void apply_bootloader_response(RpcPayloadView payload);
 
     // Identity and runtime facts
@@ -165,6 +169,7 @@ private:
     bool stock_warmup_supported_ = false;
     std::string bootloader_identifier_;
     ResmedBootloaderInfo bootloader_;
+    uint32_t bootloader_revision_ = 0;
     std::string active_therapy_profile_;
     std::string mhr_;
     bool platform_id_valid_ = false;

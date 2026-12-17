@@ -13,6 +13,7 @@
 
 namespace aircannect {
 
+class As11DeviceState;
 class StoragePathPort;
 class StorageStreamPort;
 class StorageUploadPort;
@@ -81,17 +82,24 @@ public:
     bool set_storage_suspended(bool suspended);
 
     void publish_activity(const ActivitySnapshot &activity);
-    void publish_device_identifier(const char *identifier);
+    void publish_device(const As11DeviceState &state, const char *digest_hex);
 
     bool active() const;
     ResmedFirmwarePrepareStatus status() const;
     bool take_result(ResmedPreparedFirmware &result, bool &cancelled);
 
 private:
+    struct Device {
+        char identifier[96] = {};
+        char digest_hex[65] = {};
+        ResmedBootloaderInfo boot;
+        uint32_t boot_revision = 0;
+    };
+
     struct Request {
         char path[AC_STORAGE_PATH_MAX] = {};
         char filename[96] = {};
-        char device_identifier[96] = {};
+        Device device;
         bool transient_source = false;
         ResmedFirmwareTarget target =
             AC_RESMED_FIRMWARE_DEFAULT_TARGET;

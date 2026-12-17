@@ -23,6 +23,7 @@ Boolean values accept `on`/`off`, `yes`/`no`, `true`/`false`, `1`/`0`, and
 | `as11_ble_id` | ASCII string, max 64 chars, or empty | empty | Client ID issued during Bluetooth pairing. |
 | `as11_ble_key` | 64 hexadecimal characters, or empty | empty | Secret master key issued during Bluetooth pairing. |
 | `as11_ota_key` | 64 hexadecimal characters, or empty | empty | Device-specific OTA authentication key. |
+| `as11_fg_digest` | 64 hexadecimal characters, or empty | empty | Optional FGBL public key SHA-256 digest for building OTA 0005 images. Its first four bytes must match the device fingerprint. |
 | `psu_90w` | boolean, CAN builds only | `off` | Emulate 90 W AC power-supply identification over CAN. |
 
 ## Wi-Fi Profiles

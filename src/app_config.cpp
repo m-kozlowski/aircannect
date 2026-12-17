@@ -82,7 +82,7 @@ bool valid_ble_master_key(const String &master_key) {
                             AC_AS11_BLE_MASTER_KEY_HEX_LENGTH);
 }
 
-bool valid_resmed_ota_key(const String &key) {
+bool valid_optional_sha256_hex(const String &key) {
     return !key.length() || valid_hex_string(key, 64);
 }
 
@@ -626,6 +626,8 @@ bool AppConfig::normalize() {
     data_.as11_ble_master_key.toLowerCase();
     data_.as11_ota_key.trim();
     data_.as11_ota_key.toUpperCase();
+    data_.as11_fg_digest.trim();
+    data_.as11_fg_digest.toUpperCase();
     if (!valid_ble_address(data_.as11_ble_address)) {
         data_.as11_ble_address = "";
         unchanged = false;
@@ -638,8 +640,12 @@ bool AppConfig::normalize() {
         data_.as11_ble_master_key = "";
         unchanged = false;
     }
-    if (!valid_resmed_ota_key(data_.as11_ota_key)) {
+    if (!valid_optional_sha256_hex(data_.as11_ota_key)) {
         data_.as11_ota_key = "";
+        unchanged = false;
+    }
+    if (!valid_optional_sha256_hex(data_.as11_fg_digest)) {
+        data_.as11_fg_digest = "";
         unchanged = false;
     }
     if (data_.tcp_bridge_port == 0) {
@@ -839,13 +845,20 @@ bool AppConfig::set_as11_ble_credentials(const String &address,
 }
 
 bool AppConfig::set_as11_ota_key(const String &key) {
-    String value = key;
+    return set_as11_hex_value(data_.as11_ota_key, key);
+}
+
+bool AppConfig::set_as11_fg_digest(const String &digest) {
+    return set_as11_hex_value(data_.as11_fg_digest, digest);
+}
+
+bool AppConfig::set_as11_hex_value(String &field, String value) {
     value.trim();
     value.toUpperCase();
-    if (!valid_resmed_ota_key(value)) return false;
-    if (data_.as11_ota_key == value) return true;
+    if (!valid_optional_sha256_hex(value)) return false;
+    if (field == value) return true;
 
-    data_.as11_ota_key = value;
+    field = value;
     return mark_dirty(AC_CONFIG_DIRTY_AS11_OTA_KEY);
 }
 

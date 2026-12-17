@@ -209,7 +209,7 @@ void As11DeviceState::poll(uint32_t now_ms) {
 }
 
 void As11DeviceState::apply_bootloader_response(RpcPayloadView payload) {
-    bootloader_ = {};
+    invalidate_bootloader();
     if (model() != ResmedDeviceModel::AirSense11) return;
     bootloader_.queried = true;
 
@@ -237,6 +237,8 @@ void As11DeviceState::apply_bootloader_response(RpcPayloadView payload) {
     const auto policy = value("OpenFgblPolicy");
     if (policy.is<uint8_t>() && policy.as<uint8_t>() <= 0x0f) {
         bootloader_.policy = policy.as<uint8_t>();
+    } else if (!policy.isNull()) {
+        bootloader_.unsupported_policy = true;
     }
 
     const auto available = value("_SBA");

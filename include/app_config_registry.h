@@ -112,6 +112,7 @@ enum class AppConfigFieldId : uint8_t {
     As11BleClientId,
     As11BleMasterKey,
     As11OtaKey,
+    As11FgDigest,
     Psu90wEnabled,
     TcpEnabled,
     TcpPort,

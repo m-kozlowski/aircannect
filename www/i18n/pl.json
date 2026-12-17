@@ -637,6 +637,8 @@
   "config.field.alert_sound_en.label": "Alarmy dźwiękowe",
   "config.field.alert_sound_vol.help": "Głośność głośnika od 0 do 100 procent.",
   "config.field.alert_sound_vol.label": "Głośność alarmów (%)",
+  "config.field.as11_fg_digest.help": "Opcjonalny skrót SHA-256 dla OTA 0005. Musi pasować do odcisku klucza urządzenia.",
+  "config.field.as11_fg_digest.label": "Skrót klucza publicznego FGBL",
   "config.field.as11_ota_key.help": "Klucz przypisany do urządzenia, używany do uwierzytelniania instalacji firmware.",
   "config.field.as11_ota_key.label": "Klucz OTA ResMed",
   "config.field.as11_transport.help": "Transport RPC używany do komunikacji z AS11.",

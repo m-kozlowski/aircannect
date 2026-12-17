@@ -6,6 +6,9 @@
 
 namespace aircannect {
 
+constexpr uint8_t OpenFgblRequireSignedRegions = 0x02;
+constexpr uint8_t OpenFgblDenyBootloader0005 = 0x04;
+
 // BootloaderIdentifier describes compatibility. Only the optional APPL
 // provider or a service INFO reply identifies a running OpenFGBL build.
 struct ResmedBootloaderInfo {
@@ -14,6 +17,7 @@ struct ResmedBootloaderInfo {
     std::optional<bool> boot_info;
     std::optional<bool> secure_area;
     std::optional<uint32_t> skf;
+    bool unsupported_policy = false;
     bool queried = false;
 };
 

@@ -635,6 +635,8 @@
   "config.field.alert_sound_en.label": "Audible alerts",
   "config.field.alert_sound_vol.help": "Speaker volume from 0 to 100 percent.",
   "config.field.alert_sound_vol.label": "Audible alert volume (%)",
+  "config.field.as11_fg_digest.help": "Optional SHA-256 digest for OTA 0005. Must match the device fingerprint.",
+  "config.field.as11_fg_digest.label": "FGBL public key digest",
   "config.field.as11_ota_key.help": "Device-specific key used for authenticated firmware installation.",
   "config.field.as11_ota_key.label": "ResMed OTA key",
   "config.field.as11_transport.help": "Application RPC transport used to communicate with the AS11.",

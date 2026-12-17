@@ -624,6 +624,8 @@
   "config.field.alert_sound_en.label": "聲音警報",
   "config.field.alert_sound_vol.help": "揚聲器音量從 0 到 100%。",
   "config.field.alert_sound_vol.label": "聲音警報音量 (%)",
+  "config.field.as11_fg_digest.help": "OTA 0005 選用的 SHA-256 摘要，必須符合裝置指紋。",
+  "config.field.as11_fg_digest.label": "FGBL 公開金鑰摘要",
   "config.field.as11_ota_key.help": "用於授權韌體安裝的特定裝置金鑰。",
   "config.field.as11_ota_key.label": "ResMed OTA 金鑰",
   "config.field.as11_transport.help": "用於與 AS11 通訊的應用程式 RPC 傳輸。",

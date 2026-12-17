@@ -1,6 +1,9 @@
 #pragma once
 
+#include <array>
 #include <memory>
+
+#include "resmed_bootloader.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -73,6 +76,8 @@ static constexpr ResmedFirmwareInstallTransport
     AC_RESMED_FIRMWARE_DEFAULT_TRANSPORT =
         ResmedFirmwareInstallTransport::Rpc;
 
+using ResmedPublicDigest = std::array<uint8_t, 32>;
+
 struct ResmedFirmwareImageInfo {
     ResmedFirmwareImageProfile profile =
         ResmedFirmwareImageProfile::AirSense11;
@@ -87,6 +92,7 @@ struct ResmedFirmwareImageInfo {
     uint32_t rest_crc = 0;
     uint32_t descriptor_word_2 = 0;
     uint32_t descriptor_word_3 = 0;
+    ResmedPublicDigest security_digest = {};
     std::shared_ptr<const ResmedFirmwareSegmentPlan> segment_plan;
     char target[5] = {};
     char descriptor_version[16] = {};
@@ -181,6 +187,7 @@ public:
                    AC_RESMED_FIRMWARE_DEFAULT_TRANSPORT);
     bool consume(uint64_t offset, const uint8_t *data, size_t length);
     bool finish();
+    bool match_device(const ResmedBootloaderInfo &boot, const char *digest_hex);
 
     const ResmedFirmwareImageInfo &info() const { return info_; }
     const char *error() const { return error_; }

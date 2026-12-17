@@ -231,6 +231,11 @@ static constexpr AppConfigFieldDescriptor CONFIG_FIELDS[] = {
      "ResMed OTA key",
      "Device-specific key used for authenticated firmware installation.",
      nullptr, 0, -1, AC_CFG_OFFSET(as11_ota_key)},
+    {"as11_fg_digest", AppConfigFieldId::As11FgDigest,
+     AppConfigGroup::As11, 55, AppConfigFieldType::String,
+     PROVISIONABLE, AC_CONFIG_DIRTY_AS11_OTA_KEY, "FGBL public key digest",
+     "Optional SHA-256 digest for OTA 0005. Must match the device fingerprint.",
+     nullptr, 0, -1, AC_CFG_OFFSET(as11_fg_digest)},
     {"psu_90w", AppConfigFieldId::Psu90wEnabled, AppConfigGroup::As11,
      60, AppConfigFieldType::Bool, PROVISIONABLE, AC_CONFIG_DIRTY_PSU_90W,
      "Emulate 90 W PSU",
@@ -657,6 +662,8 @@ bool AppConfigFieldWriter::set_value(
                 cfg.as11_ble_address, cfg.as11_ble_client_id, value);
         case AppConfigFieldId::As11OtaKey:
             return config.set_as11_ota_key(value);
+        case AppConfigFieldId::As11FgDigest:
+            return config.set_as11_fg_digest(value);
         case AppConfigFieldId::Psu90wEnabled:
             if (!parse_bool_yesno(value, parsed_bool)) return false;
             return config.set_psu_90w_enabled(parsed_bool);

@@ -1959,8 +1959,9 @@ void loop() {
         device_model != ResmedDeviceModel::Unknown;
     rpc_transport.set_as11_unavailable(!as11_rpc_available);
 
-    resmed_firmware_preparer.publish_device_identifier(
-        as11_device_service.state().software_identifier().c_str());
+    resmed_firmware_preparer.publish_device(
+        as11_device_service.state(), config_service.data().as11_fg_digest.c_str());
+
     as11_settings_manager.poll(
         rpc_transport, now_ms,
         as11_application_quiesce_requested ||
