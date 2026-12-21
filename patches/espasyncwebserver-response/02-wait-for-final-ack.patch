@@ -1,0 +1,143 @@
+--- a/WebResponses.cpp
++++ b/WebResponses.cpp
+@@ -279,7 +279,6 @@
+ size_t AsyncBasicResponse::write_send_buffs(AsyncWebServerRequest *request, size_t len, uint32_t time) {
+   (void)time;
+ 
+-  // this is not functionally needed in AsyncBasicResponse itself, but kept for compatibility if some of the derived classes are rely on it somehow
+   _ackedLength += len;
+   size_t payloadlen{0};  // amount of data to be written to tcp sockbuff during this call, used as return value of this method
+ 
+@@ -310,7 +309,7 @@
+         request->client()->close();
+         return 0;
+       }
+-      _state = RESPONSE_END;
++      _state = RESPONSE_WAIT_ACK;
+     }
+   }
+ 
+@@ -320,13 +319,11 @@
+     _sentLength += pcb_written;     // body written data
+     payloadlen += pcb_written;      // data writtent in current buff
+     if (_sentLength >= _content.length()) {
+-      // we've just sent all the (remainder) data in current buff, complete the response
+-      _state = RESPONSE_END;
+-    }
+-  }
+-
+-  // implicit complete
+-  if (_state == RESPONSE_WAIT_ACK) {
++      _state = RESPONSE_WAIT_ACK;
++    }
++  }
++
++  if (_state == RESPONSE_WAIT_ACK && _ackedLength >= _writtenLength) {
+     _state = RESPONSE_END;
+   }
+ 
+@@ -355,6 +352,15 @@
+ 
+ size_t AsyncAbstractResponse::write_send_buffs(AsyncWebServerRequest *request, size_t len, uint32_t time) {
+   (void)time;
++  // Count every ACK, even when send credit prevents another fill.
++  _ackedLength += len;
++  if (_state == RESPONSE_WAIT_ACK) {
++    if (_ackedLength >= _writtenLength) {
++      _state = RESPONSE_END;
++    }
++    return 0;
++  }
++
+   if (!_sourceValid()) {
+     _state = RESPONSE_FAILED;
+     request->client()->close();
+@@ -388,22 +394,22 @@
+   }
+ #endif
+ 
+-  // this is not functionally needed in AsyncAbstractResponse itself, but kept for compatibility if some of the derived classes are rely on it somehow
+-  _ackedLength += len;
+-
+   size_t payloadlen{0};  // amount of data to be written to tcp sockbuff during this call, used as return value of this method
+ 
+   // send http headers first
+   if (_state == RESPONSE_HEADERS) {
+     // copy headers buffer to sock buffer
+     size_t const pcb_written = request->client()->add(_assembled_headers.c_str() + _writtenHeadersLength, _assembled_headers.length() - _writtenHeadersLength);
+-    _writtenLength += pcb_written;
+     _writtenHeadersLength += pcb_written;
+     if (_writtenHeadersLength < _assembled_headers.length()) {
++      // The final header fragment is already counted in payloadlen below.
++      _writtenLength += pcb_written;
+ // we were not able to fit all headers in current buff, send this part here and return later for the rest
+ #if ASYNCWEBSERVER_USE_CHUNK_INFLIGHT
+       _in_flight += pcb_written;
+-      --_in_flight_credit;  // take a credit
++      if (pcb_written) {
++        --_in_flight_credit;  // take a credit only for queued data
++      }
+ #endif
+       if (!request->client()->send()) {
+         // something is wrong, what should we do here?
+@@ -425,6 +431,7 @@
+         // data is pending in buffer from a previous call or previous iteration
+         size_t const added_len =
+           request->client()->add(reinterpret_cast<char *>(_send_buffer->data() + _send_buffer_offset), _send_buffer_len - _send_buffer_offset);
++        payloadlen += added_len;
+         if (added_len != _send_buffer_len - _send_buffer_offset) {
+           // we were not able to add entire buffer's content to tcp buffs, leave it for later
+           // (this should not happen normally unless connection's TCP window suddenly changed from remote or mem pressure)
+@@ -433,9 +440,13 @@
+         } else {
+           _send_buffer_len = _send_buffer_offset = 0;  // consider buffer empty
+         }
+-        payloadlen += added_len;
+-      }
+-
++      }
++
++      // Only a fully queued fixed-length response can wait for its final ACK.
++      if (!_chunked && _sendContentLength && _sentLength == _contentLength) {
++        _state = RESPONSE_WAIT_ACK;
++        break;
++      }
+       auto tcp_win = request->client()->space();
+       if (tcp_win == 0 || _state == RESPONSE_END) {
+         break;  // no room left or no more data
+@@ -496,11 +507,7 @@
+           _state = RESPONSE_END;
+         } else if (readLen != RESPONSE_TRY_AGAIN) {
+           _send_buffer_len += readLen;  // set buffers's size to match added data
+-          _sentLength += readLen;       // data is not sent yet, but we need it to understand that it would be last block
+-          if (_sendContentLength && (_sentLength == _contentLength)) {
+-            // it was last piece of content
+-            _state = RESPONSE_END;
+-          }
++          _sentLength += readLen;
+         }
+       }
+     } while (_send_buffer_len);  // go on till we have something in buffer pending to send
+@@ -510,7 +517,9 @@
+     _writtenLength += payloadlen;
+ #if ASYNCWEBSERVER_USE_CHUNK_INFLIGHT
+     _in_flight += payloadlen;
+-    --_in_flight_credit;  // take a credit
++    if (payloadlen) {
++      --_in_flight_credit;  // RESPONSE_TRY_AGAIN alone cannot produce an ACK
++    }
+ #endif
+     if (_send_buffer_len == 0) {
+       // buffer empty, we can release mem, otherwise need to keep it till next run (should not happen under normal conditions)
+@@ -519,11 +528,5 @@
+     return payloadlen;
+   }  // (_state == RESPONSE_CONTENT)
+ 
+-  // implicit check
+-  if (_state == RESPONSE_WAIT_ACK) {
+-    // we do not need to wait for any acks actually if we won't send any more data,
+-    // connection would be closed gracefully with last piece of data (in AsyncWebServerRequest::_onAck)
+-    _state = RESPONSE_END;
+-  }
+   return 0;
+ }

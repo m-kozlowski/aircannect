@@ -146,6 +146,11 @@ size_t AsyncPreparedResponse::_ack(AsyncWebServerRequest *request,
                                    uint32_t time) {
     (void)time;
     _ackedLength += len;
+    if (_state == RESPONSE_WAIT_ACK) {
+        if (_ackedLength >= _writtenLength) _state = RESPONSE_END;
+        return 0;
+    }
+
     return pump(request);
 }
 
@@ -181,10 +186,7 @@ size_t AsyncPreparedResponse::pump(AsyncWebServerRequest *request) {
             buffer_offset_ = 0;
             buffer_length_ = 0;
 
-            if (_sentLength >= _contentLength) {
-                _state = RESPONSE_END;
-                break;
-            }
+            if (_sentLength >= _contentLength) break;
             if (!fill_pending(request)) {
                 if (source_ended_) {
                     fail(request);
@@ -204,8 +206,9 @@ size_t AsyncPreparedResponse::pump(AsyncWebServerRequest *request) {
         queued += added;
     }
 
-    if (_sentLength >= _contentLength && buffer_offset_ >= buffer_length_) {
-        _state = RESPONSE_END;
+    if (_state == RESPONSE_CONTENT && _sentLength >= _contentLength &&
+        buffer_offset_ >= buffer_length_) {
+        _state = RESPONSE_WAIT_ACK;
     }
 
     if (queued > 0 && !request->client()->send()) fail(request);

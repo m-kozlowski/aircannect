@@ -12,7 +12,7 @@ public:
     void log_close() const;
 
     bool _finished() const override {
-        // The base response finishes when bytes are queued, before TCP ACKs.
+        // Keep the restart gate independent of the library's close policy.
         return _failed() ||
             (AsyncBasicResponse::_finished() && _ackedLength >= _writtenLength);
     }
