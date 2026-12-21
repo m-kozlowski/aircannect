@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 
+#include "edf_bytes.h"
 #include "large_allocator.h"
 #include "little_endian.h"
 
@@ -281,11 +282,15 @@ bool ReportEdfWindowService::accept_series_span(
 
 bool ReportEdfWindowService::emit_words(const EdfReportSeriesSpan &span, size_t begin,
                                         size_t end, int16_t marker) {
+    if (!edf_digital_sample_is_missing(span.scale, -1)) {
+        return emit(span.data + 2 * begin, 2 * (end - begin));
+    }
+
     uint8_t missing[2];
     LittleEndian::put_le16(missing, marker);
     size_t copied = begin;
     for (size_t j = begin; j < end; ++j) {
-        if (!span.missing_at(j)) continue;
+        if (edf_read_i16_le_sample(span.data, j) != -1) continue;
         if (!emit(span.data + 2 * copied, 2 * (j - copied)) || !emit(missing, sizeof(missing))) return false;
         copied = j + 1;
     }
