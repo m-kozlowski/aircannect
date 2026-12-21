@@ -14,6 +14,11 @@ chance to close first. If the peer closes first, TIME_WAIT stays on the
 peer. Otherwise lwIP closes the connection after two slow timer ticks
 (500-1000 ms). Other connections keep the usual close path.
 
+`0004-keep-queued-data-on-output-pressure.patch` lets lwIP retry a queued
+segment when `tcp_output()` returns `ERR_MEM`. `AsyncClient::send()` keeps
+the connection open and `write()` returns the byte count accepted by
+`tcp_write()`. A failed `tcp_write()` still accepts zero bytes.
+
 `python/tools/extend_asynctcp.py` copies the installed source to staging and
 uses `python/tools/library_patches.py` to apply these patches in filename order.
 Only the patched copy is compiled; the installed library stays unchanged.
