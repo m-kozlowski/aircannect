@@ -624,11 +624,6 @@ size_t track_first_slot(const ReportSignalStoreTrack &track,
         REPORT_SIGNAL_STORE_BLOCK_MS);
 }
 
-bool track_block_present(const ReportSignalStoreTrack &track, size_t slot) {
-    return slot < track.block_slot_count &&
-        (track.present_blocks[slot / 8] & (1u << (slot % 8))) != 0;
-}
-
 bool format_present_blocks(const ReportSignalRangeQuery &query,
                            char *out,
                            size_t out_size) {
@@ -637,7 +632,7 @@ bool format_present_blocks(const ReportSignalRangeQuery &query,
     const size_t first_slot = track_first_slot(
         query.track, query.first_block_start_ms);
     for (size_t i = 0; i < query.block_count; ++i) {
-        out[i] = track_block_present(query.track, first_slot + i) ? '1' : '0';
+        out[i] = query.track.block_present(first_slot + i) ? '1' : '0';
     }
     out[query.block_count] = '\0';
     return true;
@@ -680,26 +675,6 @@ struct HttpWindowRef {
     }
 };
 
-std::unique_ptr<AsyncWebServerResponse> window_response(
-    const std::shared_ptr<HttpWindowRef> &ref, SourceRevision revision, uint32_t generation) {
-    auto &window = *ref->window;
-    try {
-        auto response = std::make_unique<AsyncPreparedResponse>(
-            "application/octet-stream", window.size(),
-            [ref](uint8_t *buffer, size_t length, size_t offset) {
-                return ref->read(buffer, length, offset);
-            });
-        if (!response->_sourceValid()) return http_json_error_response(503, "response_alloc");
-
-        add_common_headers(response.get(), nullptr, revision, generation);
-        response->addHeader("X-Report-Window-Cache", window.cache_hit() ? "hit" : "miss");
-        window.transfer.attach(millis());
-        return response;
-    } catch (const std::bad_alloc &) {
-        return http_json_error_response(503, "response_alloc");
-    }
-}
-
 }  // namespace
 
 struct ReportHttpController::PendingResponses {
@@ -740,6 +715,18 @@ struct ReportHttpController::PendingResponses {
         char level[8] = {};
         char present_blocks[REPORT_SIGNAL_STORE_MAX_BLOCKS + 1] = {};
 
+        void add_headers(AsyncWebServerResponse *out) const {
+            add_common_headers(out, kind == PendingKind::Window ? nullptr : etag, source_revision,
+                               generation, versioned, kind == PendingKind::Signal || kind == PendingKind::Oximetry);
+            if (kind == PendingKind::Signal) {
+                add_signal_headers(out, track_index, level, first_block_start_ms, block_count,
+                                   present_blocks, interval_ms, value_scale, value_offset,
+                                   grid_phase_ms, envelope);
+            }
+        }
+
+        std::unique_ptr<AsyncWebServerResponse> window_response() const;
+
         bool used() const {
             return kind == PendingKind::Summary || kind == PendingKind::Window || raw_response_size != 0;
         }
@@ -750,6 +737,26 @@ struct ReportHttpController::PendingResponses {
     Entry entries[REPORT_HTTP_PENDING_CAPACITY] = {};
     void submit(AsyncWebServerRequest *request, Entry entry, uint32_t media_revision);
 };
+
+std::unique_ptr<AsyncWebServerResponse>
+ReportHttpController::PendingResponses::Entry::window_response() const {
+    auto &source = *window->window;
+    try {
+        auto out = std::make_unique<AsyncPreparedResponse>(
+            "application/octet-stream", source.size(),
+            [ref = window](uint8_t *buffer, size_t length, size_t offset) {
+                return ref->read(buffer, length, offset);
+            });
+        if (!out->_sourceValid()) return http_json_error_response(503, "response_alloc");
+
+        add_headers(out.get());
+        out->addHeader("X-Report-Window-Cache", source.cache_hit() ? "hit" : "miss");
+        source.transfer.attach(millis());
+        return out;
+    } catch (const std::bad_alloc &) {
+        return http_json_error_response(503, "response_alloc");
+    }
+}
 
 ReportHttpController::ReportHttpController() = default;
 ReportHttpController::~ReportHttpController() = default;
@@ -1061,8 +1068,7 @@ void ReportHttpController::poll() {
             } else if (window_state != WindowState::Ready) {
                 ready.response->publish(http_json_error_response(503, "report_window_failed"));
             } else {
-                ready.response->publish(window_response(
-                    ready.window, ready.source_revision, ready.generation));
+                ready.response->publish(ready.window_response());
             }
             return;
         }
@@ -1143,26 +1149,8 @@ void ReportHttpController::poll() {
             return;
         }
 
-        add_common_headers(response,
-                           ready.etag,
-                           ready.source_revision,
-                           ready.generation,
-                           ready.versioned,
-                           ready.kind == PendingKind::Signal || ready.kind == PendingKind::Oximetry);
+        ready.add_headers(response);
         if (use_deflate) response->addHeader("Content-Encoding", "deflate");
-        if (ready.kind == PendingKind::Signal) {
-            add_signal_headers(response,
-                               ready.track_index,
-                               ready.level,
-                               ready.first_block_start_ms,
-                               ready.block_count,
-                               ready.present_blocks,
-                               ready.interval_ms,
-                               ready.value_scale,
-                               ready.value_offset,
-                               ready.grid_phase_ms,
-                               ready.envelope);
-        }
         ready.response->publish(
             std::unique_ptr<AsyncWebServerResponse>(response));
         return;
@@ -1489,6 +1477,22 @@ void ReportHttpController::send_plot(AsyncWebServerRequest *request) {
     command.lane = StorageStreamLane::Foreground;
     command.verification = StorageStreamVerification::Size;
 
+    const auto queue_window = [&](const ReportEdfWindowRequest &window) {
+        if (!pending_) {
+            send_json_error(request, 503, "report_stream_slots_full");
+            return;
+        }
+        try {
+            pending.window = std::make_shared<HttpWindowRef>();
+        } catch (const std::bad_alloc &) {
+            send_json_error(request, 503, "response_alloc");
+            return;
+        }
+
+        pending.window->request = window;
+        pending_->submit(request, std::move(pending), media_revision);
+    };
+
     const String part = request->arg("part");
     if (part == "window") {
         ReportEdfWindowRequest window;
@@ -1526,14 +1530,7 @@ void ReportHttpController::send_plot(AsyncWebServerRequest *request) {
         pending.source_revision = night.source_revision;
         pending.generation = night.generation;
         pending.generation_owner = night.generation_owner;
-        try {
-            pending.window = std::make_shared<HttpWindowRef>();
-        } catch (const std::bad_alloc &) {
-            send_json_error(request, 503, "response_alloc");
-            return;
-        }
-
-        pending.window->request = window;
+        return queue_window(window);
     } else if (part == "signal" && request->hasArg("source")) {
         const auto summary = report_task_->catalog_json_snapshot();
         const String source = request->arg("source"), id = request->arg("id");
@@ -1722,25 +1719,23 @@ void ReportHttpController::send_plot(AsyncWebServerRequest *request) {
                 request->send(204);
                 return;
             }
-            add_common_headers(response,
-                               pending.etag,
-                               pending.source_revision,
-                               pending.generation,
-                               pending.versioned,
-                               true);
-            add_signal_headers(response,
-                               pending.track_index,
-                               pending.level,
-                               pending.first_block_start_ms,
-                               pending.block_count,
-                               pending.present_blocks,
-                               pending.interval_ms,
-                               pending.value_scale,
-                               pending.value_offset,
-                               pending.grid_phase_ms,
-                               pending.envelope);
+            pending.add_headers(response);
             request->send(response);
             return;
+        }
+
+        if (query.packed_edf()) {
+            if (query.outdated) {
+                send_json_error(request, 422, "report_window_unavailable");
+                return;
+            }
+
+            ReportEdfWindowRequest window;
+            window.range = {static_cast<int64_t>(from), static_cast<int64_t>(to)};
+            window.track_count = 1;
+            window.tracks[0] = static_cast<uint16_t>(track_index);
+            window.packed_bytes = query.range.length;
+            return queue_window(window);
         }
 
         command.path = query.path;

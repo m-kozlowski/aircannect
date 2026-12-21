@@ -1628,13 +1628,21 @@ bool fill_operations(const LargeScratchArray<PendingOperation> &pending,
            mapping_index == plan_mapping_count;
 }
 
+bool replayable_edf(const ReportSourceProgressEntry &entry) {
+    return entry.storage == ReportSourceProgressStorage::Edf &&
+        static_cast<uint64_t>(entry.samples_per_record) * entry.series.sample_interval_ms ==
+            entry.file_record_duration_ms;
+}
+
 bool collect_current_progress_entries(
     const ReportReadPlan &plan,
     ReportReadMapping *mappings,
-    LargeScratchArray<ReportSourceProgressEntry> &entries) {
+    LargeScratchArray<ReportSourceProgressEntry> &entries,
+    uint32_t &direct_25hz) {
     LargeScratchArray<ReportSourceProgressEntry> candidates;
     if (!candidates.allocate(plan.mapping_count())) return false;
 
+    uint32_t needs_raw = 0;
     for (size_t operation_index = 0;
          operation_index < plan.operation_count();
          ++operation_index) {
@@ -1655,12 +1663,25 @@ bool collect_current_progress_entries(
             ReportSourceProgressEntry current;
             make_progress_entry(plan, *operation, mappings[mapping_index], current);
 
+            // A published window must be able to replay every mapping for
+            // the signal, including other sessions and cadence phases.
+            if (current.series.sample_interval_ms == 40) {
+                const auto bit = report_signal_bit(current.series.signal);
+                if (replayable_edf(current) &&
+                    plan.source_file(*operation)->data_offset == current.file_header_size) {
+                    direct_25hz |= bit;
+                } else {
+                    needs_raw |= bit;
+                }
+            }
+
             ReportSourceProgressEntry *slot = candidates.append();
             if (!slot) return false;
             *slot = current;
         }
     }
 
+    direct_25hz &= ~needs_raw;
     ProgressIndex index;
     if (!index.build(candidates.data(), candidates.size())) return false;
     size_t unique_count = 0;
@@ -1932,9 +1953,7 @@ bool ReportPlanner::PublishedWindow::select(
             if (entry.series.signal != track.signal ||
                 entry.series.sample_interval_ms != track.sample_interval_ms) continue;
 
-            if (entry.storage != ReportSourceProgressStorage::Edf ||
-                static_cast<uint64_t>(entry.samples_per_record) * track.sample_interval_ms !=
-                    entry.file_record_duration_ms) return false;
+            if (!replayable_edf(entry)) return false;
 
             const auto format = ReportSignalStoreTrack::format_for(
                 entry.series, &entry.scale, entry.file_start_ms);
@@ -2206,22 +2225,10 @@ ReportPlanResult ReportPlanner::prepare(
     plan->decoder_capacity_ = decoder_capacity;
 
     if (!collect_current_progress_entries(*plan, plan->mappings_,
-                                          plan->source_progress_)) {
+                                          plan->source_progress_, plan->direct_25hz_mask_)) {
         result.status = ReportPlanStatus::AllocationFailed;
         return result;
     }
-
-    // A mixed track still needs its RAW merge when an EDF mapping grows.
-    uint32_t fallback = 0;
-    for (size_t i = 0; i < plan->source_progress_.size(); ++i) {
-        const auto &entry = plan->source_progress_.data()[i];
-        if (entry.series.sample_interval_ms != 40) continue;
-
-        const auto bit = report_signal_bit(entry.series.signal);
-        if (entry.storage == ReportSourceProgressStorage::Edf) plan->direct_25hz_mask_ |= bit;
-        else fallback |= bit;
-    }
-    plan->direct_25hz_mask_ &= ~fallback;
 
     result.status = ReportPlanStatus::Ready;
     result.plan = std::move(plan);
@@ -2278,11 +2285,14 @@ ReportPlanResult ReportPlanner::resume(
     ResumeProgress replay(reader);
     replay.first_quarter = full->night().day_start_ms / REPORT_SIGNAL_STORE_BLOCK_MS;
     replay.signals = full->direct_25hz_mask_;
+    uint32_t requires_edf = 0;
     if (published) {
         for (size_t i = 0; i < published->night.track_count; ++i) {
             ReportSignalStoreTrack track;
             published->track(i, track);
-            if (track.sample_interval_ms == 40 && !track.presence) {
+            if (track.storage == ReportSampleStorage::Edf) {
+                requires_edf |= report_signal_bit(track.signal);
+            } else if (track.sample_interval_ms == 40 && !track.presence) {
                 replay.signals &= ~report_signal_bit(track.signal);
             }
         }
@@ -2312,7 +2322,9 @@ ReportPlanResult ReportPlanner::resume(
         }
         if (has_base_match) continue;
         if (old_entry.series.sample_interval_ms == 40) {
-            replay.signals &= ~report_signal_bit(old_entry.series.signal);
+            const auto bit = report_signal_bit(old_entry.series.signal);
+            replay.signals &= ~bit;
+            if (requires_edf & bit) continue;
         }
 
         for (size_t j = 0; j < current.size(); ++j) {
@@ -2329,6 +2341,13 @@ ReportPlanResult ReportPlanner::resume(
                 return result;
             }
         }
+    }
+
+    // A published EDF track has no RAW prefix to merge. A change to mixed
+    // sources requires a replacement generation and its preservation check.
+    if (requires_edf & ~replay.signals) {
+        result.status = ReportPlanStatus::InvalidCatalog;
+        return result;
     }
 
     // Resolve each source once, even when it spans several storage reads.

@@ -29,7 +29,9 @@ namespace aircannect {
 namespace {
 
 constexpr size_t INITIAL_EVENT_CAPACITY = 64;
-constexpr size_t RAW_BUFFER_BUDGET = 2 * 1024 * 1024;
+size_t block_buffer_budget() {
+    return Memory::buffer_budget(2 * 1024 * 1024, 72 * 1024);
+}
 
 int64_t align_block_start(int64_t timestamp_ms) {
     int64_t remainder = timestamp_ms % REPORT_SIGNAL_STORE_BLOCK_MS;
@@ -73,8 +75,8 @@ struct TrackWork {
     ReportBuildTrackState previous_full;
     ReportMetricAccumulator *tail_metrics = nullptr;
     bool source_present = false;
-    std::shared_ptr<LargeByteBuffer> raw_blocks[REPORT_SIGNAL_STORE_MAX_BLOCKS];
-    std::shared_ptr<LargeByteBuffer> spare_raw;
+    std::shared_ptr<LargeByteBuffer> blocks[REPORT_SIGNAL_STORE_MAX_BLOCKS];
+    std::shared_ptr<LargeByteBuffer> spare_block;
     uint8_t *sessions_seen = nullptr;
     uint8_t written_blocks[REPORT_SIGNAL_STORE_BLOCK_BITMAP_BYTES] = {};
     int newest_slot = -1;
@@ -171,16 +173,16 @@ struct ReportSignalStoreBuilder::Runtime {
     size_t writing_slot = 0;
     size_t writing_count = 0;
     bool completed_blocks_pending = false;
-    size_t buffered_raw_bytes = 0;
+    size_t buffered_bytes = 0;
     bool flushing_partial = false;
     int64_t count_from_ms = 0;
 
     void release_track_blocks(TrackWork &track) {
-        track.spare_raw.reset();
+        track.spare_block.reset();
         for (size_t slot = 0;
              slot < REPORT_SIGNAL_STORE_MAX_BLOCKS;
              ++slot) {
-            track.raw_blocks[slot].reset();
+            track.blocks[slot].reset();
         }
         Memory::free(track.sessions_seen);
         track.sessions_seen = nullptr;
@@ -227,7 +229,7 @@ struct ReportSignalStoreBuilder::Runtime {
         writing_slot = 0;
         writing_count = 0;
         completed_blocks_pending = false;
-        buffered_raw_bytes = 0;
+        buffered_bytes = 0;
         flushing_partial = false;
         count_from_ms = 0;
     }
@@ -256,47 +258,47 @@ struct ReportSignalStoreBuilder::Runtime {
             work.tail_metrics->begin(report_signal_bit(work.track.signal));
     }
 
-    void trim_raw_spares(size_t incoming_bytes = 0) {
-        const size_t budget = Memory::buffer_budget(RAW_BUFFER_BUDGET, 192 * 1024);
-        while (buffered_raw_bytes + incoming_bytes > budget) {
+    void trim_spares(size_t incoming_bytes = 0) {
+        const size_t budget = block_buffer_budget();
+        while (buffered_bytes + incoming_bytes > budget) {
             TrackWork *smallest = nullptr;
             for (size_t i = 0; i < track_count; ++i) {
                 auto &candidate = tracks[i];
-                if (candidate.spare_raw && (!smallest ||
-                    candidate.spare_raw->size() < smallest->spare_raw->size())) {
+                if (candidate.spare_block && (!smallest ||
+                    candidate.spare_block->size() < smallest->spare_block->size())) {
                     smallest = &candidate;
                 }
             }
             if (!smallest) break;
 
-            buffered_raw_bytes -= smallest->spare_raw->size();
-            smallest->spare_raw.reset();
+            buffered_bytes -= smallest->spare_block->size();
+            smallest->spare_block.reset();
         }
     }
 
-    bool ensure_raw_block(TrackWork &work,
+    bool ensure_block(TrackWork &work,
                           size_t slot,
                           uint32_t samples_per_block,
                           const char *&failure) {
-        if (work.raw_blocks[slot]) return true;
+        if (work.blocks[slot]) return true;
 
-        const size_t bytes = work.direct_edf() ? ReportEdfQuarter::Bytes
+        const size_t bytes = work.direct_edf() ? ReportEdfQuarter::working_bytes(work.track.storage)
             : static_cast<size_t>(samples_per_block) * sizeof(int16_t);
-        if (work.spare_raw) {
-            work.raw_blocks[slot] = std::move(work.spare_raw);
+        if (work.spare_block) {
+            work.blocks[slot] = std::move(work.spare_block);
         } else {
-            trim_raw_spares(bytes);
-            work.raw_blocks[slot] = LargeByteBuffer::allocate_shared(bytes);
-            if (work.raw_blocks[slot]) buffered_raw_bytes += bytes;
+            trim_spares(bytes);
+            work.blocks[slot] = LargeByteBuffer::allocate_shared(bytes);
+            if (work.blocks[slot]) buffered_bytes += bytes;
         }
-        if (!work.raw_blocks[slot]) {
+        if (!work.blocks[slot]) {
 #ifdef ARDUINO
             const MemoryStatus memory = Memory::status();
             Log::logf(CAT_REPORT, LOG_WARN,
-                      "alloc site=raw bytes=%u buffered=%u tracks=%u signal=%u "
+                      "alloc site=signal_block bytes=%u buffered=%u tracks=%u signal=%u "
                       "slot=%u free=%u largest=%u heap=%u\n",
                       static_cast<unsigned>(bytes),
-                      static_cast<unsigned>(buffered_raw_bytes),
+                      static_cast<unsigned>(buffered_bytes),
                       static_cast<unsigned>(track_count),
                       static_cast<unsigned>(work.track.signal),
                       static_cast<unsigned>(slot),
@@ -307,11 +309,13 @@ struct ReportSignalStoreBuilder::Runtime {
             failure = "report_signal_store_block_allocation_failed";
             return false;
         }
-        std::fill_n(
-            reinterpret_cast<int16_t *>(work.raw_blocks[slot]->data()),
-            samples_per_block, work.track.missing_value);
+        if (work.track.has_level(ReportSignalStoreLevel::Raw)) {
+            std::fill_n(reinterpret_cast<int16_t *>(work.blocks[slot]->data()),
+                        samples_per_block, work.track.missing_value);
+        }
+
         if (work.direct_edf()) {
-            ReportEdfQuarter::clear(*work.raw_blocks[slot], work.track.missing_value);
+            ReportEdfQuarter::clear(*work.blocks[slot], work.track.missing_value);
             work.publication->pending_replay[slot / 8] &= ~(1u << (slot % 8));
         }
 
@@ -349,17 +353,20 @@ struct ReportSignalStoreBuilder::Runtime {
             static_cast<int64_t>(count - 1) * series.sample_interval_ms;
 
         const bool write_sample = static_cast<int>(slot) >= work.append_slot;
-        if (write_sample && !ensure_raw_block(
+        if (write_sample && !ensure_block(
                 work, slot, samples_per_block, failure)) {
             return false;
         }
         if (write_sample) {
             if (work.direct_edf()) {
-                ReportEdfQuarter::accept(*work.raw_blocks[slot], work.track.missing_value,
+                ReportEdfQuarter::accept(*work.blocks[slot], work.track.missing_value,
                                          sample_index, raw_bytes, count);
             }
-            memcpy(work.raw_blocks[slot]->data() + sample_index * sizeof(int16_t),
-                   raw_bytes, static_cast<size_t>(count) * 2);
+            if (work.track.has_level(ReportSignalStoreLevel::Raw)) {
+                memcpy(work.blocks[slot]->data() + sample_index * sizeof(int16_t),
+                       raw_bytes, static_cast<size_t>(count) * 2);
+            }
+
             if (work.newest_slot >= 0 &&
                 static_cast<int>(slot) > work.newest_slot) {
                 completed_blocks_pending = true;
@@ -624,7 +631,7 @@ bool ReportSignalStoreBuilder::begin_build(
     for (size_t i = 0; i < previous_night.night.track_count; ++i) {
         TrackWork &work = runtime_->tracks[runtime_->track_count++];
         previous_night.track(i, work.track);
-        if (work.track.storage == ReportSampleStorage::RawWithPresence) {
+        if (work.track.presence) {
             work.publication.reset(LargeObject::create<ReportTrackPublication>());
             if (!work.publication) {
                 failure_reason_ = "report_presence_allocation_failed";
@@ -854,8 +861,11 @@ bool ReportSignalStoreBuilder::accept_prepared_sample(
                 return false;
             }
 
-            work->track.storage = ReportSampleStorage::RawWithPresence;
             work->publication->direct_edf = runtime_->plan->direct_25hz(series.signal);
+            work->track.storage = work->publication->direct_edf &&
+                report_edf_detail_signal(series.signal) &&
+                (runtime_->plan->night().source_flags & NIGHT_CATALOG_SOURCE_EDF)
+                ? ReportSampleStorage::Edf : ReportSampleStorage::RawWithPresence;
             work->track.presence = work->publication->index.bytes;
         }
 
@@ -869,6 +879,13 @@ bool ReportSignalStoreBuilder::accept_prepared_sample(
             const auto &other = runtime_->tracks[i].track;
             if (other.signal == series.signal &&
                 other.sample_interval_ms == series.sample_interval_ms) {
+                // A new scale can add another track during append. Keep
+                // the same detail source as the older tracks of this signal.
+                if (work->track.storage == ReportSampleStorage::Edf &&
+                    other.has_level(ReportSignalStoreLevel::Raw)) {
+                    work->track.storage = ReportSampleStorage::RawWithPresence;
+                }
+
                 work->track.track_index = std::max<uint16_t>(
                     work->track.track_index, other.track_index + 1);
             }
@@ -1120,11 +1137,11 @@ bool ReportSignalStoreBuilder::flush_blocks(bool include_partial,
 
         for (size_t i = 0; i < runtime_->writing_count; ++i) {
             const size_t slot = runtime_->writing_slot + i;
-            if (!final_flush && !runtime_->flushing_partial && !work.spare_raw) {
-                work.spare_raw = std::move(work.raw_blocks[slot]);
+            if (!final_flush && !runtime_->flushing_partial && !work.spare_block) {
+                work.spare_block = std::move(work.blocks[slot]);
             } else {
-                runtime_->buffered_raw_bytes -= work.raw_blocks[slot]->size();
-                work.raw_blocks[slot].reset();
+                runtime_->buffered_bytes -= work.blocks[slot]->size();
+                work.blocks[slot].reset();
             }
             work.written_blocks[slot / 8] |=
                 static_cast<uint8_t>(1u << (slot % 8));
@@ -1141,7 +1158,7 @@ bool ReportSignalStoreBuilder::flush_blocks(bool include_partial,
         // Keep it until its successor arrives or the plan is exhausted.
         const bool allow_tail = include_partial && (final_flush || !work.direct_edf());
         for (size_t slot = 0; slot < runtime_->block_slot_count; ++slot) {
-            if (!work.raw_blocks[slot] ||
+            if (!work.blocks[slot] ||
                 (!allow_tail &&
                  static_cast<int>(slot) >= work.newest_slot)) {
                 continue;
@@ -1154,15 +1171,15 @@ bool ReportSignalStoreBuilder::flush_blocks(bool include_partial,
                 ? StorageAtomicWriteLane::Foreground
                 : StorageAtomicWriteLane::Maintenance;
 
-            const size_t raw_block_bytes =
-                (REPORT_SIGNAL_STORE_BLOCK_MS / work.track.sample_interval_ms) *
-                sizeof(int16_t);
+            const size_t largest_plane = work.track.storage == ReportSampleStorage::Edf
+                ? ReportEdfQuarter::SecondsBytes
+                : (REPORT_SIGNAL_STORE_BLOCK_MS / work.track.sample_interval_ms) * sizeof(int16_t);
             const size_t batch_bytes = Memory::buffer_budget(
                 AC_STORAGE_RANGE_WRITE_MAX_BYTES, 64 * 1024);
             const size_t batch_limit = std::max<size_t>(1, std::min(
                 ReportSignalStoreService::MaxWriteBatchBlocks,
                 (batch_bytes - ReportSignalStoreFileCodec::HeaderBytes) /
-                    raw_block_bytes));
+                    largest_plane));
             size_t block_count = 1;
             if (!existing_block) {
                 for (; block_count < batch_limit; ++block_count) {
@@ -1170,7 +1187,7 @@ bool ReportSignalStoreBuilder::flush_blocks(bool include_partial,
                     if (candidate >= runtime_->block_slot_count ||
                         (!allow_tail &&
                          static_cast<int>(candidate) >= work.newest_slot) ||
-                        !work.raw_blocks[candidate] ||
+                        !work.blocks[candidate] ||
                         (work.written_blocks[candidate / 8] &
                          (1u << (candidate % 8)))) {
                         break;
@@ -1196,12 +1213,12 @@ bool ReportSignalStoreBuilder::flush_blocks(bool include_partial,
             OperationAdmission admitted = OperationAdmission::Rejected;
             if (existing_block) {
                 admitted = store_->start_block(
-                    work.track, slot, work.raw_blocks[slot], true,
+                    work.track, slot, work.blocks[slot], true,
                     work.file_exists, runtime_->request.ticket.generation,
                     lane, include_partial, work.publication.get());
             } else {
                 admitted = store_->start_blocks(
-                    work.track, slot, work.raw_blocks + slot, block_count,
+                    work.track, slot, work.blocks + slot, block_count,
                     work.file_exists, runtime_->request.ticket.generation,
                     lane, include_partial, work.publication.get());
             }
@@ -1231,9 +1248,8 @@ bool ReportSignalStoreBuilder::ready(bool *progressed) {
     // Finish draining a pressure-triggered batch before accepting more input.
     // Otherwise freeing the first track drops below the threshold, leaving
     // other tracks pinned while that same first track is rewritten repeatedly.
-    runtime_->trim_raw_spares();
-    runtime_->flushing_partial |= runtime_->buffered_raw_bytes >
-        Memory::buffer_budget(RAW_BUFFER_BUDGET, 192 * 1024);
+    runtime_->trim_spares();
+    runtime_->flushing_partial |= runtime_->buffered_bytes > block_buffer_budget();
 
     if (!flush_blocks(runtime_->flushing_partial, progressed)) return false;
 

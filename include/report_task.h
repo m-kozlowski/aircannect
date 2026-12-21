@@ -217,6 +217,7 @@ struct ReportNightQuery {
 struct ReportSignalRangeQuery {
     std::shared_ptr<const ReportSignalStoreCatalog> generation_owner;
     ReportStoreQueryState state = ReportStoreQueryState::Unavailable;
+    bool outdated = false;
     ReportSignalStoreTrack track;
     uint16_t compression_version = 0;
     ReportSignalStoreLevel level = ReportSignalStoreLevel::Raw;
@@ -225,6 +226,10 @@ struct ReportSignalRangeQuery {
     ReportSignalStorePlaneRange range;
     uint64_t file_size = 0;
     char path[AC_STORAGE_PATH_MAX] = {};
+
+    bool packed_edf() const {
+        return level == ReportSignalStoreLevel::Raw && track.storage == ReportSampleStorage::Edf;
+    }
 };
 
 struct ReportEventFileQuery {

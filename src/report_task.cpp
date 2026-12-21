@@ -4524,17 +4524,23 @@ ReportSignalRangeQuery ReportTask::query_signal(
     }
 
     out.compression_version = night.view.night.compression_version;
-    size_t file_size = 0;
+    out.outdated = night.outdated;
     if (block_count == 0 ||
         !ReportSignalStoreFileCodec::plane_range(
             out.track,
             first_block_start_ms,
             block_count,
             level,
-            out.range) ||
-        !ReportSignalStoreFileCodec::file_size(out.track, level, file_size) ||
-        !report_signal_store_signal_path(
-            out.track, level, out.path, sizeof(out.path))) {
+            out.range)) {
+        out.state = ReportStoreQueryState::InvalidRange;
+        return out;
+    }
+
+    // EDF-only detail has a logical packed range but no backing plane.
+    size_t file_size = 0;
+    if (!out.packed_edf() &&
+        (!ReportSignalStoreFileCodec::file_size(out.track, level, file_size) ||
+         !report_signal_store_signal_path(out.track, level, out.path, sizeof(out.path)))) {
         out.state = ReportStoreQueryState::InvalidRange;
         return out;
     }

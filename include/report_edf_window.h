@@ -14,6 +14,9 @@ struct ReportEdfWindowRequest {
     NightCatalogTimeRange range;
     uint16_t tracks[MaxTracks]{};
     size_t track_count = 0;
+    // Nonzero for a single RAW plane range. Emit its packed blocks in
+    // place of ACEWIN01 spans, using the same source selection and ring.
+    size_t packed_bytes = 0;
 };
 
 // HTTP may continue draining the last bytes after the report worker has
@@ -55,6 +58,12 @@ private:
 
     bool measure(const ReportReadPlan &plan);
     bool emit(const void *src, size_t length);
+    bool emit_words(const EdfReportSeriesSpan &span, size_t begin, size_t end, int16_t missing);
+
+    size_t packed_offset(int64_t timestamp) const;
+    bool pad_to(size_t offset);
+    bool pack(const EdfReportSeriesSpan &span);
+
     bool ready(bool *progressed) override;
     bool accept_series_span(uint16_t, const ReportSeriesDescriptor &series,
                             const EdfReportSeriesSpan &span) override;
@@ -71,6 +80,7 @@ private:
 
     ReportPublishedEdfLoader loader_;
     ReportExecutor executor_;
+    std::shared_ptr<const ReportReadPlan> packed_plan_;
     ReportSignalStoreTrack tracks_[ReportEdfWindowRequest::MaxTracks];
     uint32_t started_ms_ = 0;
     size_t record_bytes_ = 0;

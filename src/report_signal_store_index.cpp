@@ -111,12 +111,19 @@ bool sessions_valid(const ReportSignalStoreNight &night) {
     return duration == night.closed_therapy_duration_ms;
 }
 
-bool presence_valid(const ReportSignalStoreTrack &track) {
+bool presence_valid(const ReportSignalStoreTrack &track, const ReportSignalStoreNight &night) {
     if (track.storage == ReportSampleStorage::Raw) {
         return !track.presence && !track.lod_bank;
     }
-    if (track.storage != ReportSampleStorage::RawWithPresence ||
-        track.sample_interval_ms != 40 || !track.presence || track.lod_bank > 1) {
+    if (track.storage == ReportSampleStorage::Edf) {
+        if (!(night.source_flags & NIGHT_CATALOG_SOURCE_EDF) || !night.checkpoint_slot ||
+            !report_edf_detail_signal(track.signal) ||
+            track.lod_mask != (REPORT_SIGNAL_STORE_LOD_1S | REPORT_SIGNAL_STORE_LOD_10S)) return false;
+    } else if (track.storage != ReportSampleStorage::RawWithPresence) {
+        return false;
+    }
+
+    if (track.sample_interval_ms != 40 || !track.presence || track.lod_bank > 1) {
         return false;
     }
 
@@ -136,7 +143,7 @@ bool tracks_valid(const ReportSignalStoreNight &night, size_t &indexed_tracks) {
     indexed_tracks = 0;
     for (size_t i = 0; i < night.track_count; ++i) {
         const ReportSignalStoreTrack &track = night.tracks[i];
-        if (!report_signal_store_track_valid(track) || !presence_valid(track) ||
+        if (!report_signal_store_track_valid(track) || !presence_valid(track, night) ||
             track.sleep_day != night.sleep_day ||
             track.source_revision != night.source_revision ||
             track.generation != night.generation) {
@@ -598,7 +605,7 @@ bool ReportSignalStoreNightCodec::decode(
 
         ReportSignalStoreTrack track;
         if (!view.track(i, track) || !report_signal_store_track_valid(track) ||
-            !presence_valid(track)) {
+            !presence_valid(track, night)) {
             view = {};
             return false;
         }

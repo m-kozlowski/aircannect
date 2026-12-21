@@ -350,6 +350,11 @@ struct ReportSessionStatisticsReader::Runtime : ReportExecutionSink {
     // Only pressure contributes metrics at 25 Hz. Process it first so an
     // incomplete EDF can be discarded without mixing it with RAW history.
     bool use_raw(bool recovered) {
+        if (!recovered && !track.has_level(ReportSignalStoreLevel::Raw)) {
+            fail("session_statistics_samples_unavailable");
+            return true;
+        }
+
         executor.reset();
         loader.clear();
         page.reset();
@@ -641,8 +646,9 @@ bool ReportSessionStatisticsReader::start(
             session.end_ms - session.end_ms % REPORT_SIGNAL_STORE_BLOCK_MS);
     }
 
+    // Let replay decide whether a missing catalog permits RAW recovery.
     r.page = std::move(page);
-    r.phase = r.page ? Runtime::Phase::Replay : Runtime::Phase::Select;
+    r.phase = Runtime::Phase::Replay;
     return true;
 }
 
@@ -653,7 +659,6 @@ bool ReportSessionStatisticsReader::start_append(
     runtime_->closed_before_ms = closed_before_ms;
     runtime_->resumed = std::move(resumed);
     runtime_->previous = std::move(previous);
-    runtime_->phase = Runtime::Phase::Replay;
     return true;
 }
 

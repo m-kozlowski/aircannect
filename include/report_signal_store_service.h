@@ -74,14 +74,14 @@ public:
     // The caller must not modify them while this operation is active.
     // Track contains the accumulated bitmap, including this slot.
     // An existing block checks the replayed EDF map or merges missing cells
-    // from disk for other tracks. !existing_file truncates
-    // stale bytes even when an abandoned attempt left a file at the same path.
+    // from disk for other tracks. !existing_file truncates stale bytes
+    // left by an abandoned attempt at the same path.
     // Intermediate blocks can defer header updates; the last block of an
     // operation finalizes them before any night metadata may be published.
     OperationAdmission start_block(
         const ReportSignalStoreTrack &track,
         size_t slot,
-        std::shared_ptr<LargeByteBuffer> raw,
+        std::shared_ptr<LargeByteBuffer> block,
         bool existing_block,
         bool existing_file,
         uint32_t operation_generation,
@@ -89,14 +89,14 @@ public:
         bool finalize_header = true,
         ReportTrackPublication *publication = nullptr);
 
-    // Persists RAW and its LOD levels before completing the batch. LOD is
-    // computed from these buffers, without retaining data from earlier batches.
+    // Each batch writes the stored levels for this track. EDF detail
+    // starts at one second and other tracks start with RAW.
     // Blocks must be new, present, and contiguous; existing blocks use
     // start_block() so their read/merge path stays single-block.
     OperationAdmission start_blocks(
         const ReportSignalStoreTrack &track,
         size_t first_slot,
-        const std::shared_ptr<LargeByteBuffer> *raw_blocks,
+        const std::shared_ptr<LargeByteBuffer> *blocks,
         size_t block_count,
         bool existing_file,
         uint32_t operation_generation,
@@ -208,7 +208,7 @@ private:
     size_t slot_ = 0;
     int16_t *raw_ = nullptr;
     const int16_t *raw_blocks_[MaxWriteBatchBlocks] = {};
-    std::shared_ptr<LargeByteBuffer> raw_buffers_[MaxWriteBatchBlocks];
+    std::shared_ptr<LargeByteBuffer> blocks_[MaxWriteBatchBlocks];
     size_t block_count_ = 0;
     bool existing_file_ = false;
     bool write_header_ = true;

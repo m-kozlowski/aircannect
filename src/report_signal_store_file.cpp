@@ -162,17 +162,17 @@ bool slot_for_block(const ReportSignalStoreTrack &track,
 }  // namespace
 
 void ReportEdfQuarter::clear(LargeByteBuffer &block, int16_t missing) {
-    uint8_t *seconds = block.data() + RawBytes;
+    uint8_t *seconds = block.data() + seconds_offset(block);
     for (size_t i = 0; i < SecondsBytes; i += 2) put_i16(seconds + i, missing);
-    memset(block.data() + PresenceOffset, 0, ReportSamplePresence::PageBytes);
+    memset(block.data() + presence_offset(block), 0, ReportSamplePresence::PageBytes);
 }
 
 void ReportEdfQuarter::accept(LargeByteBuffer &block, int16_t missing,
                               size_t first, const uint8_t *words, size_t count) {
     // The builder supplies a contiguous run of valid EDF words. Each UTC
     // second has exactly 25 slots for every possible 40 ms grid phase.
-    uint8_t *seconds = block.data() + RawBytes;
-    uint8_t *presence = block.data() + PresenceOffset;
+    uint8_t *seconds = block.data() + seconds_offset(block);
+    uint8_t *presence = block.data() + presence_offset(block);
     const size_t end = first + count;
     for (size_t i = first; i < end;) {
         uint8_t *cell = seconds + (i / 25) * 4;
@@ -192,7 +192,7 @@ void ReportEdfQuarter::accept(LargeByteBuffer &block, int16_t missing,
 }
 
 bool ReportEdfQuarter::full(const LargeByteBuffer &block) {
-    const auto *page = block.data() + PresenceOffset;
+    const auto *page = block.data() + presence_offset(block);
     const auto *last = page + ReportSamplePresence::PageBytes - 1;
     return *last == ReportSamplePresence::LastMask &&
         std::all_of(page, last, [](uint8_t bits) { return bits == 0xff; });
@@ -273,7 +273,7 @@ ReportSignalStoreFileCodec::encode_blocks(
     bool include_header,
     const LargeByteBuffer *one_second) {
     SignalFileLayout file_layout;
-    if (!raw_blocks || !layout(track, level, file_layout) ||
+    if ((!raw_blocks && !one_second) || !layout(track, level, file_layout) ||
         block_count == 0 || first_slot >= track.block_slot_count ||
         block_count > track.block_slot_count - first_slot ||
         (include_header && count_bits(track.present_blocks, first_slot) != 0)) {
@@ -304,7 +304,7 @@ ReportSignalStoreFileCodec::encode_blocks(
     }
 
     for (size_t i = 0; i < block_count; ++i) {
-        if (!raw_blocks[i] || !bit(track.present_blocks, first_slot + i)) {
+        if ((!one_second && !raw_blocks[i]) || !bit(track.present_blocks, first_slot + i)) {
             return {};
         }
     }
@@ -335,7 +335,7 @@ ReportSignalStoreFileCodec::encode_blocks(
             const int64_t block_start = track.first_block_start_ms +
                 static_cast<int64_t>(first_slot + block) *
                     REPORT_SIGNAL_STORE_BLOCK_MS;
-            build_envelopes(track, block_start, raw_blocks[block],
+            build_envelopes(track, block_start, one_second_body ? nullptr : raw_blocks[block],
                             file_layout, block_output,
                             one_second_body ? one_second_body +
                                 block * one_second_layout.block_bytes : nullptr);

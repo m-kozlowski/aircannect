@@ -26,6 +26,7 @@ OperationAdmission ReportEdfWindowService::submit(
     const auto *row = page ? page->find(night.sleep_day) : nullptr;
     if (!row || row->source_revision != night.source_revision ||
         !metadata.metadata || !night.checkpoint_slot || !request.range.valid() ||
+        (request.packed_bytes && request.track_count != 1) ||
         !request.track_count || request.track_count > request.MaxTracks) {
         return OperationAdmission::Rejected;
     }
@@ -74,10 +75,14 @@ bool ReportEdfWindowService::poll(StorageReadPort &port, uint32_t now_ms) try {
     const bool worked = executor_.poll(16);
     const auto status = executor_.status();
     if (status.active()) return worked;
-    if (status.state != ReportExecutorState::Complete || emitted_ != output_->size_) {
-        return finish(State::Failed);
+    if (status.state != ReportExecutorState::Complete) return finish(State::Failed);
+
+    if (packed_plan_ && emitted_ < output_->size_) {
+        const auto before = emitted_;
+        if (!pad_to(output_->size_)) return finish(State::Failed);
+        if (emitted_ < output_->size_) return worked || emitted_ != before;
     }
-    return finish(State::Ready);
+    return finish(emitted_ == output_->size_ ? State::Ready : State::Failed);
 } catch (const std::bad_alloc &) {
     return finish(State::Failed);
 }
@@ -96,7 +101,8 @@ bool ReportEdfWindowService::start(StorageReadPort &port) {
     output_->bytes_ = LargeByteBuffer::allocate_shared(RingBytes);
     if (!output_->bytes_) return finish(State::Failed);
     output_->transfer.bind(output_->bytes_->data(), RingBytes);
-    if (!emit(WindowHeader, sizeof(WindowHeader) - 1)) return finish(State::Failed);
+    if (request_.packed_bytes) packed_plan_ = plan.plan;
+    else if (!emit(WindowHeader, sizeof(WindowHeader) - 1)) return finish(State::Failed);
 
     executor_.begin(port);
     if (executor_.start(plan.plan, *this, metadata_.view.night.generation) != OperationAdmission::Accepted) {
@@ -107,6 +113,7 @@ bool ReportEdfWindowService::start(StorageReadPort &port) {
 
 bool ReportEdfWindowService::finish(State state) {
     executor_.reset();
+    packed_plan_.reset();
     loader_.cancel();
 
     output_->state_.store(state);
@@ -155,13 +162,87 @@ bool ReportEdfWindowService::measure(const ReportReadPlan &plan) {
         record_bytes_ = std::max(record_bytes_, record_bytes);
     }
 
-    output_->size_ = bytes;
+    output_->size_ = request_.packed_bytes ? request_.packed_bytes : bytes;
     return record_bytes_ <= RingBytes - (sizeof(WindowHeader) - 1);
 }
 
 bool ReportEdfWindowService::ready(bool *progressed) {
     if (progressed) *progressed = false;
+    if (packed_plan_) {
+        // A leading gap can exceed the ring. Drain it under backpressure
+        // before admitting the next whole record, including its own gaps.
+        const auto status = executor_.status();
+        const auto &op = *packed_plan_->operation(status.operation_index);
+        const auto &file = *packed_plan_->source_file(op);
+        const auto start = file.record_start_ms +
+            int64_t(op.first_record + status.record_index) * file.record_duration_ms;
+        const auto offset = packed_offset(start);
+        const auto before = emitted_;
+        if (emitted_ < offset) {
+            if (!pad_to(offset)) {
+                output_->transfer.request_cancel();
+                return false;
+            }
+            if (progressed) *progressed = emitted_ != before;
+            if (emitted_ < offset) return false;
+        }
+    }
+
     return output_->transfer.writable() >= record_bytes_;
+}
+
+// part=signal omits whole absent quarters and keeps every position in a
+// present one. Count only cells strictly before the timestamp.
+size_t ReportEdfWindowService::packed_offset(int64_t timestamp) const {
+    const auto &track = tracks_[0];
+    size_t cells = 0;
+    const int64_t end = std::min(request_.range.end_ms, timestamp);
+    for (auto block = request_.range.start_ms; block < end; block += REPORT_SIGNAL_STORE_BLOCK_MS) {
+        const size_t slot = (block - track.first_block_start_ms) / REPORT_SIGNAL_STORE_BLOCK_MS;
+        if (!track.block_present(slot)) continue;
+
+        const auto ms = std::min<int64_t>(REPORT_SIGNAL_STORE_BLOCK_MS, end - block);
+        cells += (ms + 39 - track.grid_phase_ms) / 40;
+    }
+    return cells * 2;
+}
+
+bool ReportEdfWindowService::pad_to(size_t offset) {
+    if (offset > output_->size_) return false;
+    auto &transfer = output_->transfer;
+    while (emitted_ < offset) {
+        size_t available = 0;
+        auto *dst = transfer.write_span(available);
+        const auto words = std::min(available, offset - emitted_) / 2;
+        if (!words) break;
+
+        for (size_t i = 0; i < words; ++i) {
+            LittleEndian::put_le16(dst + 2 * i, tracks_[0].missing_value);
+        }
+        if (!transfer.commit_write(words * 2)) return false;
+        emitted_ += words * 2;
+        output_->state_.store(State::Ready);
+    }
+    return true;
+}
+
+bool ReportEdfWindowService::pack(const EdfReportSeriesSpan &span) {
+    // An EDF record can cross from an empty quarter into a present one.
+    for (size_t i = 0; i < span.sample_count;) {
+        const auto start = span.timestamp_at(i);
+        const auto slot = (start - tracks_[0].first_block_start_ms) / REPORT_SIGNAL_STORE_BLOCK_MS;
+        const auto slot_end = tracks_[0].first_block_start_ms +
+            (slot + 1) * REPORT_SIGNAL_STORE_BLOCK_MS;
+        const auto end = std::min<size_t>(span.sample_count, i + (slot_end - start + 39) / 40);
+
+        if (tracks_[0].block_present(slot)) {
+            const auto offset = packed_offset(start);
+            if (!pad_to(offset) || emitted_ != offset ||
+                !emit_words(span, i, end, tracks_[0].missing_value)) return false;
+        }
+        i = end;
+    }
+    return true;
 }
 
 bool ReportEdfWindowService::emit(const void *src, size_t length) {
@@ -188,26 +269,31 @@ bool ReportEdfWindowService::accept_series_span(
     size_t i = 0;
     while (i < request_.track_count && !tracks_[i].same_format(format)) ++i;
     if (i == request_.track_count) return false;
+    if (packed_plan_) return pack(span);
 
     uint8_t header[SpanHeaderBytes];
     LittleEndian::put_le32(header, request_.tracks[i]);
     LittleEndian::put_le32(header + 4, span.timestamp_at(0) - request_.range.start_ms);
     LittleEndian::put_le32(header + 8, span.sample_count);
     if (!emit(header, sizeof(header))) return false;
+    return emit_words(span, 0, span.sample_count, format.missing_value);
+}
 
+bool ReportEdfWindowService::emit_words(const EdfReportSeriesSpan &span, size_t begin,
+                                        size_t end, int16_t marker) {
     uint8_t missing[2];
-    LittleEndian::put_le16(missing, format.missing_value);
-    size_t copied = 0;
-    for (size_t j = 0; j < span.sample_count; ++j) {
+    LittleEndian::put_le16(missing, marker);
+    size_t copied = begin;
+    for (size_t j = begin; j < end; ++j) {
         if (!span.missing_at(j)) continue;
         if (!emit(span.data + 2 * copied, 2 * (j - copied)) || !emit(missing, sizeof(missing))) return false;
         copied = j + 1;
     }
-    return emit(span.data + 2 * copied, 2 * (span.sample_count - copied));
+    return emit(span.data + 2 * copied, 2 * (end - copied));
 }
 
 bool ReportEdfWindowService::end_record() {
-    if (output_->state() == State::Preparing && emitted_ > sizeof(WindowHeader) - 1) {
+    if (output_->state() == State::Preparing && emitted_ > (packed_plan_ ? 0 : sizeof(WindowHeader) - 1)) {
         output_->state_.store(State::Ready);
     }
     return true;

@@ -103,7 +103,7 @@ void ReportSignalStoreService::begin(StorageAtomicWritePort &write_port) {
 OperationAdmission ReportSignalStoreService::start_block(
     const ReportSignalStoreTrack &track,
     size_t slot,
-    std::shared_ptr<LargeByteBuffer> raw,
+    std::shared_ptr<LargeByteBuffer> block,
     bool existing_block,
     bool existing_file,
     uint32_t operation_generation,
@@ -118,13 +118,15 @@ OperationAdmission ReportSignalStoreService::start_block(
         return OperationAdmission::Rejected;
     }
 
-    const std::shared_ptr<LargeByteBuffer> raw_blocks[] = {raw};
+    const std::shared_ptr<LargeByteBuffer> blocks[] = {block};
     const OperationAdmission admission = start_blocks(
-        track, slot, raw_blocks, 1, existing_file, operation_generation,
+        track, slot, blocks, 1, existing_file, operation_generation,
         lane, finalize_header, publication);
     if (admission != OperationAdmission::Accepted) return admission;
 
-    raw_ = reinterpret_cast<int16_t *>(raw->data());
+    if (track.has_level(ReportSignalStoreLevel::Raw)) {
+        raw_ = reinterpret_cast<int16_t *>(block->data());
+    }
     if (existing_block) phase_ = Phase::SubmitRead;
     return OperationAdmission::Accepted;
 }
@@ -132,7 +134,7 @@ OperationAdmission ReportSignalStoreService::start_block(
 OperationAdmission ReportSignalStoreService::start_blocks(
     const ReportSignalStoreTrack &track,
     size_t first_slot,
-    const std::shared_ptr<LargeByteBuffer> *raw_blocks,
+    const std::shared_ptr<LargeByteBuffer> *blocks,
     size_t block_count,
     bool existing_file,
     uint32_t operation_generation,
@@ -141,8 +143,9 @@ OperationAdmission ReportSignalStoreService::start_blocks(
     ReportTrackPublication *publication) {
     if (phase_ != Phase::Idle) return OperationAdmission::Busy;
 
-    if (!range_write_port_ || !raw_blocks || block_count == 0 ||
-        (track.storage == ReportSampleStorage::RawWithPresence) != (publication != nullptr) ||
+    if (!range_write_port_ || !blocks || block_count == 0 ||
+        (track.storage != ReportSampleStorage::Raw) != (publication != nullptr) ||
+        (track.storage == ReportSampleStorage::Edf && (!publication || !publication->direct_edf)) ||
         block_count > MaxWriteBatchBlocks ||
         (lane != StorageAtomicWriteLane::Foreground &&
          lane != StorageAtomicWriteLane::Maintenance) ||
@@ -155,9 +158,10 @@ OperationAdmission ReportSignalStoreService::start_blocks(
     }
 
     const size_t block_bytes = publication && publication->direct_edf
-        ? ReportEdfQuarter::Bytes : (REPORT_SIGNAL_STORE_BLOCK_MS / track.sample_interval_ms) * 2;
+        ? ReportEdfQuarter::working_bytes(track.storage)
+        : (REPORT_SIGNAL_STORE_BLOCK_MS / track.sample_interval_ms) * 2;
     for (size_t i = 0; i < block_count; ++i) {
-        if (!raw_blocks[i] || raw_blocks[i]->size() != block_bytes ||
+        if (!blocks[i] || blocks[i]->size() != block_bytes ||
             !(track.present_blocks[(first_slot + i) / 8] &
               (1u << ((first_slot + i) % 8)))) {
             copy_cstr(status_.error, sizeof(status_.error),
@@ -168,10 +172,11 @@ OperationAdmission ReportSignalStoreService::start_blocks(
 
     const int64_t block_start = track.first_block_start_ms +
         static_cast<int64_t>(first_slot) * REPORT_SIGNAL_STORE_BLOCK_MS;
+    const auto first_level = track.has_level(ReportSignalStoreLevel::Raw)
+        ? ReportSignalStoreLevel::Raw : ReportSignalStoreLevel::OneSecond;
     ReportSignalStorePlaneRange range;
     if (!ReportSignalStoreFileCodec::plane_range(
-            track, block_start, block_count,
-            ReportSignalStoreLevel::Raw, range) ||
+            track, block_start, block_count, first_level, range) ||
         range.length == 0 || range.length > AC_STORAGE_RANGE_WRITE_MAX_BYTES ||
         range.length % sizeof(int16_t) != 0) {
         copy_cstr(status_.error, sizeof(status_.error),
@@ -183,19 +188,19 @@ OperationAdmission ReportSignalStoreService::start_blocks(
     slot_ = first_slot;
     raw_ = nullptr;
     for (size_t i = 0; i < MaxWriteBatchBlocks; ++i) {
-        raw_buffers_[i] = i < block_count ? raw_blocks[i] : nullptr;
-        raw_blocks_[i] = raw_buffers_[i]
-            ? reinterpret_cast<const int16_t *>(raw_buffers_[i]->data()) : nullptr;
+        blocks_[i] = i < block_count ? blocks[i] : nullptr;
+        raw_blocks_[i] = blocks_[i] && first_level == ReportSignalStoreLevel::Raw
+            ? reinterpret_cast<const int16_t *>(blocks_[i]->data()) : nullptr;
     }
     block_count_ = block_count;
     existing_file_ = existing_file;
-    // Replaying the first packed quarter can restore the RAW file from
-    // offset zero, even when the previous RAW copy no longer exists.
+    // A replay of the first packed quarter includes the header, even
+    // if this is an intermediate flush of a previous generation.
     write_header_ = !existing_file || finalize_header ||
         (publication && publication->direct_edf &&
          range.offset == ReportSignalStoreFileCodec::HeaderBytes);
     range_ = range;
-    level_ = ReportSignalStoreLevel::Raw;
+    level_ = first_level;
     operation_generation_ = operation_generation;
     lane_ = lane;
     status_ = {};
@@ -291,9 +296,8 @@ bool ReportSignalStoreService::submit_read() {
     char path[AC_STORAGE_PATH_MAX] = {};
     const uint16_t page = presence_bytes_ ? 0 : track_.presence_page(slot_);
     if (publication_ && publication_->direct_edf && !page) {
-        // A published full quarter has no page to read. Refuse a gap
-        // before any in-place RAW write can damage the previous report.
-        if (!ReportEdfQuarter::full(*raw_buffers_[0])) fail("report_source_changed_incomplete");
+        // A full quarter has no page. Its replacement must be full too.
+        if (!ReportEdfQuarter::full(*blocks_[0])) fail("report_source_changed_incomplete");
         else prepare_planes();
         return true;
     }
@@ -364,7 +368,8 @@ bool ReportSignalStoreService::merge_read() {
         }
 
         if (publication_->direct_edf) {
-            const auto *bits = raw_buffers_[0]->data() + ReportEdfQuarter::PresenceOffset;
+            const auto &block = *blocks_[0];
+            const auto *bits = block.data() + ReportEdfQuarter::presence_offset(block);
             if (!preserves_page(page.data, bits)) {
                 fail("report_source_changed_incomplete");
                 return true;
@@ -457,11 +462,11 @@ void ReportSignalStoreService::prepare_planes() {
 
 bool ReportSignalStoreService::encode_presence() {
     if (publication_->direct_edf) {
-        const auto &block = raw_buffers_[presence_block_];
+        const auto &block = blocks_[presence_block_];
         if (ReportEdfQuarter::full(*block)) return stage_presence({});
 
         auto bits = LargeByteBuffer::slice(
-            block, ReportEdfQuarter::PresenceOffset, ReportSamplePresence::PageBytes);
+            block, ReportEdfQuarter::presence_offset(*block), ReportSamplePresence::PageBytes);
         if (!bits) {
             fail("report_presence_allocation_failed");
             return true;
@@ -531,13 +536,16 @@ bool ReportSignalStoreService::encode_current() {
         if (direct && level_ == ReportSignalStoreLevel::OneSecond) {
             constexpr size_t bytes = ReportEdfQuarter::SecondsBytes;
             if (block_count_ == 1) {
-                encoded_lod_ = LargeByteBuffer::slice(raw_buffers_[0], ReportEdfQuarter::RawBytes, bytes);
+                const auto &block = blocks_[0];
+                encoded_lod_ = LargeByteBuffer::slice(
+                    block, ReportEdfQuarter::seconds_offset(*block), bytes);
             } else {
                 auto seconds = LargeByteBuffer::allocate(bytes * block_count_);
                 if (seconds) {
                     for (size_t i = 0; i < block_count_; ++i) {
+                        const auto &block = *blocks_[i];
                         memcpy(seconds->data() + i * bytes,
-                               raw_buffers_[i]->data() + ReportEdfQuarter::RawBytes, bytes);
+                               block.data() + ReportEdfQuarter::seconds_offset(block), bytes);
                     }
                     encoded_lod_ = LargeByteBuffer::freeze(std::move(seconds));
                 }
@@ -599,7 +607,7 @@ bool ReportSignalStoreService::encode_current() {
                 return true;
             }
             for (size_t i = 0; i < parts; ++i) {
-                auto part = encoded_lod_ ? encoded_lod_ : raw_buffers_[i];
+                auto part = encoded_lod_ ? encoded_lod_ : blocks_[i];
                 if (direct && !encoded_lod_) {
                     part = LargeByteBuffer::slice(part, 0, ReportEdfQuarter::RawBytes);
                     if (!part) {
@@ -982,7 +990,7 @@ void ReportSignalStoreService::advance_level() {
         raw_ = nullptr;
         for (size_t i = 0; i < MaxWriteBatchBlocks; ++i) {
             raw_blocks_[i] = nullptr;
-            raw_buffers_[i].reset();
+            blocks_[i].reset();
         }
         block_count_ = 0;
         status_.signal_index = 1;
@@ -1291,7 +1299,7 @@ void ReportSignalStoreService::release_io() {
     raw_ = nullptr;
     for (size_t i = 0; i < MaxWriteBatchBlocks; ++i) {
         raw_blocks_[i] = nullptr;
-        raw_buffers_[i].reset();
+        blocks_[i].reset();
     }
     block_count_ = 0;
 

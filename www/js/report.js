@@ -3992,10 +3992,11 @@
             if (bank || presence) return invalid;
           } else {
             const indexBytes = SIGNAL_STORE_MAX_BLOCKS * 2;
-            if (storage !== 1 || interval !== 40 || bank > 1 ||
+            if ((storage !== 1 && storage !== 2) || interval !== 40 || bank > 1 ||
                 presence !== expectedSize || presence + indexBytes > buffer.byteLength) {
               return invalid;
             }
+            track.edfOnly = storage === 2;
 
             const pages = new Set();
             for (let slot = 0; slot < SIGNAL_STORE_MAX_BLOCKS; slot++) {
@@ -4023,6 +4024,9 @@
       const missingEventMask = view.getUint8(93);
       const availableEventMask = view.getUint8(68);
       const sourceFlags = view.getUint8(69);
+      const edfWindow = !!(sourceFlags & 1) && !!view.getUint8(70);
+      const hasEdfOnly = tracks.some(track => track.edfOnly);
+      if (hasEdfOnly && !edfWindow) return invalid;
       // Reject ambiguous old browser copies as well as flagged server data.
       if ((view.getUint32(56, true) & 4) ||
           (version < 6 && view.getInt32(60, true) >= 720 &&
@@ -4088,7 +4092,7 @@
         ua_count: view.getUint32(204, true),
         arousal_count: view.getUint32(208, true),
         csr_count: view.getUint32(212, true),
-        store: {tracks, tracksByName, edfWindow: !!(sourceFlags & 1) && !!view.getUint8(70)},
+        store: {tracks, tracksByName, edfWindow, hasEdfOnly},
       };
       metrics.forEach(([field, index, value]) => {
         if (!(metricValid & (1 << index))) return;
@@ -4386,7 +4390,7 @@
       const entry = reportSignalBlockCache.get(key);
       if (!entry) return null;
 
-      if ((!entry.closed && entry.revision !== context.revision) ||
+      if (((track.edfOnly || !entry.closed) && entry.revision !== context.revision) ||
           entry.scale !== track.scale || entry.offset !== track.offset ||
           entry.missingValue !== track.missingValue ||
           entry.phase !== track.phase) {
@@ -4569,7 +4573,7 @@
         "&v=" + context.generation + "." + encodeURIComponent(context.revision);
       const needed = (tracks, lo, hi) => {
         if (!tracks.includes(track)) return false;
-        const window = signalTrackWindow(track, lo, hi);
+        const window = signalTrackWindow(track, lo, hi, context);
         if (!window || window.level.name !== level.name) return false;
         const margin = SIGNAL_STORE_PREFETCH_BLOCKS * SIGNAL_STORE_BLOCK_MS;
         const end = Math.min(to, window.to + margin);
@@ -4732,14 +4736,21 @@
       });
     }
 
-    function signalTrackWindow(track, lo, hi) {
+    function signalTrackWindow(track, lo, hi, context) {
       const trackEnd = track.firstBlock +
         track.blockSlots * SIGNAL_STORE_BLOCK_MS;
       const from = Math.max(track.firstBlock,
         Math.floor(lo / SIGNAL_STORE_BLOCK_MS) * SIGNAL_STORE_BLOCK_MS);
       const to = Math.min(trackEnd,
         Math.ceil(hi / SIGNAL_STORE_BLOCK_MS) * SIGNAL_STORE_BLOCK_MS);
-      return to > from ? {from, to, trackEnd, level:signalStoreLevel(track, hi - lo, from, to)} : null;
+      if (to <= from) return null;
+
+      // Even a short night's overview must survive removal of its EDF.
+      let level = signalStoreLevel(track, hi - lo, from, to);
+      if (track.edfOnly && level.name === "raw" && !context.edfWindow?.tracks.has(track)) {
+        level = {name: "1s", interval: 1000};
+      }
+      return {from, to, trackEnd, level};
     }
 
     function decodeSignalStoreWindow(body, batch, from, to) {
@@ -4801,10 +4812,10 @@
       const result = new Map();
       const entries = [];
       for (const track of tracks) {
-        const window = signalTrackWindow(track, lo, hi);
+        const window = signalTrackWindow(track, lo, hi, context);
         if (!window || window.level.name !== "raw") continue;
         const {level, from, to} = window;
-        if (await ensureSignalStoreTrackBlocks(track, level, from, to, context, true)) continue;
+        if (!track.edfOnly && await ensureSignalStoreTrackBlocks(track, level, from, to, context, true)) continue;
         if (!context.active()) return result;
 
         const first = signalStoreFirstSample(track, lo);
@@ -4838,7 +4849,7 @@
 
     async function loadSignalStoreTrack(track, lo, hi, context) {
       if (track.file) return loadSourceTrack(track,lo,hi,context);
-      const window = signalTrackWindow(track, lo, hi);
+      const window = signalTrackWindow(track, lo, hi, context);
       if (!window) return [];
       const {from, to, trackEnd, level} = window;
       const detail = context.edfWindow;
@@ -4851,6 +4862,9 @@
         if (buffer) {
           return decodeSignalStoreBlock(buffer, 0, track, level, detail.lo, buffer.byteLength,
             lo, hi, signalStoreRawDisplayInterval(track, hi - lo));
+        }
+        if (track.edfOnly) {
+          throw i18n.failure(context.offline ? "report.range_not_saved" : "report.block_unavailable");
         }
       }
 
@@ -5224,7 +5238,10 @@
             const tracks = new Set(keys
               .flatMap(key => signalStoreChartParts(reportChartDefinition(key)))
               .flatMap(name => reportSignalTracks(name, context.store))
-              .filter(track => !track.file && track.interval === 40));
+              // Keep mixed-source tracks on their saved RAW path. A
+              // missing fallback mapping would reject the entire batch.
+              .filter(track => !track.file && track.interval === 40 &&
+                (!context.store.hasEdfOnly || track.edfOnly)));
 
             // Panning can produce fractional milliseconds, and Oxi can extend past the EDF day.
             context.edfWindow = {

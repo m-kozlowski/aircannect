@@ -57,7 +57,14 @@ enum ReportSignalStoreLodFlag : uint8_t {
 enum class ReportSampleStorage : uint8_t {
     Raw = 0,
     RawWithPresence = 1,
+    Edf = 2,
 };
+
+inline bool report_edf_detail_signal(ReportSignalId signal) {
+    return signal == ReportSignalId::Flow ||
+        signal == ReportSignalId::MaskPressure ||
+        signal == ReportSignalId::TriggerCycleEvent;
+}
 
 struct ReportSamplePresence {
     static constexpr size_t IndexBytes = REPORT_SIGNAL_STORE_MAX_BLOCKS * 2;
@@ -69,13 +76,24 @@ struct ReportSamplePresence {
     uint8_t bytes[IndexBytes] = {};
 };
 
-// One working allocation per EDF quarter. The existing RAW writer takes
-// the leading words separately from the independently accumulated plot.
+// Each replayed quarter ends with its envelopes and sample map. Only an
+// append to an older RAW generation also needs the leading digital words.
 struct ReportEdfQuarter {
     static constexpr size_t RawBytes = ReportSamplePresence::Cells * 2;
     static constexpr size_t SecondsBytes = REPORT_SIGNAL_STORE_BLOCK_MS / 1000 * 4;
-    static constexpr size_t PresenceOffset = RawBytes + SecondsBytes;
-    static constexpr size_t Bytes = PresenceOffset + ReportSamplePresence::PageBytes;
+    static constexpr size_t Bytes = SecondsBytes + ReportSamplePresence::PageBytes;
+
+    static size_t working_bytes(ReportSampleStorage storage) {
+        return storage == ReportSampleStorage::Edf ? Bytes : RawBytes + Bytes;
+    }
+
+    static size_t seconds_offset(const LargeByteBuffer &block) {
+        return block.size() - Bytes;
+    }
+
+    static size_t presence_offset(const LargeByteBuffer &block) {
+        return block.size() - ReportSamplePresence::PageBytes;
+    }
 
     static void clear(LargeByteBuffer &block, int16_t missing);
     static void accept(LargeByteBuffer &block, int16_t missing,
@@ -124,9 +142,14 @@ struct ReportSignalStoreTrack {
     bool same_format(const ReportSignalStoreTrack &other) const;
     uint16_t presence_page(size_t slot) const;
 
+    bool block_present(size_t slot) const {
+        return slot < block_slot_count && (present_blocks[slot / 8] & (1u << (slot % 8))) != 0;
+    }
+
+    // Physical planes only. EDF detail still uses the RAW grid on the wire.
     bool has_level(ReportSignalStoreLevel level) const {
         switch (level) {
-            case ReportSignalStoreLevel::Raw: return true;
+            case ReportSignalStoreLevel::Raw: return storage != ReportSampleStorage::Edf;
             case ReportSignalStoreLevel::OneSecond: return (lod_mask & REPORT_SIGNAL_STORE_LOD_1S) != 0;
             case ReportSignalStoreLevel::TenSeconds: return (lod_mask & REPORT_SIGNAL_STORE_LOD_10S) != 0;
         }
