@@ -523,7 +523,8 @@ bool format_signal_etag(const ReportSignalRangeQuery &query,
 }
 
 bool report_task_available(AsyncWebServerRequest *request,
-                           const ReportTask &report_task) {
+                           const ReportTask &report_task,
+                           uint32_t *night_ticket = nullptr) {
     if (StorageUsb::suspended()) {
         send_json_error(request, 503, "storage_usb");
         return false;
@@ -542,6 +543,7 @@ bool report_task_available(AsyncWebServerRequest *request,
         send_preparing(request);
         return false;
     }
+    if (night_ticket) *night_ticket = status.last_successful_night_ticket;
     return true;
 }
 
@@ -1267,7 +1269,8 @@ void ReportHttpController::send_preferences_update(
 void ReportHttpController::send_summary(
     AsyncWebServerRequest *request) const {
     const auto media_revision = StorageUsb::status().revision;
-    if (!report_task_ || !report_task_available(request, *report_task_)) return;
+    uint32_t night_ticket = 0;
+    if (!report_task_ || !report_task_available(request, *report_task_, &night_ticket)) return;
 
     if (request->hasArg("days") || request->hasArg("sessions")) {
         uint64_t days = 0;
@@ -1373,14 +1376,8 @@ void ReportHttpController::send_summary(
         send_json_error(request, 400, "bad_report_date");
         return;
     }
-    // Sample before reading the page. A completion during a deferred GET
-    // must still reach the browser as a new event.
-    uint32_t night_ticket = 0;
-    if (view == ReportSummaryView::Night) {
-        const auto night = report_task_->last_completion();
-        if (night.valid() && night.outcome.disposition == OperationDisposition::Succeeded)
-            night_ticket = night.request.ticket.id;
-    }
+    // Keep the ticket from admission even if the page has to wait for storage.
+    if (view != ReportSummaryView::Night) night_ticket = 0;
 
     bool awaiting_month = false;
     const auto page = report_task_->summary_page(day, view, awaiting_month);

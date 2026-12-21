@@ -1062,6 +1062,12 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
 
     void admit_night_command(const ReportTaskCommand &command) {
         const auto state = published_state();
+        // A waiting page can request the same metadata while the read finishes.
+        if (command.intent == ReportRequestIntent::LoadMetadata && state &&
+            state->store_catalog && state->store_catalog->cached(command.sleep_day)) {
+            return;
+        }
+
         bool pending = false;
         auto scope = state && state->indexed_days ? task_owner.month_snapshot(command.sleep_day, pending)
                                                   : catalog;
@@ -3530,17 +3536,31 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         next_diagnostic.state = next.state;
         next_diagnostic.background_active = next.background_active;
 
+        const auto &completion = engine_status.last_completion;
+        const bool completed = completion.valid() &&
+            completion.request.ticket != published_completion.request.ticket;
+        if (catalog_page_completed || completed) {
+            catalog_page_completed = false;
+            completion_serial = increment_generation(completion_serial);
+        }
+
+        // A metadata read wakes waiters without replacing the build seen by SSE.
+        next.last_successful_night_ticket = control.last_successful_night_ticket;
+        if (!completion.valid()) {
+            published_build = {};
+            next.last_successful_night_ticket = 0;
+        } else if (completed && completion.request.intent == ReportRequestIntent::Build) {
+            published_build = completion;
+            if (completion.outcome.disposition == OperationDisposition::Succeeded) {
+                next.last_successful_night_ticket = completion.request.ticket.id;
+            }
+        }
+
         control = next;
         published_operational = next_operational;
         published_diagnostic = next_diagnostic;
         published_date_preview = date_repair.preview();
-        const auto &night = engine_status.last_completion;
-        const bool night_completed = night.valid() && night.request.ticket != published_completion.request.ticket;
-        if (catalog_page_completed || night_completed) {
-            catalog_page_completed = false;
-            completion_serial = increment_generation(completion_serial);
-        }
-        published_completion = night;
+        published_completion = completion;
         status_pending = false;
         unlock();
     }
@@ -3925,6 +3945,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
     ReportTaskOperationalSnapshot published_operational;
     ReportTaskDiagnosticSnapshot published_diagnostic;
     ReportEngineCompletion published_completion;
+    ReportEngineCompletion published_build;
     uint32_t completion_serial = 0;
 
 #ifdef ARDUINO
@@ -4155,7 +4176,7 @@ ReportCatalogSummary ReportTask::request_latest_summary() {
 bool ReportTask::completion_snapshot(uint32_t &serial, ReportEngineCompletion &night) const {
     if (!runtime_ || !runtime_->lock(0)) return false;
     serial = runtime_->completion_serial;
-    night = runtime_->published_completion;
+    night = runtime_->published_build;
     runtime_->unlock();
     return true;
 }
@@ -4635,6 +4656,14 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
         runtime.catalog_load_pending = true;
         runtime.reconcile_deadline_initialized = true;
         runtime.schedule_reconcile(now_ms, false);
+    }
+
+    // A busy status lock can defer publication past the end of a build.
+    // Publish it before another engine request replaces the completion.
+    if (runtime.status_pending &&
+        runtime.engine.last_completion().request.ticket != runtime.published_completion.request.ticket) {
+        runtime.publish_status();
+        if (runtime.status_pending) return false;
     }
 
     const bool window_worked = runtime.edf_window.busy() &&

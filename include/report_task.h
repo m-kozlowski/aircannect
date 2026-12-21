@@ -99,6 +99,7 @@ struct ReportTaskControlSnapshot {
     ReportTaskState state = ReportTaskState::Stopped;
     uint32_t catalog_generation = 0;
     uint32_t durable_catalog_generation = 0;
+    uint32_t last_successful_night_ticket = 0;
     bool foreground_active = false;
     bool background_active = false;
     bool post_therapy_settle_pending = false;
@@ -315,6 +316,7 @@ public:
     std::shared_ptr<const ReportPeriodResult> period_snapshot(ReportPeriodKey key) const;
     // Requests fresh data; returns the last successful summary on this medium.
     ReportCatalogSummary request_latest_summary();
+    // Metadata reads advance serial but leave the last build result intact.
     bool completion_snapshot(uint32_t &serial, ReportEngineCompletion &night) const;
     OperationAdmission publish_session_ended(
         uint32_t sessions_ended,
