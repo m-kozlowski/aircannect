@@ -274,7 +274,7 @@ bool ReportExecutor::poll_read() {
 
     const ReportReadOperation *operation = operation_context_.operation;
     prepared_ = completion.prepared;
-    if (!operation || prepared_.length != read_length_) {
+    if (!operation) {
         finish(ReportExecutorState::Failed,
                ReportExecutorError::StorageShortRead);
         return true;
@@ -295,7 +295,14 @@ bool ReportExecutor::poll_read() {
             finish(ReportExecutorState::Failed, ReportExecutorError::StorageFailed);
             return true;
         }
-    } else if (fallback_kind(operation->kind)) {
+    }
+
+    if (prepared_.length != read_length_) {
+        finish(ReportExecutorState::Failed, ReportExecutorError::StorageShortRead);
+        return true;
+    }
+
+    if (fallback_kind(operation->kind)) {
         if (fallback_read_.snapshot_valid &&
             (completion.file_size != fallback_read_.file_size ||
              completion.modified != fallback_read_.modified)) {

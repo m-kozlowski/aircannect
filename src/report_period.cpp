@@ -533,6 +533,29 @@ struct ReportPeriodService::Runtime {
         return true;
     }
 
+    void recover_sessions(StorageReadPort &port, Cache &cache) {
+        if (session_data.buffers) {
+            fail("session_statistics_invalid");
+            return;
+        }
+
+        if (session_cursor.offset) {
+            // Damage can surface after earlier entries have contributed.
+            // Reset the selected totals in place, keeping the time ranges.
+            cache.remember_sessions({});
+            session_entry = {};
+            session_cursor = {};
+            night_metrics.clear();
+            leak_ms = leak_above_ms = 0;
+            for (auto &h : histograms) new (&h) PeriodHistogram{};
+        }
+
+        session_data.reset();
+        session_reader.reset(new (std::nothrow) ReportSessionStatisticsReader(port));
+        if (!session_reader || !session_reader->start(metadata, catalog)) fail("session_statistics_alloc");
+        else phase = Phase::SessionRecover;
+    }
+
     template<class Bin>
     void merge_histogram(size_t index, int64_t sum, uint64_t samples,
                          uint32_t interval, int32_t minimum, int32_t maximum,
@@ -921,10 +944,7 @@ bool ReportPeriodService::poll() {
         } else if (status.state == StorageBoundedFileLoadState::Ready ||
                    status.state == StorageBoundedFileLoadState::Missing ||
                    strcmp(status.error, "storage_file_size_invalid") == 0) {
-            r.session_data.reset();
-            r.session_reader.reset(new (std::nothrow) ReportSessionStatisticsReader(*read_port_));
-            if (!r.session_reader || !r.session_reader->start(r.metadata)) r.fail("session_statistics_alloc");
-            else r.phase = Phase::SessionRecover;
+            r.recover_sessions(*read_port_, *cache_);
         } else r.fail(status.error[0] ? status.error : "session_statistics_read_failed");
         return true;
     }
@@ -965,15 +985,21 @@ bool ReportPeriodService::poll() {
         }
 
         if (!ReportSessionStatistics::next(r.session_data, r.session_cursor, r.session_entry)) {
-            r.fail("session_statistics_invalid");
+            r.recover_sessions(*read_port_, *cache_);
             return true;
         }
         const auto &selection = *r.result->key.sessions;
         if (!std::binary_search(selection.begin(), selection.end(), r.session_entry.session)) return true;
-        if (!r.night_metrics.restore(r.session_entry.metrics, r.session_entry.size)) {
-            r.fail("session_statistics_invalid");
+
+        const auto status = ReportMetricAccumulator::read_snapshot(
+            r.session_entry.metrics, r.session_entry.size, &r.night_metrics);
+
+        if (status != ReportSnapshotStatus::Ready) {
+            if (status == ReportSnapshotStatus::Invalid) r.recover_sessions(*read_port_, *cache_);
+            else r.fail("session_statistics_alloc");
             return true;
         }
+
         const auto calculated = r.night_metrics.finish();
         r.leak_ms += calculated.leak_recorded_ms;
         r.leak_above_ms += calculated.leak_above_threshold_ms;

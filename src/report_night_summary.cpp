@@ -558,18 +558,23 @@ std::shared_ptr<const LargeByteBuffer> ReportMetricAccumulator::snapshot()
 
 bool ReportMetricAccumulator::restore(const uint8_t *data, size_t length,
                                       uint32_t additional_signals) {
-    if (!runtime_ || !data || length < 7 ||
+    return read_snapshot(data, length, this, additional_signals) == ReportSnapshotStatus::Ready;
+}
+
+ReportSnapshotStatus ReportMetricAccumulator::read_snapshot(
+    const uint8_t *data, size_t length, ReportMetricAccumulator *out, uint32_t additional_signals) {
+    if (!data || length < 7 ||
         (LittleEndian::get_le16(data) != 1 &&
          LittleEndian::get_le16(data) != 2 &&
          LittleEndian::get_le16(data) != 3 &&
          LittleEndian::get_le16(data) != METRIC_CHECKPOINT_VERSION) ||
         LittleEndian::get_le32(data + 2) != length) {
-        return false;
+        return ReportSnapshotStatus::Invalid;
     }
 
     const uint16_t version = LittleEndian::get_le16(data);
     if (length < (version == 1 ? 7 : version == 2 ? 8 : METRIC_CHECKPOINT_HEADER_BYTES)) {
-        return false;
+        return ReportSnapshotStatus::Invalid;
     }
     const uint16_t active_mask = version < 3 ? data[METRIC_CHECKPOINT_ACTIVE_MASK_OFFSET]
         : LittleEndian::get_le16(data + METRIC_CHECKPOINT_ACTIVE_MASK_OFFSET);
@@ -580,7 +585,7 @@ bool ReportMetricAccumulator::restore(const uint8_t *data, size_t length,
          ((LittleEndian::get_le16(data + 8) & ~METRIC_CHECKPOINT_ACTIVE_MASK) != 0 ||
           data[10] > 1 ||
           LittleEndian::get_le64(data + 20) > LittleEndian::get_le64(data + 12)))) {
-        return false;
+        return ReportSnapshotStatus::Invalid;
     }
 
     const uint8_t *records[METRIC_HISTOGRAM_COUNT] = {};
@@ -593,7 +598,7 @@ bool ReportMetricAccumulator::restore(const uint8_t *data, size_t length,
     size_t offset = legacy ? 7 : version == 2 ? 8 : METRIC_CHECKPOINT_HEADER_BYTES;
     for (size_t i = 0; i < METRIC_HISTOGRAM_COUNT; ++i) {
         if (!(active_mask & (1u << i))) continue;
-        if (length - offset < bins_offset) return false;
+        if (length - offset < bins_offset) return ReportSnapshotStatus::Invalid;
 
         const uint8_t *record = data + offset;
         records[i] = record;
@@ -604,12 +609,12 @@ bool ReportMetricAccumulator::restore(const uint8_t *data, size_t length,
             (record[24] > 1 || record[25] > 1 ||
              counts[i] > METRIC_HISTOGRAM_BINS ||
              (!sparse[i] && counts[i] != METRIC_HISTOGRAM_BINS))) {
-            return false;
+            return ReportSnapshotStatus::Invalid;
         }
 
         offset += bins_offset;
         const size_t bytes = counts[i] * (sparse[i] ? 6u : 4u);
-        if (bytes > length - offset) return false;
+        if (bytes > length - offset) return ReportSnapshotStatus::Invalid;
         uint16_t previous = 0;
         for (size_t bin = 0; bin < counts[i]; ++bin) {
             const uint8_t *entry = data + offset + bin * (sparse[i] ? 6 : 4);
@@ -617,7 +622,7 @@ bool ReportMetricAccumulator::restore(const uint8_t *data, size_t length,
             const uint32_t value = LittleEndian::get_le32(entry + (sparse[i] ? 2 : 0));
             if (sparse[i] && (index >= METRIC_HISTOGRAM_BINS ||
                 (bin && index <= previous) || value == 0)) {
-                return false;
+                return ReportSnapshotStatus::Invalid;
             }
             previous = index;
             if (!value) continue;
@@ -626,7 +631,10 @@ bool ReportMetricAccumulator::restore(const uint8_t *data, size_t length,
         }
         offset += bytes;
     }
-    if (offset != length) return false;
+    if (offset != length) return ReportSnapshotStatus::Invalid;
+
+    if (!out) return ReportSnapshotStatus::Ready;
+    if (!out->runtime_) return ReportSnapshotStatus::AllocationFailed;
 
     bool active[METRIC_HISTOGRAM_COUNT] = {};
     for (size_t i = 0; i < METRIC_HISTOGRAM_COUNT; ++i) {
@@ -642,7 +650,7 @@ bool ReportMetricAccumulator::restore(const uint8_t *data, size_t length,
         if (!(active_mask & (1u << i))) continue;
 
         if (first_bin[i] < METRIC_HISTOGRAM_BINS &&
-            !next[i].reserve(first_bin[i], last_bin[i])) return false;
+            !next[i].reserve(first_bin[i], last_bin[i])) return ReportSnapshotStatus::AllocationFailed;
 
         const uint8_t *record = records[i];
         next[i].sum_milli = static_cast<int64_t>(LittleEndian::get_le64(
@@ -666,19 +674,19 @@ bool ReportMetricAccumulator::restore(const uint8_t *data, size_t length,
         }
     }
 
-    runtime_->clear();
-    runtime_->incomplete_mask = version >= 3 ? LittleEndian::get_le16(data + 8)
+    out->runtime_->clear();
+    out->runtime_->incomplete_mask = version >= 3 ? LittleEndian::get_le16(data + 8)
         : static_cast<uint16_t>(METRIC_CHECKPOINT_ACTIVE_MASK & ~0xffu);
-    if (legacy || (version == 2 && data[7] != 0)) runtime_->incomplete_mask |= 1u << 7;
-    runtime_->leak_duration_incomplete = version < 3 || data[10] != 0;
+    if (legacy || (version == 2 && data[7] != 0)) out->runtime_->incomplete_mask |= 1u << 7;
+    out->runtime_->leak_duration_incomplete = version < 3 || data[10] != 0;
     if (version >= 3) {
-        runtime_->leak_recorded_ms = LittleEndian::get_le64(data + 12);
-        runtime_->leak_above_threshold_ms = LittleEndian::get_le64(data + 20);
+        out->runtime_->leak_recorded_ms = LittleEndian::get_le64(data + 12);
+        out->runtime_->leak_above_threshold_ms = LittleEndian::get_le64(data + 20);
     }
     for (size_t i = 0; i < METRIC_HISTOGRAM_COUNT; ++i) {
-        runtime_->histograms[i] = std::move(next[i]);
+        out->runtime_->histograms[i] = std::move(next[i]);
     }
-    return true;
+    return ReportSnapshotStatus::Ready;
 }
 
 bool ReportMetricAccumulator::merge(const ReportMetricAccumulator &other) {

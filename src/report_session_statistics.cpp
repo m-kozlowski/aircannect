@@ -5,6 +5,8 @@
 #include <algorithm>
 #include "little_endian.h"
 #include "large_object.h"
+#include "report_executor.h"
+#include "report_published_edf_loader.h"
 #include "string_util.h"
 
 namespace aircannect {
@@ -81,39 +83,48 @@ ReportMetricAccumulator *ReportSessionStatistics::contribution(
     return parts_[current_].metrics.get();
 }
 
-bool ReportSessionStatistics::resume(StorageWritePayload previous,
+ReportSnapshotStatus ReportSessionStatistics::resume(StorageWritePayload previous,
     uint32_t retained_signals, bool close_retained_tail) {
     clear();
     StorageWritePayload::Cursor cursor;
     cursor.offset = entries_offset(*previous.bytes);
     while (previous.span(cursor)) {
         Entry entry;
-        if (!next(previous, cursor, entry)) return false;
+        if (!next(previous, cursor, entry)) return ReportSnapshotStatus::Invalid;
         if (!entry.closed && !retained_signals) continue;
 
         std::shared_ptr<const LargeByteBuffer> packed;
         if (entry.closed) {
+            // Disk entries are about to cross into the new publication.
+            // Segmented entries came directly from finish() in this run.
+            if (!previous.buffers) {
+                const auto status = ReportMetricAccumulator::read_snapshot(entry.metrics, entry.size);
+                if (status != ReportSnapshotStatus::Ready) return status;
+            }
+
             packed = LargeByteBuffer::slice(entry.owner,
                 entry.metrics - entry.owner->data(), entry.size);
         } else {
             ReportMetricAccumulator retained;
-            if (!retained.restore(entry.metrics, entry.size)) return false;
+            const auto status = ReportMetricAccumulator::read_snapshot(entry.metrics, entry.size, &retained);
+            if (status != ReportSnapshotStatus::Ready) return status;
+
             retained.retain_signals(retained_signals);
             packed = retained.snapshot();
         }
-        if (!packed) return false;
+        if (!packed) return ReportSnapshotStatus::AllocationFailed;
 
         const size_t size = packed->size();
         if (packed_bytes_ > MaxBytes - EntryBytes ||
-            size > MaxBytes - packed_bytes_ - EntryBytes) return false;
+            size > MaxBytes - packed_bytes_ - EntryBytes) return ReportSnapshotStatus::AllocationFailed;
 
         try {
             parts_.push_back({entry.session, entry.interval_ms, {}, 0, std::move(packed),
                               entry.closed || close_retained_tail});
-        } catch (const std::bad_alloc &) { return false; }
+        } catch (const std::bad_alloc &) { return ReportSnapshotStatus::AllocationFailed; }
         packed_bytes_ += EntryBytes + size;
     }
-    return true;
+    return ReportSnapshotStatus::Ready;
 }
 
 StorageWritePayload ReportSessionStatistics::finish(
@@ -266,18 +277,29 @@ bool ReportSessionStatistics::path(const ReportSignalStoreNight &night,
     return count > 0 && size_t(count) < size;
 }
 
-struct ReportSessionStatisticsReader::Runtime {
+struct ReportSessionStatisticsReader::Runtime : ReportExecutionSink {
     StorageReadPort &port;
     ReportSignalStoreMetadata metadata;
     std::vector<NightCatalogTimeRange, LargeAllocator<NightCatalogTimeRange>> sessions;
     ReportSessionStatistics statistics;
     ReportSignalStoreTrack track;
-    ReportSignalStoreTrack ratio;
+    int64_t closed_before_ms = 0;
     size_t track_index = 0;
+
+    ReportPublishedEdfLoader loader;
+    std::shared_ptr<const NightCatalog> page;
+    std::shared_ptr<const ReportReadPlan> resumed;
+    ReportSourceProgressReader previous;
+    ReportExecutor executor;
+    bool recovered_pressure = false;
+    uint64_t valid = 0;
+    int64_t first_valid = 0;
+    int64_t last_valid = 0;
+
+    ReportSignalStoreTrack ratio;
     size_t slot = 0;
     size_t sample = 0;
     size_t session = 0;
-    int64_t closed_before_ms = 0;
     bool paired = false;
     OperationTicket ticket;
     StoragePreparedRead prepared;
@@ -286,7 +308,7 @@ struct ReportSessionStatisticsReader::Runtime {
     StorageWritePayload completed;
     size_t expected = 0;
     char error[AC_STORAGE_ERROR_MAX] = {};
-    enum class Phase { Select, Read, Wait, Samples, Done } phase = Phase::Done;
+    enum class Phase { Replay, Edf, Select, Read, Wait, Samples, Done } phase = Phase::Done;
     bool reading_ratio = false;
 
     explicit Runtime(StorageReadPort &owner) : port(owner) {}
@@ -303,6 +325,8 @@ struct ReportSessionStatisticsReader::Runtime {
     void fail(const char *reason) {
         copy_cstr(error, sizeof(error), reason);
         phase = Phase::Done;
+        executor.reset();
+        loader.clear();
         release();
         raw.reset();
         ratio_raw.reset();
@@ -318,6 +342,123 @@ struct ReportSessionStatisticsReader::Runtime {
         return block + (remainder ? t.sample_interval_ms - remainder : 0);
     }
 
+    static bool pressure(const ReportSignalStoreTrack &source) {
+        return source.signal == ReportSignalId::MaskPressure && source.sample_interval_ms == 40 &&
+               source.valid_sample_count;
+    }
+
+    // Only pressure contributes metrics at 25 Hz. Process it first so an
+    // incomplete EDF can be discarded without mixing it with RAW history.
+    bool use_raw(bool recovered) {
+        executor.reset();
+        loader.clear();
+        page.reset();
+        previous = {};
+        resumed.reset();
+        if (!recovered) statistics.clear();
+
+        recovered_pressure = recovered;
+        valid = 0;
+        track_index = 0;
+        phase = Phase::Select;
+        return true;
+    }
+
+    bool replay() {
+        const auto &night = metadata.view.night;
+        while (track_index < night.track_count) {
+            metadata.view.track(track_index, track);
+            if (pressure(track)) break;
+            ++track_index;
+        }
+        if (track_index == night.track_count) return use_raw(true);
+
+        if (!resumed && !loader.matches(metadata)) {
+            using Result = ReportPublishedEdfLoader::Result;
+            switch (loader.poll(port, metadata, page)) {
+                case Result::Waiting: return false;
+                case Result::Progress: return true;
+                case Result::Unavailable: return use_raw(false);
+                case Result::Failed: fail("session_statistics_sources_failed"); return true;
+                case Result::Ready: closed_before_ms = loader.closed_before_ms(); break;
+            }
+        }
+
+        const uint16_t index = track_index;
+        const auto plan = resumed
+            ? ReportPlanner::published_prefix(*resumed, previous, metadata.view, index)
+            : ReportPlanner::published_edf(loader.publication(), loader.sources(),
+                {night.day_start_ms, night.day_end_ms}, &index, 1);
+
+        if (plan.status == ReportPlanStatus::AllocationFailed) {
+            fail("session_statistics_alloc");
+            return true;
+        }
+        if (!plan.ready()) return use_raw(false);
+
+        valid = 0;
+        first_valid = last_valid = 0;
+        executor.begin(port);
+        if (executor.start(plan.plan, *this, night.generation) != OperationAdmission::Accepted) {
+            fail("session_statistics_edf_rejected");
+            return true;
+        }
+
+        phase = Phase::Edf;
+        return true;
+    }
+
+    bool read_edf() {
+        const bool worked = executor.poll(1);
+        const auto status = executor.status();
+        if (status.active()) return worked;
+
+        if (status.state != ReportExecutorState::Complete) {
+            const char *reason = executor.storage_error();
+            if (status.error == ReportExecutorError::StorageFailed &&
+                (!strcmp(reason, "read_not_found") || !strcmp(reason, "storage_file_changed") ||
+                 !strcmp(reason, "read_offset_out_of_range"))) {
+                return use_raw(false);
+            }
+
+            fail(*reason ? reason : "session_statistics_edf_failed");
+            return true;
+        }
+
+        if (!coverage_matches()) return use_raw(false);
+        executor.reset();
+        ++track_index;
+        phase = Phase::Replay;
+        return true;
+    }
+
+    bool coverage_matches() const {
+        return valid == track.valid_sample_count && first_valid == track.first_valid_sample_ms &&
+               last_valid == track.last_valid_sample_ms;
+    }
+
+    uint32_t duration(uint16_t index, int64_t timestamp) const {
+        return std::min<int64_t>(track.sample_interval_ms, sessions[index].end_ms - timestamp);
+    }
+
+    bool add(uint16_t index, int64_t timestamp, int32_t value) {
+        if (pressure(track)) {
+            if (!valid || timestamp < first_valid) first_valid = timestamp;
+            if (!valid || timestamp > last_valid) last_valid = timestamp;
+            ++valid;
+        }
+
+        return statistics.accept(index, duration(index, timestamp), track.signal, value,
+                                 false, timestamp < closed_before_ms);
+    }
+
+    bool accept_series(uint16_t index, const ReportSeriesDescriptor &series,
+                       const ReportSeriesSample &point) override {
+        return add(index, point.timestamp_ms, report_series_canonical_value_milli(series, point.value_milli));
+    }
+
+    bool accept_event(uint16_t, const ReportEventRecord &) override { return false; }
+
     bool select() {
         if (track_index == metadata.view.night.track_count) {
             completed = statistics.finish(metadata.view.night, closed_before_ms);
@@ -328,8 +469,13 @@ struct ReportSessionStatisticsReader::Runtime {
         }
 
         metadata.view.track(track_index, track);
-        if (!report_signal_has_metric_consumer(track.signal) ||
-            !track.valid_sample_count || slot == track.block_slot_count) {
+        if (!report_signal_has_metric_consumer(track.signal) || !track.valid_sample_count ||
+            (recovered_pressure && pressure(track)) || slot == track.block_slot_count) {
+            if (!recovered_pressure && pressure(track) && !coverage_matches()) {
+                fail("session_statistics_samples_unavailable");
+                return true;
+            }
+            valid = 0;
             ++track_index;
             slot = session = 0;
             port.release_handle();
@@ -444,10 +590,7 @@ struct ReportSessionStatisticsReader::Runtime {
                 return true;
             }
 
-            const uint32_t duration = std::min<int64_t>(track.sample_interval_ms,
-                sessions[session].end_ms - timestamp);
-            if (!statistics.accept(session, duration, track.signal, value, false,
-                                   timestamp < closed_before_ms)) {
+            if (!add(session, timestamp, value)) {
                 fail("session_statistics_alloc");
                 return true;
             }
@@ -459,9 +602,9 @@ struct ReportSessionStatisticsReader::Runtime {
                     !ReportSignalStoreFileCodec::physical_value(ratio, digital_ratio, ratio_value) ||
                     ratio_value <= 0) continue;
                 const int64_t expiration = (int64_t(value) * 100000 + ratio_value / 2) / ratio_value;
-                if (expiration <= INT32_MAX && !statistics.accept(session, duration,
-                        ReportSignalId::InspiratoryDuration, expiration, true,
-                        timestamp < closed_before_ms)) {
+                if (expiration <= INT32_MAX && !statistics.accept(
+                        session, duration(session, timestamp), ReportSignalId::InspiratoryDuration,
+                        expiration, true, timestamp < closed_before_ms)) {
                     fail("session_statistics_alloc");
                     return true;
                 }
@@ -483,7 +626,8 @@ ReportSessionStatisticsReader::ReportSessionStatisticsReader(StorageReadPort &po
 
 ReportSessionStatisticsReader::~ReportSessionStatisticsReader() { LargeObject::destroy(runtime_); }
 
-bool ReportSessionStatisticsReader::start(ReportSignalStoreMetadata metadata, int64_t closed_before_ms) {
+bool ReportSessionStatisticsReader::start(
+    ReportSignalStoreMetadata metadata, std::shared_ptr<const NightCatalog> page) {
     if (!runtime_ || !metadata.metadata || active()) return false;
     auto &r = *runtime_;
     r.metadata = std::move(metadata);
@@ -491,21 +635,33 @@ bool ReportSessionStatisticsReader::start(ReportSignalStoreMetadata metadata, in
         r.sessions.resize(r.metadata.view.night.session_count);
     } catch (const std::bad_alloc &) { return false; }
     for (size_t i = 0; i < r.sessions.size(); ++i) r.metadata.view.session(i, r.sessions[i]);
-    r.closed_before_ms = closed_before_ms;
-    if (!r.closed_before_ms) {
-        for (const auto &session : r.sessions) {
-            r.closed_before_ms = std::max(r.closed_before_ms,
-                session.end_ms - session.end_ms % REPORT_SIGNAL_STORE_BLOCK_MS);
-        }
+    r.closed_before_ms = 0;
+    for (const auto &session : r.sessions) {
+        r.closed_before_ms = std::max(r.closed_before_ms,
+            session.end_ms - session.end_ms % REPORT_SIGNAL_STORE_BLOCK_MS);
     }
 
-    r.phase = Runtime::Phase::Select;
+    r.page = std::move(page);
+    r.phase = r.page ? Runtime::Phase::Replay : Runtime::Phase::Select;
     return true;
 }
 
-bool ReportSessionStatisticsReader::poll() {
+bool ReportSessionStatisticsReader::start_append(
+    ReportSignalStoreMetadata metadata, int64_t closed_before_ms,
+    std::shared_ptr<const ReportReadPlan> resumed, ReportSourceProgressReader previous) {
+    if (!start(std::move(metadata))) return false;
+    runtime_->closed_before_ms = closed_before_ms;
+    runtime_->resumed = std::move(resumed);
+    runtime_->previous = std::move(previous);
+    runtime_->phase = Runtime::Phase::Replay;
+    return true;
+}
+
+bool ReportSessionStatisticsReader::poll() try {
     if (!runtime_) return false;
     switch (runtime_->phase) {
+        case Runtime::Phase::Replay: return runtime_->replay();
+        case Runtime::Phase::Edf: return runtime_->read_edf();
         case Runtime::Phase::Select: return runtime_->select();
         case Runtime::Phase::Read: return runtime_->read();
         case Runtime::Phase::Wait: return runtime_->receive();
@@ -513,6 +669,9 @@ bool ReportSessionStatisticsReader::poll() {
         case Runtime::Phase::Done: return false;
     }
     return false;
+} catch (const std::bad_alloc &) {
+    runtime_->fail("session_statistics_alloc");
+    return true;
 }
 
 bool ReportSessionStatisticsReader::active() const {

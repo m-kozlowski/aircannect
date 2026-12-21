@@ -140,6 +140,8 @@ private:
     bool finish_session_statistics_load(uint32_t now_ms);
     bool recover_session_statistics(uint32_t now_ms);
     bool start_execution(uint32_t now_ms);
+    bool execute_plan(uint32_t now_ms, std::shared_ptr<const ReportReadPlan> execution_plan,
+                      ReportSourceProgressReader *previous = nullptr);
     bool defer_build_for_low_space();
     bool finish_fallback_acquisition(uint32_t now_ms);
     bool materialize_plan(uint32_t now_ms);
@@ -174,6 +176,7 @@ private:
     StorageReadPort *read_port_ = nullptr;
     StorageWritePayload previous_sessions_;
     std::unique_ptr<ReportSessionStatisticsReader> session_reader_;
+    std::shared_ptr<const ReportReadPlan> recovering_plan_;
 
     NightCatalogStoreService sources_loader_;
     SourceRevision sources_expected_revision_;

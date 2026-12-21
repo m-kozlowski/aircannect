@@ -7,6 +7,9 @@
 
 namespace aircannect {
 
+class ReportReadPlan;
+class ReportSourceProgressReader;
+
 // Contributions retain their sampling cadence; selection pools their weighted
 // histograms, never their percentiles. Several contributions may share a session.
 class ReportSessionStatistics {
@@ -27,8 +30,8 @@ public:
     // Collection and append
     // The caller has matched the file to the previous checkpoint. Only tails
     // without replayable sources are retained; the executor replaces the rest.
-    bool resume(StorageWritePayload previous,
-                uint32_t retained_signals, bool close_retained_tail);
+    ReportSnapshotStatus resume(StorageWritePayload previous,
+                                uint32_t retained_signals, bool close_retained_tail);
     bool accept(uint16_t session, uint32_t interval_ms, ReportSignalId signal,
                 int32_t value_milli, bool expiration = false, bool closed = true);
     // Borrowed until the next contribution is selected or packed.
@@ -68,13 +71,16 @@ private:
     ReportSignalId signal_ = ReportSignalId::Flow;
 };
 
-// Reconstructs a missing derived cache from published RAW planes, in bounded
-// blocks. It never reads EDF, changes metadata, or starts a report rebuild.
+// Recover the published session contributions without rebuilding the night.
+// Append supplies an already accepted source map and its backing plan.
 class ReportSessionStatisticsReader {
 public:
     explicit ReportSessionStatisticsReader(StorageReadPort &port);
     ~ReportSessionStatisticsReader();
-    bool start(ReportSignalStoreMetadata metadata, int64_t closed_before_ms = 0);
+    bool start(ReportSignalStoreMetadata metadata, std::shared_ptr<const NightCatalog> page = {});
+    bool start_append(ReportSignalStoreMetadata metadata, int64_t closed_before_ms,
+                      std::shared_ptr<const ReportReadPlan> resumed,
+                      ReportSourceProgressReader previous);
     bool poll();
     bool active() const;
     const char *error() const;

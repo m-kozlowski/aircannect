@@ -5,7 +5,6 @@
 
 #include "large_allocator.h"
 #include "little_endian.h"
-#include "report_build_checkpoint.h"
 
 namespace aircannect {
 namespace {
@@ -51,18 +50,18 @@ bool ReportEdfWindowService::poll(StorageReadPort &port, uint32_t now_ms) try {
     if (transfer.consumer_closed() || transfer.cancel_requested()) return finish(State::Failed);
 
     if (executor_.status().state == ReportExecutorState::Idle) {
-        // Pointer identity also distinguishes in-place publications that
-        // alternate checkpoint slots without changing the generation.
-        if (publication_.metadata().metadata == metadata_.metadata) {
-            output_->cache_hit_ = true;
-        } else {
-            if (publication_.metadata().metadata) {
-                publication_ = {};
-                sources_.reset();
+        output_->cache_hit_ = loader_.matches(metadata_);
+        if (!output_->cache_hit_) {
+            using Result = ReportPublishedEdfLoader::Result;
+            switch (loader_.poll(port, metadata_, page_)) {
+                case Result::Waiting: return false;
+                case Result::Progress: return true;
+                case Result::Failed: return finish(State::Failed);
+                case Result::Unavailable: return finish(State::Unavailable);
+                case Result::Ready: break;
             }
-            if (!sources_) return load_sources(port);
-            return load_checkpoint(port, now_ms);
         }
+
         started_ms_ = now_ms;
         return start(port);
     }
@@ -83,77 +82,10 @@ bool ReportEdfWindowService::poll(StorageReadPort &port, uint32_t now_ms) try {
     return finish(State::Failed);
 }
 
-bool ReportEdfWindowService::load_sources(StorageReadPort &port) {
-    const auto &night = metadata_.view.night;
-    const auto &row = *page_->find(night.sleep_day);
-    if (!row.sources_external) {
-        sources_ = page_;
-        return true;
-    }
-
-    if (!source_loader_.active()) {
-        if (!source_loader_.begin(port)) return finish(State::Failed);
-        const auto result = source_loader_.request_load_night(row, night.generation, StorageReadLane::Report);
-        if (result == OperationAdmission::Busy) return false;
-        if (result != OperationAdmission::Accepted) return finish(State::Failed);
-        return true;
-    }
-
-    const bool worked = source_loader_.poll();
-    if (source_loader_.active()) return worked;
-    if (source_loader_.status().state != NightCatalogStoreState::Ready) {
-        return finish(source_loader_.status().unusable_sources() ? State::Unavailable : State::Failed);
-    }
-
-    sources_ = source_loader_.take_snapshot();
-    const auto *loaded = sources_ ? sources_->find(night.sleep_day) : nullptr;
-    if (!loaded || loaded->source_revision != row.source_revision ||
-        loaded->source_flags != row.source_flags) return finish(State::Unavailable);
-    return true;
-}
-
-bool ReportEdfWindowService::load_checkpoint(StorageReadPort &port, uint32_t now_ms) {
-    if (!checkpoint_loader_.status().active()) {
-        const auto &night = metadata_.view.night;
-        char path[AC_STORAGE_PATH_MAX];
-        if (!report_build_checkpoint_path(night.sleep_day, night.generation,
-                                          night.checkpoint_slot, path, sizeof(path))) {
-            return finish(State::Unavailable);
-        }
-
-        checkpoint_loader_.begin(port);
-        const auto result = checkpoint_loader_.start(
-            path, ReportBuildCheckpointCodec::MaxBytes, night.generation, StorageReadLane::Report, true);
-
-        if (result == OperationAdmission::Busy) return false;
-        if (result != OperationAdmission::Accepted) return finish(State::Failed);
-        return true;
-    }
-
-    const bool worked = checkpoint_loader_.poll();
-    if (checkpoint_loader_.status().active()) return worked;
-
-    if (checkpoint_loader_.status().state == StorageBoundedFileLoadState::Missing) {
-        return finish(State::Unavailable);
-    }
-    const auto bytes = checkpoint_loader_.take_completed();
-    if (!bytes) return finish(State::Failed);
-
-    ReportBuildCheckpointView checkpoint;
-    if (!ReportBuildCheckpointCodec::decode(bytes->data(), bytes->size(), checkpoint)) {
-        return finish(State::Unavailable);
-    }
-    const auto status = publication_.open(metadata_, checkpoint);
-    if (status == ReportPlanStatus::AllocationFailed) return finish(State::Failed);
-    if (status != ReportPlanStatus::Ready) return finish(State::Unavailable);
-
-    started_ms_ = now_ms;
-    return start(port);
-}
-
 bool ReportEdfWindowService::start(StorageReadPort &port) {
     const auto plan = ReportPlanner::published_edf(
-        publication_, sources_, request_.range, request_.tracks, request_.track_count);
+        loader_.publication(), loader_.sources(), request_.range,
+        request_.tracks, request_.track_count);
 
     if (plan.status == ReportPlanStatus::AllocationFailed) return finish(State::Failed);
     if (!plan.ready() || !measure(*plan.plan)) return finish(State::Unavailable);
@@ -175,12 +107,7 @@ bool ReportEdfWindowService::start(StorageReadPort &port) {
 
 bool ReportEdfWindowService::finish(State state) {
     executor_.reset();
-    checkpoint_loader_.reset();
-    source_loader_.cancel();
-    if (!publication_.metadata().metadata) {
-        publication_ = {};
-        sources_.reset();
-    }
+    loader_.cancel();
 
     output_->state_.store(state);
     output_->transfer.mark_producer_done();
@@ -194,8 +121,7 @@ bool ReportEdfWindowService::finish(State state) {
 
 void ReportEdfWindowService::forget_media() {
     if (busy()) finish(State::Stale);
-    publication_ = {};
-    sources_.reset();
+    loader_.clear();
 }
 
 // Content-Length counts only spans with at least one sample. Both bounds

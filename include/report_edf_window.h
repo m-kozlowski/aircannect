@@ -3,11 +3,9 @@
 #include <atomic>
 #include <memory>
 
-#include "night_catalog_store_service.h"
 #include "prepared_byte_transfer.h"
 #include "report_executor.h"
-#include "report_planner.h"
-#include "storage_bounded_file_loader.h"
+#include "report_published_edf_loader.h"
 
 namespace aircannect {
 
@@ -52,8 +50,6 @@ public:
 private:
     using State = ReportEdfWindow::State;
 
-    bool load_sources(StorageReadPort &port);
-    bool load_checkpoint(StorageReadPort &port, uint32_t now_ms);
     bool start(StorageReadPort &port);
     bool finish(State state);
 
@@ -73,11 +69,7 @@ private:
     std::shared_ptr<const NightCatalog> page_;
     std::shared_ptr<ReportEdfWindow> output_;
 
-    ReportPublishedEdf publication_;
-    std::shared_ptr<const NightCatalog> sources_;
-    NightCatalogStoreService source_loader_;
-    StorageBoundedFileLoader checkpoint_loader_;
-
+    ReportPublishedEdfLoader loader_;
     ReportExecutor executor_;
     ReportSignalStoreTrack tracks_[ReportEdfWindowRequest::MaxTracks];
     uint32_t started_ms_ = 0;

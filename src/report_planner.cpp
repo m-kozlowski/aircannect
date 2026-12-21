@@ -1882,7 +1882,9 @@ bool ReportPlanner::PublishedWindow::select(
     LargeScratchArray<SelectedSource> &selected) const {
     size_t file_count = 0;
     const auto *files = catalog.files(night, file_count);
-    if (!files || night.session_count != metadata.night.session_count) return false;
+    if (!files || night.session_count < metadata.night.session_count ||
+        (night.source_revision == metadata.night.source_revision &&
+         night.session_count != metadata.night.session_count)) return false;
 
     // RSP1 records the chosen source before any resume trimming. Its cursor
     // counts samples already accumulated, not the beginning of a plot.
@@ -1973,16 +1975,41 @@ ReportPlanResult ReportPlanner::published_edf(
     size_t track_count) {
     const auto &metadata = publication.metadata_.view;
     const auto &night = metadata.night;
-    if (!window.valid() || !track_indices || !track_count ||
-        track_count > night.track_count || !publication.metadata_.metadata) return {};
+    if (!publication.metadata_.metadata) return {};
 
-    PublishedWindow published{metadata, window, publication.progress_, {}};
+    return prepare_published(metadata, publication.progress_, std::move(catalog),
+        ReportArtifactKey::result(night.sleep_day, night.source_revision),
+        window, track_indices, track_count);
+}
+
+ReportPlanResult ReportPlanner::published_prefix(
+    const ReportReadPlan &resumed, const ReportSourceProgressReader &previous,
+    const ReportSignalStoreNightView &metadata, uint16_t track) {
+    const auto &night = metadata.night;
+    if (!resumed.previous_progress_ || resumed.key().sleep_day != night.sleep_day) return {};
+
+    // Resume has checked source continuity. The current EDF may be longer
+    // or have new siblings. Only the previous mappings supply time ranges.
+    return prepare_published(metadata, previous, resumed.catalog_, resumed.key(),
+        {night.day_start_ms, night.day_end_ms}, &track, 1);
+}
+
+ReportPlanResult ReportPlanner::prepare_published(
+    const ReportSignalStoreNightView &metadata,
+    const ReportSourceProgressReader &progress,
+    std::shared_ptr<const NightCatalog> catalog,
+    ReportArtifactKey artifact, NightCatalogTimeRange window,
+    const uint16_t *track_indices, size_t track_count) {
+    if (!window.valid() || !track_indices || !track_count ||
+        track_count > metadata.night.track_count) return {};
+
+    PublishedWindow published{metadata, window, progress, {}};
     if (!published.tracks.allocate(track_count)) {
         return {ReportPlanStatus::AllocationFailed, {}};
     }
 
     ReportPlanRequest request;
-    request.artifact = ReportArtifactKey::result(night.sleep_day, night.source_revision);
+    request.artifact = artifact;
     for (size_t i = 0; i < track_count; ++i) {
         auto &track = *published.tracks.append();
         if (!metadata.track(track_indices[i], track) || track.sample_interval_ms != 40) return {};
@@ -2175,7 +2202,8 @@ std::shared_ptr<const LargeByteBuffer> ReportPlanner::capture_progress(
 
 ReportPlanResult ReportPlanner::resume(
     std::shared_ptr<const ReportReadPlan> full,
-    std::shared_ptr<const LargeByteBuffer> progress) {
+    std::shared_ptr<const LargeByteBuffer> progress,
+    ReportSourceProgressReader *previous) try {
     ReportPlanResult result;
     if (!full || full->reads_published_edf()) {
         result.status = ReportPlanStatus::InvalidRequest;
@@ -2378,9 +2406,12 @@ ReportPlanResult ReportPlanner::resume(
             current_to_merged.data()[mapping.source_progress_index];
     }
     resumed_plan->previous_progress_ = std::move(progress);
+    if (previous) *previous = std::move(reader);
     result.status = ReportPlanStatus::Ready;
     result.plan = std::move(resumed_plan);
     return result;
+} catch (const std::bad_alloc &) {
+    return {ReportPlanStatus::AllocationFailed, {}};
 }
 
 }  // namespace aircannect

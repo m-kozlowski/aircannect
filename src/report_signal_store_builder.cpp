@@ -504,6 +504,7 @@ bool ReportSignalStoreBuilder::begin_build(
     const ReportBuildCheckpointInput &checkpoint_input,
     std::shared_ptr<const ReportReadPlan> execution_plan,
     StorageWritePayload previous_sessions) {
+    invalid_session_statistics_ = false;
     failure_reason_ = nullptr;
     if (!runtime_) {
         failure_reason_ = "report_signal_store_runtime_unavailable";
@@ -612,9 +613,13 @@ bool ReportSignalStoreBuilder::begin_build(
     }
 
     if (checkpoint_bytes) {
-        if (!previous_sessions || !runtime_->session_statistics.resume(
-                std::move(previous_sessions), retained_signals,
-                runtime_->closed_before_ms > checkpoint.closed_before_ms)) {
+        const auto status = previous_sessions
+            ? runtime_->session_statistics.resume(std::move(previous_sessions), retained_signals,
+                  runtime_->closed_before_ms > checkpoint.closed_before_ms)
+            : ReportSnapshotStatus::Invalid;
+
+        if (status != ReportSnapshotStatus::Ready) {
+            invalid_session_statistics_ = status == ReportSnapshotStatus::Invalid;
             failure_reason_ = "report_session_statistics_resume_failed";
             return false;
         }

@@ -70,6 +70,13 @@ public:
         const uint16_t *track_indices,
         size_t track_count);
 
+    // Use the accepted prefix of an append. The resumed plan pins both
+    // the current catalog and the original checkpoint bytes.
+    static ReportPlanResult published_prefix(
+        const ReportReadPlan &resumed,
+        const ReportSourceProgressReader &previous,
+        const ReportSignalStoreNightView &metadata, uint16_t track);
+
     static std::shared_ptr<const LargeByteBuffer> capture_progress(
         const ReportReadPlan &prepared,
         int64_t closed_before_ms);
@@ -77,10 +84,18 @@ public:
     // Resume a full plan returned by build(), retaining the saved byte owner.
     static ReportPlanResult resume(
         std::shared_ptr<const ReportReadPlan> full,
-        std::shared_ptr<const LargeByteBuffer> progress);
+        std::shared_ptr<const LargeByteBuffer> progress,
+        ReportSourceProgressReader *previous = nullptr);
 
 private:
     struct PublishedWindow;
+
+    static ReportPlanResult prepare_published(
+        const ReportSignalStoreNightView &metadata,
+        const ReportSourceProgressReader &progress,
+        std::shared_ptr<const NightCatalog> catalog,
+        ReportArtifactKey artifact, NightCatalogTimeRange window,
+        const uint16_t *track_indices, size_t track_count);
 
     static ReportPlanResult prepare(
         const ReportPlanRequest &request,

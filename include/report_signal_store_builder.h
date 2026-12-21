@@ -29,6 +29,8 @@ public:
                      const ReportBuildCheckpointInput &checkpoint = {},
                      std::shared_ptr<const ReportReadPlan> execution_plan = {},
                      StorageWritePayload previous_sessions = {});
+    bool invalid_session_statistics() const { return invalid_session_statistics_; }
+
     bool configure_series(const ReportSeriesDescriptor &series,
                           const EdfSignalScale &scale) override;
     bool ready(bool *progressed = nullptr) override;
@@ -69,6 +71,7 @@ private:
     Runtime *runtime_ = nullptr;
     ReportSignalStoreService *store_ = nullptr;
     const char *failure_reason_ = nullptr;
+    bool invalid_session_statistics_ = false;
 };
 
 }  // namespace aircannect

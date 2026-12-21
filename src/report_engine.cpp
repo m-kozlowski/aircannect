@@ -993,18 +993,7 @@ bool ReportEngine::finish_session_statistics_load(uint32_t now_ms) {
         return true;
     }
 
-    // Legacy caches pooled the tail with history. Reconstruct once, before
-    // any append writes, using the same bounded reader as historical queries.
-    session_reader_.reset(new (std::nothrow) ReportSessionStatisticsReader(*read_port_));
-    if (!session_reader_ || !session_reader_->start(
-            previous_metadata_, previous_checkpoint_.view.closed_before_ms)) {
-        complete_active(OperationOutcome::failed(), ReportPlanStatus::Ready,
-                        ReportExecutorError::None, "report_session_statistics_alloc");
-        return true;
-    }
-
-    phase_ = ActivePhase::RecoveringSessionStatistics;
-    return true;
+    return start_execution(now_ms);
 }
 
 bool ReportEngine::recover_session_statistics(uint32_t now_ms) {
@@ -1018,7 +1007,8 @@ bool ReportEngine::recover_session_statistics(uint32_t now_ms) {
 
     previous_sessions_ = session_reader_->take_completed();
     session_reader_.reset();
-    return start_execution(now_ms);
+    if (defer_build_for_low_space()) return true;
+    return execute_plan(now_ms, std::move(recovering_plan_));
 }
 
 bool ReportEngine::finish_fallback_metadata_load(uint32_t now_ms) {
@@ -1091,7 +1081,6 @@ bool ReportEngine::defer_build_for_low_space() {
 bool ReportEngine::start_execution(uint32_t now_ms) {
     if (defer_build_for_low_space()) return true;
 
-    std::shared_ptr<const ReportReadPlan> execution_plan = active_plan_;
     if (previous_checkpoint_.bytes) {
         const auto &checkpoint = previous_checkpoint_.view;
         const auto &previous = previous_metadata_.view;
@@ -1107,7 +1096,9 @@ bool ReportEngine::start_execution(uint32_t now_ms) {
                             "report_checkpoint_progress_allocation_failed");
             return true;
         }
-        ReportPlanResult resumed = ReportPlanner::resume(active_plan_, progress);
+
+        ReportSourceProgressReader accepted;
+        ReportPlanResult resumed = ReportPlanner::resume(active_plan_, progress, &accepted);
 
         if (resumed.status == ReportPlanStatus::InvalidCatalog) {
             // Source layout or historical coverage changed, not a tail append.
@@ -1126,20 +1117,47 @@ bool ReportEngine::start_execution(uint32_t now_ms) {
                             "report_checkpoint_resume_failed");
             return true;
         } else {
-            execution_plan = std::move(resumed.plan);
+            return execute_plan(now_ms, std::move(resumed.plan), &accepted);
         }
     }
 
-    if (!builder_.begin_build(
+    return execute_plan(now_ms, active_plan_);
+}
+
+bool ReportEngine::execute_plan(
+    uint32_t now_ms, std::shared_ptr<const ReportReadPlan> execution_plan,
+    ReportSourceProgressReader *previous) {
+    bool recover = previous && !previous_sessions_;
+    if (!recover && !builder_.begin_build(
             active_request_, *active_plan_, active_store_generation_,
             previous_metadata_, previous_checkpoint_, execution_plan,
             std::move(previous_sessions_))) {
         const char *reason = builder_.failure_reason();
+        recover = previous && builder_.invalid_session_statistics();
         builder_.discard_build();
-        complete_active(OperationOutcome::failed(),
-                        ReportPlanStatus::Ready,
-                        ReportExecutorError::SinkRejected,
-                        reason ? reason : "report_signal_store_begin_failed");
+        if (!recover) {
+            complete_active(OperationOutcome::failed(),
+                            ReportPlanStatus::Ready,
+                            ReportExecutorError::SinkRejected,
+                            reason ? reason : "report_signal_store_begin_failed");
+            return true;
+        }
+    }
+
+    // Only the first attempt has the previous mappings. No storage writes
+    // have started, even if a damaged contribution failed during begin_build.
+    if (recover) {
+        session_reader_.reset(new (std::nothrow) ReportSessionStatisticsReader(*read_port_));
+        if (!session_reader_ || !session_reader_->start_append(
+                previous_metadata_, previous_checkpoint_.view.closed_before_ms,
+                execution_plan, std::move(*previous))) {
+            complete_active(OperationOutcome::failed(), ReportPlanStatus::Ready,
+                            ReportExecutorError::None, "report_session_statistics_alloc");
+            return true;
+        }
+
+        recovering_plan_ = std::move(execution_plan);
+        phase_ = ActivePhase::RecoveringSessionStatistics;
         return true;
     }
 
@@ -1468,6 +1486,7 @@ void ReportEngine::reset_active() {
     previous_checkpoint_ = {};
     previous_sessions_.reset();
     session_reader_.reset();
+    recovering_plan_.reset();
     phase_ = ActivePhase::Idle;
     clear_after_fallback_cancel_ = false;
 }

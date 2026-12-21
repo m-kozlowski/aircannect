@@ -97,6 +97,8 @@ struct ReportCalculatedMetrics {
     const ReportMetricStatistics &at(size_t index) const;
 };
 
+enum class ReportSnapshotStatus { Ready, Invalid, AllocationFailed };
+
 class ReportMetricAccumulator {
 public:
     static constexpr size_t HistogramBins = 2048;
@@ -146,6 +148,10 @@ public:
     ReportCalculatedMetrics finish() const;
 
     std::shared_ptr<const LargeByteBuffer> snapshot() const;
+    // A closed contribution can be retained in packed form. Passing no
+    // accumulator checks the snapshot without allocating dense histograms.
+    static ReportSnapshotStatus read_snapshot(const uint8_t *data, size_t length,
+        ReportMetricAccumulator *out = nullptr, uint32_t additional_signals = 0);
     bool restore(const uint8_t *data, size_t length,
                  uint32_t additional_signals = 0);
     bool merge(const ReportMetricAccumulator &other);
