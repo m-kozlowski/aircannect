@@ -5494,7 +5494,7 @@
     async function loadReportSummary(loadNight, refreshTrend = true) {
       const request = ++reportIndexRequest;
       reportIndexNeedsNight ||= loadNight;
-      const initialSnapshot = !reportSummary && AirCANnect.snapshots.read("report");
+      const initialSnapshot = reportIndexNeedsNight && AirCANnect.snapshots.read("report");
       try {
         const {body, cached, preparing} = await fetchReportPage(reportSelectedNightId ? "?night=" + reportSelectedNightId : "");
         if (request !== reportIndexRequest) return;
@@ -5582,8 +5582,10 @@
         void loadSelectedReportNight(true);
       }
 
+      // A selection preview has no oximetry revision. The pending summary
+      // checks the latest snapshot before it opens the night.
       const ox = data.oximetry_revision;
-      if (active && reportViewMode === "night" && reportSummary && ox &&
+      if (active && reportViewMode === "night" && !reportIndexNeedsNight && reportSummary && ox &&
           ox !== reportSummary.oximetry_revision && ox !== reportRequestedOximetryRevision) {
         reportRequestedOximetryRevision = ox;
         const night = selectedReportNight();
@@ -5641,12 +5643,14 @@
         loadReportSummary(false);
         return;
       }
-      if (reload && !reportResult && reportLoadAbortController) return;
+      if (reportIndexNeedsNight || (reload && !reportResult && reportLoadAbortController)) return;
       if (current) cancelReportRequests(!data.forced);
       if (reload) loadSelectedReportNight(current && !!reportResult);
       if (active) {
+        const token = reportLoadToken;
         loadReportSummary(false).then(() => {
-          if (!reload && !reportResult && AirCANnect.pages.isActive("report") &&
+          if (token !== reportLoadToken || reportViewMode !== "night" || !AirCANnect.pages.isActive("report")) return;
+          if (!reload && !reportResult && !reportLoadAbortController &&
               selectedReportNight()?.id === nightId) {
             loadSelectedReportNight();
           }
@@ -5792,6 +5796,7 @@
     AirCANnect.pages.onLeave("report", () => {
       cancelReportRequests();
       ++reportIndexRequest;
+      reportIndexNeedsNight = false;
       ++reportCalendarRequest;
       ++reportTrendRequest;
       clearTimeout(reportPollTimer);
