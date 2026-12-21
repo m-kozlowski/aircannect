@@ -161,6 +161,43 @@ bool slot_for_block(const ReportSignalStoreTrack &track,
 
 }  // namespace
 
+void ReportEdfQuarter::clear(LargeByteBuffer &block, int16_t missing) {
+    uint8_t *seconds = block.data() + RawBytes;
+    for (size_t i = 0; i < SecondsBytes; i += 2) put_i16(seconds + i, missing);
+    memset(block.data() + PresenceOffset, 0, ReportSamplePresence::PageBytes);
+}
+
+void ReportEdfQuarter::accept(LargeByteBuffer &block, int16_t missing,
+                              size_t first, const uint8_t *words, size_t count) {
+    // The builder supplies a contiguous run of valid EDF words. Each UTC
+    // second has exactly 25 slots for every possible 40 ms grid phase.
+    uint8_t *seconds = block.data() + RawBytes;
+    uint8_t *presence = block.data() + PresenceOffset;
+    const size_t end = first + count;
+    for (size_t i = first; i < end;) {
+        uint8_t *cell = seconds + (i / 25) * 4;
+        const size_t limit = std::min(end, (i / 25 + 1) * 25);
+        int16_t low = get_i16(cell);
+        int16_t high = get_i16(cell + 2);
+
+        for (; i < limit; ++i) {
+            const auto value = get_i16(words + (i - first) * 2);
+            low = low == missing ? value : std::min(low, value);
+            high = high == missing ? value : std::max(high, value);
+            presence[i / 8] |= 1u << (i % 8);
+        }
+        put_i16(cell, low);
+        put_i16(cell + 2, high);
+    }
+}
+
+bool ReportEdfQuarter::full(const LargeByteBuffer &block) {
+    const auto *page = block.data() + PresenceOffset;
+    const auto *last = page + ReportSamplePresence::PageBytes - 1;
+    return *last == ReportSamplePresence::LastMask &&
+        std::all_of(page, last, [](uint8_t bits) { return bits == 0xff; });
+}
+
 std::shared_ptr<const LargeByteBuffer> ReportSignalStoreFileCodec::encode_header(
     const ReportSignalStoreTrack &track,
     ReportSignalStoreLevel level) {

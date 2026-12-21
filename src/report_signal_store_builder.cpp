@@ -84,6 +84,34 @@ struct TrackWork {
     int64_t last_accepted_ms = -1;
     size_t last_slot = 0;
     uint32_t next_sample_index = 0;
+
+    bool direct_edf() const { return publication && publication->direct_edf; }
+
+    // An entirely missing quarter yields no valid runs for the store to
+    // check. Remember the published quarters covered by the resumed plan.
+    void expect_replay(const ReportReadPlan &execution) {
+        for (size_t i = 0; i < execution.mapping_count(); ++i) {
+            const auto &mapping = *execution.mapping(i);
+            if (mapping.series.signal != track.signal ||
+                mapping.series.sample_interval_ms != 40) continue;
+
+            const auto &source = execution.source_progress(mapping);
+            const auto format = ReportSignalStoreTrack::format_for(
+                mapping.series, &mapping.layout.scale, source.file_start_ms);
+            if (!track.same_format(format)) continue;
+
+            const auto &window = mapping.output_window;
+            const size_t first = (window.start_ms - track.first_block_start_ms) /
+                REPORT_SIGNAL_STORE_BLOCK_MS;
+            const size_t last = (window.end_ms - 1 - track.first_block_start_ms) /
+                REPORT_SIGNAL_STORE_BLOCK_MS;
+
+            for (size_t slot = first; slot <= last && slot < track.block_slot_count; ++slot) {
+                publication->pending_replay[slot / 8] |=
+                    track.present_blocks[slot / 8] & (1u << (slot % 8));
+            }
+        }
+    }
 };
 
 auto track_format_key(const ReportSignalStoreTrack &track) {
@@ -145,6 +173,7 @@ struct ReportSignalStoreBuilder::Runtime {
     bool completed_blocks_pending = false;
     size_t buffered_raw_bytes = 0;
     bool flushing_partial = false;
+    int64_t count_from_ms = 0;
 
     void release_track_blocks(TrackWork &track) {
         track.spare_raw.reset();
@@ -200,6 +229,7 @@ struct ReportSignalStoreBuilder::Runtime {
         completed_blocks_pending = false;
         buffered_raw_bytes = 0;
         flushing_partial = false;
+        count_from_ms = 0;
     }
 
     bool reserve_events(size_t required) {
@@ -250,7 +280,8 @@ struct ReportSignalStoreBuilder::Runtime {
                           const char *&failure) {
         if (work.raw_blocks[slot]) return true;
 
-        const size_t bytes = static_cast<size_t>(samples_per_block) * sizeof(int16_t);
+        const size_t bytes = work.direct_edf() ? ReportEdfQuarter::Bytes
+            : static_cast<size_t>(samples_per_block) * sizeof(int16_t);
         if (work.spare_raw) {
             work.raw_blocks[slot] = std::move(work.spare_raw);
         } else {
@@ -264,7 +295,7 @@ struct ReportSignalStoreBuilder::Runtime {
             Log::logf(CAT_REPORT, LOG_WARN,
                       "alloc site=raw bytes=%u buffered=%u tracks=%u signal=%u "
                       "slot=%u free=%u largest=%u heap=%u\n",
-                      static_cast<unsigned>(samples_per_block * sizeof(int16_t)),
+                      static_cast<unsigned>(bytes),
                       static_cast<unsigned>(buffered_raw_bytes),
                       static_cast<unsigned>(track_count),
                       static_cast<unsigned>(work.track.signal),
@@ -279,6 +310,10 @@ struct ReportSignalStoreBuilder::Runtime {
         std::fill_n(
             reinterpret_cast<int16_t *>(work.raw_blocks[slot]->data()),
             samples_per_block, work.track.missing_value);
+        if (work.direct_edf()) {
+            ReportEdfQuarter::clear(*work.raw_blocks[slot], work.track.missing_value);
+            work.publication->pending_replay[slot / 8] &= ~(1u << (slot % 8));
+        }
 
         if (work.track.present_blocks[slot / 8] & (1u << (slot % 8))) {
             return true;
@@ -319,6 +354,10 @@ struct ReportSignalStoreBuilder::Runtime {
             return false;
         }
         if (write_sample) {
+            if (work.direct_edf()) {
+                ReportEdfQuarter::accept(*work.raw_blocks[slot], work.track.missing_value,
+                                         sample_index, raw_bytes, count);
+            }
             memcpy(work.raw_blocks[slot]->data() + sample_index * sizeof(int16_t),
                    raw_bytes, static_cast<size_t>(count) * 2);
             if (work.newest_slot >= 0 &&
@@ -332,6 +371,18 @@ struct ReportSignalStoreBuilder::Runtime {
         work.last_accepted_ms = last_timestamp_ms;
         work.last_slot = slot;
         work.next_sample_index = sample_index + count;
+
+        // A late source can end inside an already counted quarter. Replay
+        // its prefix for the plot, keeping the checkpoint's statistics.
+        if (first_timestamp_ms < count_from_ms) {
+            if (last_timestamp_ms < count_from_ms) return true;
+
+            const auto interval = series.sample_interval_ms;
+            const uint32_t skip = (count_from_ms - first_timestamp_ms + interval - 1) / interval;
+            first_timestamp_ms += skip * interval;
+            raw_bytes += skip * 2;
+            count -= skip;
+        }
 
         const uint32_t closed_count =
             last_timestamp_ms < closed_before_ms
@@ -416,25 +467,25 @@ struct ReportSignalStoreBuilder::Runtime {
         return true;
     }
 
-    bool prepare_expected_coverage() {
+    bool prepare_expected_coverage(const ReportReadPlan &full) {
         try {
-            coverage.reserve(plan->mapping_count());
+            coverage.reserve(full.mapping_count());
         } catch (const std::bad_alloc &) {
             return false;
         }
 
-        for (size_t op = 0; op < plan->operation_count(); ++op) {
-            const auto &operation = *plan->operation(op);
+        for (size_t op = 0; op < full.operation_count(); ++op) {
+            const auto &operation = *full.operation(op);
             const bool edf = operation.kind == ReportReadOperationKind::Numeric;
             if (!edf && operation.kind != ReportReadOperationKind::FallbackSeries) {
                 continue;
             }
 
             const int64_t origin = edf
-                ? plan->source_file(operation)->record_start_ms
-                : plan->fallback_section(operation)->coverage.start_ms;
+                ? full.source_file(operation)->record_start_ms
+                : full.fallback_section(operation)->coverage.start_ms;
             size_t count = 0;
-            const auto *mappings = plan->mappings(operation, count);
+            const auto *mappings = full.mappings(operation, count);
             for (size_t m = 0; m < count; ++m) {
                 const auto &mapping = mappings[m];
                 const auto interval = mapping.series.sample_interval_ms;
@@ -447,7 +498,7 @@ struct ReportSignalStoreBuilder::Runtime {
                     mapping.series, edf ? &mapping.layout.scale : nullptr, origin);
                 entry.session = operation.session_index;
                 entry.expected = expected_samples(
-                    plan->session(entry.session)->output_window, interval,
+                    full.session(entry.session)->output_window, interval,
                     entry.format.grid_phase_ms);
                 coverage.push_back(entry);
             }
@@ -473,6 +524,9 @@ struct ReportSignalStoreBuilder::Runtime {
             }
         }
         coverage.resize(unique);
+        // The small profile splits EDF into many reads. Release the
+        // per-mapping scratch before allocating the active quarters.
+        if (unique * 2 < coverage.capacity()) coverage.shrink_to_fit();
         return true;
     }
 
@@ -579,6 +633,7 @@ bool ReportSignalStoreBuilder::begin_build(
 
             auto &state = *work.publication;
             state.published = work.track;
+            state.direct_edf = execution_plan && execution_plan->direct_25hz(work.track.signal);
             memcpy(state.index.bytes, work.track.presence, sizeof(state.index.bytes));
             work.track.presence = state.index.bytes;
         }
@@ -614,12 +669,12 @@ bool ReportSignalStoreBuilder::begin_build(
     }
 
     runtime_->request = request;
-    runtime_->plan = &plan;
     runtime_->execution_plan = std::move(execution_plan);
+    runtime_->plan = runtime_->execution_plan ? runtime_->execution_plan.get() : &plan;
     runtime_->first_block_start_ms = first_block;
     runtime_->block_slot_count = static_cast<uint16_t>(slot_count);
     runtime_->store_generation = store_generation;
-    if (!runtime_->prepare_expected_coverage()) {
+    if (!runtime_->prepare_expected_coverage(plan)) {
         failure_reason_ = "report_signal_store_coverage_prepare_failed";
         return false;
     }
@@ -627,6 +682,7 @@ bool ReportSignalStoreBuilder::begin_build(
     for (size_t i = 0; i < runtime_->track_count; ++i) {
         auto &work = runtime_->tracks[i];
         runtime_->set_expected_coverage(work);
+        if (work.direct_edf()) work.expect_replay(*runtime_->execution_plan);
         if (!work.source_present) retained_signals |= report_signal_bit(work.track.signal);
     }
 
@@ -799,6 +855,7 @@ bool ReportSignalStoreBuilder::accept_prepared_sample(
             }
 
             work->track.storage = ReportSampleStorage::RawWithPresence;
+            work->publication->direct_edf = runtime_->plan->direct_25hz(series.signal);
             work->track.presence = work->publication->index.bytes;
         }
 
@@ -957,6 +1014,19 @@ bool ReportSignalStoreBuilder::accept_raw_run(
     return true;
 }
 
+bool ReportSignalStoreBuilder::accept_mapping_span(
+    uint16_t session_index, const ReportReadMapping &mapping, const EdfReportSeriesSpan &span) {
+    const auto &execution = runtime_->execution_plan;
+    if (execution && mapping.series.sample_interval_ms == 40 &&
+        execution->direct_25hz(mapping.series.signal)) {
+        runtime_->count_from_ms = execution->source_progress(mapping).cursor_ms;
+    }
+
+    const bool accepted = accept_series_span(session_index, mapping.series, span);
+    runtime_->count_from_ms = 0;
+    return accepted;
+}
+
 bool ReportSignalStoreBuilder::accept_series_span(
     uint16_t session_index,
     const ReportSeriesDescriptor &series,
@@ -1067,9 +1137,12 @@ bool ReportSignalStoreBuilder::flush_blocks(bool include_partial,
 
     for (size_t i = 0; i < runtime_->track_count; ++i) {
         TrackWork &work = runtime_->tracks[i];
+        // The current EDF quarter can span records, files and sessions.
+        // Keep it until its successor arrives or the plan is exhausted.
+        const bool allow_tail = include_partial && (final_flush || !work.direct_edf());
         for (size_t slot = 0; slot < runtime_->block_slot_count; ++slot) {
             if (!work.raw_blocks[slot] ||
-                (!include_partial &&
+                (!allow_tail &&
                  static_cast<int>(slot) >= work.newest_slot)) {
                 continue;
             }
@@ -1095,7 +1168,7 @@ bool ReportSignalStoreBuilder::flush_blocks(bool include_partial,
                 for (; block_count < batch_limit; ++block_count) {
                     const size_t candidate = slot + block_count;
                     if (candidate >= runtime_->block_slot_count ||
-                        (!include_partial &&
+                        (!allow_tail &&
                          static_cast<int>(candidate) >= work.newest_slot) ||
                         !work.raw_blocks[candidate] ||
                         (work.written_blocks[candidate / 8] &
@@ -1284,6 +1357,18 @@ bool ReportSignalStoreBuilder::finish_build(bool *progressed) {
     }
 
     if (progressed) *progressed = false;
+
+    for (size_t i = 0; i < runtime_->track_count; ++i) {
+        const auto &work = runtime_->tracks[i];
+        if (!work.direct_edf()) continue;
+
+        for (const auto pending : work.publication->pending_replay) {
+            if (pending) {
+                failure_reason_ = "report_source_changed_incomplete";
+                return false;
+            }
+        }
+    }
 
     if (!flush_blocks(true, progressed, true)) return false;
 
@@ -1529,8 +1614,7 @@ bool ReportSignalStoreBuilder::finish_build(bool *progressed) {
     runtime_->closed_metrics.clear();
 
     const auto progress = ReportPlanner::capture_progress(
-        runtime_->execution_plan ? *runtime_->execution_plan : *runtime_->plan,
-        runtime_->closed_before_ms);
+        *runtime_->plan, runtime_->closed_before_ms);
     LargeScratchArray<ReportBuildTrackState> closed_tracks;
     LargeScratchArray<std::shared_ptr<const LargeByteBuffer>> tail_snapshots;
     if (!progress ||

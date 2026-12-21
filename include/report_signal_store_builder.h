@@ -39,6 +39,9 @@ public:
     bool accept_series(uint16_t session_index,
                        const ReportSeriesDescriptor &series,
                        const ReportSeriesSample &sample) override;
+    bool accept_mapping_span(uint16_t session_index,
+                             const ReportReadMapping &mapping,
+                             const EdfReportSeriesSpan &span) override;
     bool accept_series_span(
         uint16_t session_index,
         const ReportSeriesDescriptor &series,

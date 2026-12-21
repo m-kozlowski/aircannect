@@ -1099,7 +1099,8 @@ bool ReportEngine::start_execution(uint32_t now_ms) {
         }
 
         ReportSourceProgressReader accepted;
-        ReportPlanResult resumed = ReportPlanner::resume(active_plan_, progress, &accepted);
+        ReportPlanResult resumed = ReportPlanner::resume(
+            active_plan_, progress, &accepted, &previous);
 
         if (resumed.status == ReportPlanStatus::InvalidCatalog) {
             // Source layout or historical coverage changed, not a tail append.
@@ -1178,6 +1179,9 @@ bool ReportEngine::execute_plan(
         return true;
     }
 
+    // The builder has captured full coverage and metric selection. The
+    // resumed plan owns the same sessions and catalog during execution.
+    active_plan_ = std::move(execution_plan);
     phase_ = ActivePhase::Executing;
     if (executor_.status().terminal()) return finish_execution(now_ms);
     return true;
@@ -1228,6 +1232,25 @@ bool ReportEngine::finish_fallback_acquisition(uint32_t now_ms) {
 }
 
 bool ReportEngine::finish_execution(uint32_t now_ms) {
+    const auto reject_build = [this]() {
+        const char *reason = builder_.failure_reason();
+        builder_.discard_build();
+
+        if (reason && strcmp(reason, "report_source_changed_incomplete") == 0) {
+            executor_.reset();
+            active_plan_.reset();
+            store_.reset();
+            store_.release_write_handles();
+            return retain_incomplete_report();
+        }
+
+        complete_active(OperationOutcome::failed(),
+                        ReportPlanStatus::Ready,
+                        ReportExecutorError::SinkRejected,
+                        reason ? reason : "report_signal_store_assembly_failed");
+        return true;
+    };
+
     const ReportExecutorStatus status = executor_.status();
     if (status.state == ReportExecutorState::Complete) {
         bool builder_progressed = false;
@@ -1236,16 +1259,7 @@ bool ReportEngine::finish_execution(uint32_t now_ms) {
 
         std::shared_ptr<ReportSignalStoreBundle> bundle =
             finished ? builder_.take_completed() : nullptr;
-        if (!finished || !bundle) {
-            const char *reason = builder_.failure_reason();
-            builder_.discard_build();
-            complete_active(OperationOutcome::failed(),
-                            ReportPlanStatus::Ready,
-                            ReportExecutorError::SinkRejected,
-                            reason ? reason
-                                   : "report_signal_store_assembly_failed");
-            return true;
-        }
+        if (!bundle) return reject_build();
 
         const uint32_t protected_signals = previous_metadata_.metadata ? 0 :
             active_plan_->missing_required_signal_mask() |
@@ -1270,10 +1284,9 @@ bool ReportEngine::finish_execution(uint32_t now_ms) {
         return true;
     }
 
-    const char *failure_reason =
-        status.error == ReportExecutorError::SinkRejected
-            ? builder_.failure_reason()
-            : executor_.storage_error();
+    if (status.error == ReportExecutorError::SinkRejected) return reject_build();
+
+    const char *failure_reason = executor_.storage_error();
     builder_.discard_build();
 
     if (status.state == ReportExecutorState::Cancelled) {

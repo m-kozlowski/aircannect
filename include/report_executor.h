@@ -78,6 +78,13 @@ public:
                                const ReportSeriesDescriptor &series,
                                const ReportSeriesSample &sample) = 0;
 
+    // Builders may replay an earlier part of a mapping for the plot only.
+    virtual bool accept_mapping_span(uint16_t session_index,
+                                     const ReportReadMapping &mapping,
+                                     const EdfReportSeriesSpan &span) {
+        return accept_series_span(session_index, mapping.series, span);
+    }
+
     // EDF-only fast path. The span's bytes remain borrowed until end_record();
     // the default preserves existing sinks by adapting valid words to the
     // sample contract. Fallback decoding continues through accept_series().

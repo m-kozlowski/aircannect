@@ -25,6 +25,26 @@ bool publishing_state(ReportSignalStoreState state) {
            state == ReportSignalStoreState::PublishingMetadata;
 }
 
+// Partial pages contain at least one sample and at least one gap.
+// Full quarters use page zero and never reach this reader.
+size_t partial_page_samples(const uint8_t *page) {
+    if (page[ReportSamplePresence::PageBytes - 1] & ~ReportSamplePresence::LastMask) return 0;
+
+    size_t count = 0;
+    for (size_t i = 0; i < ReportSamplePresence::PageBytes; ++i) {
+        count += __builtin_popcount(page[i]);
+    }
+
+    return count < ReportSamplePresence::Cells ? count : 0;
+}
+
+bool preserves_page(const uint8_t *previous, const uint8_t *next) {
+    for (size_t i = 0; i < ReportSamplePresence::PageBytes; ++i) {
+        if (previous[i] & ~next[i]) return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 struct ReportSignalStoreService::Preservation {
@@ -134,9 +154,10 @@ OperationAdmission ReportSignalStoreService::start_blocks(
         return OperationAdmission::Rejected;
     }
 
+    const size_t block_bytes = publication && publication->direct_edf
+        ? ReportEdfQuarter::Bytes : (REPORT_SIGNAL_STORE_BLOCK_MS / track.sample_interval_ms) * 2;
     for (size_t i = 0; i < block_count; ++i) {
-        if (!raw_blocks[i] || raw_blocks[i]->size() !=
-                (REPORT_SIGNAL_STORE_BLOCK_MS / track.sample_interval_ms) * 2 ||
+        if (!raw_blocks[i] || raw_blocks[i]->size() != block_bytes ||
             !(track.present_blocks[(first_slot + i) / 8] &
               (1u << ((first_slot + i) % 8)))) {
             copy_cstr(status_.error, sizeof(status_.error),
@@ -168,7 +189,11 @@ OperationAdmission ReportSignalStoreService::start_blocks(
     }
     block_count_ = block_count;
     existing_file_ = existing_file;
-    write_header_ = !existing_file || finalize_header;
+    // Replaying the first packed quarter can restore the RAW file from
+    // offset zero, even when the previous RAW copy no longer exists.
+    write_header_ = !existing_file || finalize_header ||
+        (publication && publication->direct_edf &&
+         range.offset == ReportSignalStoreFileCodec::HeaderBytes);
     range_ = range;
     level_ = ReportSignalStoreLevel::Raw;
     operation_generation_ = operation_generation;
@@ -265,6 +290,14 @@ OperationAdmission ReportSignalStoreService::start_metadata(
 bool ReportSignalStoreService::submit_read() {
     char path[AC_STORAGE_PATH_MAX] = {};
     const uint16_t page = presence_bytes_ ? 0 : track_.presence_page(slot_);
+    if (publication_ && publication_->direct_edf && !page) {
+        // A published full quarter has no page to read. Refuse a gap
+        // before any in-place RAW write can damage the previous report.
+        if (!ReportEdfQuarter::full(*raw_buffers_[0])) fail("report_source_changed_incomplete");
+        else prepare_planes();
+        return true;
+    }
+
     const bool have_path = page
         ? report_signal_store_presence_path(track_, path, sizeof(path))
         : report_signal_store_signal_path(track_, ReportSignalStoreLevel::Raw, path, sizeof(path));
@@ -315,13 +348,31 @@ bool ReportSignalStoreService::finish_read() {
 }
 
 bool ReportSignalStoreService::merge_read() {
-    // A failed append can leave extra words in RAW. Only merge cells in
-    // the committed page, or in this build's last successful flush.
+    // The committed page identifies the cells to preserve across an
+    // append. Unpublished words from an interrupted RAW write do not.
     if (!presence_bytes_ && track_.presence_page(slot_)) {
         const auto page = read_port_->view_prepared(prepared_);
         if (page.state == PreparedByteReadState::Retry) return false;
         if (!page.valid() || page.length != ReportSamplePresence::PageBytes) {
             fail("report_presence_read_incomplete");
+            return true;
+        }
+
+        if (!partial_page_samples(page.data)) {
+            fail("report_presence_invalid");
+            return true;
+        }
+
+        if (publication_->direct_edf) {
+            const auto *bits = raw_buffers_[0]->data() + ReportEdfQuarter::PresenceOffset;
+            if (!preserves_page(page.data, bits)) {
+                fail("report_source_changed_incomplete");
+                return true;
+            }
+
+            read_port_->release_prepared(prepared_);
+            prepared_ = {};
+            prepare_planes();
             return true;
         }
 
@@ -405,6 +456,19 @@ void ReportSignalStoreService::prepare_planes() {
 }
 
 bool ReportSignalStoreService::encode_presence() {
+    if (publication_->direct_edf) {
+        const auto &block = raw_buffers_[presence_block_];
+        if (ReportEdfQuarter::full(*block)) return stage_presence({});
+
+        auto bits = LargeByteBuffer::slice(
+            block, ReportEdfQuarter::PresenceOffset, ReportSamplePresence::PageBytes);
+        if (!bits) {
+            fail("report_presence_allocation_failed");
+            return true;
+        }
+        return stage_presence(std::move(bits));
+    }
+
     // An uninterrupted quarter needs only the zero entry in night.meta.
     // Allocate one page at the first missing word, after merging any old RAW.
     constexpr size_t cells = ReportSamplePresence::Cells;
@@ -426,10 +490,14 @@ bool ReportSignalStoreService::encode_presence() {
     }
     if (presence_cell_ != cells) return true;
 
-    const size_t slot = slot_ + presence_block_++;
     presence_cell_ = 0;
+    return stage_presence(std::move(presence_bytes_));
+}
+
+bool ReportSignalStoreService::stage_presence(std::shared_ptr<const LargeByteBuffer> bits) {
+    const size_t slot = slot_ + presence_block_++;
     auto *entry = publication_->index.bytes + slot * 2;
-    if (!presence_bytes_) {
+    if (!bits) {
         LittleEndian::put_le16(entry, 0);
         prepare_planes();
         return true;
@@ -442,7 +510,7 @@ bool ReportSignalStoreService::encode_presence() {
     }
 
     LittleEndian::put_le16(entry, page);
-    block_bytes_ = std::move(presence_bytes_);
+    block_bytes_ = std::move(bits);
     write_size_ = block_bytes_->size();
     phase_ = Phase::SubmitPresence;
     return true;
@@ -458,10 +526,27 @@ bool ReportSignalStoreService::encode_current() {
         return true;
     }
 
+    const bool direct = publication_ && publication_->direct_edf;
     if (!encoded_lod_ && level_ != ReportSignalStoreLevel::Raw) {
-        encoded_lod_ = ReportSignalStoreFileCodec::encode_blocks(
-            track_, level_, slot_, raw_blocks_, block_count_, false,
-            one_second_lod_.get());
+        if (direct && level_ == ReportSignalStoreLevel::OneSecond) {
+            constexpr size_t bytes = ReportEdfQuarter::SecondsBytes;
+            if (block_count_ == 1) {
+                encoded_lod_ = LargeByteBuffer::slice(raw_buffers_[0], ReportEdfQuarter::RawBytes, bytes);
+            } else {
+                auto seconds = LargeByteBuffer::allocate(bytes * block_count_);
+                if (seconds) {
+                    for (size_t i = 0; i < block_count_; ++i) {
+                        memcpy(seconds->data() + i * bytes,
+                               raw_buffers_[i]->data() + ReportEdfQuarter::RawBytes, bytes);
+                    }
+                    encoded_lod_ = LargeByteBuffer::freeze(std::move(seconds));
+                }
+            }
+        } else {
+            encoded_lod_ = ReportSignalStoreFileCodec::encode_blocks(
+                track_, level_, slot_, raw_blocks_, block_count_, false,
+                one_second_lod_.get());
+        }
         if (!encoded_lod_) {
             fail("report_signal_store_lod_encode_failed");
             return true;
@@ -514,7 +599,15 @@ bool ReportSignalStoreService::encode_current() {
                 return true;
             }
             for (size_t i = 0; i < parts; ++i) {
-                *buffers->append() = encoded_lod_ ? encoded_lod_ : raw_buffers_[i];
+                auto part = encoded_lod_ ? encoded_lod_ : raw_buffers_[i];
+                if (direct && !encoded_lod_) {
+                    part = LargeByteBuffer::slice(part, 0, ReportEdfQuarter::RawBytes);
+                    if (!part) {
+                        fail("report_signal_store_block_allocation_failed");
+                        return true;
+                    }
+                }
+                *buffers->append() = std::move(part);
             }
             block_buffers_ = std::move(buffers);
         } else {
@@ -826,20 +919,18 @@ bool ReportSignalStoreService::compare_preserved_samples() {
 
     const auto &track = check.tracks[check.side];
     if (track.presence) {
-        size_t count = 0;
-        for (size_t i = 0; i < bytes.length; ++i) {
-            const uint8_t bits = bytes.data[i];
-            count += __builtin_popcount(bits);
-            if (!check.side) check.present[i] = bits;
-            else if (check.present[i] & ~bits) check.lost_sample = true;
-        }
-
-        if (!count || count >= ReportSamplePresence::Cells ||
-            (bytes.data[bytes.length - 1] & ~ReportSamplePresence::LastMask)) {
+        const auto count = partial_page_samples(bytes.data);
+        if (!count) {
             fail("report_presence_invalid");
             return true;
         }
-        if (!check.side) check.saved_cells += count;
+
+        if (!check.side) {
+            memcpy(check.present, bytes.data, bytes.length);
+            check.saved_cells += count;
+        } else if (!preserves_page(check.present, bytes.data)) {
+            check.lost_sample = true;
+        }
     } else {
         // Legacy planes use their own signed missing marker. Keep only a
         // bit per cell between the old and new reads, never a second ticket.

@@ -69,6 +69,20 @@ struct ReportSamplePresence {
     uint8_t bytes[IndexBytes] = {};
 };
 
+// One working allocation per EDF quarter. The existing RAW writer takes
+// the leading words separately from the independently accumulated plot.
+struct ReportEdfQuarter {
+    static constexpr size_t RawBytes = ReportSamplePresence::Cells * 2;
+    static constexpr size_t SecondsBytes = REPORT_SIGNAL_STORE_BLOCK_MS / 1000 * 4;
+    static constexpr size_t PresenceOffset = RawBytes + SecondsBytes;
+    static constexpr size_t Bytes = PresenceOffset + ReportSamplePresence::PageBytes;
+
+    static void clear(LargeByteBuffer &block, int16_t missing);
+    static void accept(LargeByteBuffer &block, int16_t missing,
+                       size_t first, const uint8_t *words, size_t count);
+    static bool full(const LargeByteBuffer &block);
+};
+
 inline uint32_t report_grid_phase(int64_t timestamp_ms, uint32_t interval_ms) {
     int64_t phase = timestamp_ms % interval_ms;
     if (phase < 0) phase += interval_ms;

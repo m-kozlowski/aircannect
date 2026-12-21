@@ -85,7 +85,8 @@ public:
     static ReportPlanResult resume(
         std::shared_ptr<const ReportReadPlan> full,
         std::shared_ptr<const LargeByteBuffer> progress,
-        ReportSourceProgressReader *previous = nullptr);
+        ReportSourceProgressReader *previous = nullptr,
+        const ReportSignalStoreNightView *published = nullptr);
 
 private:
     struct PublishedWindow;

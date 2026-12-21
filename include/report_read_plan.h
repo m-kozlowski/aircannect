@@ -72,6 +72,9 @@ public:
     size_t storage_bytes() const { return storage_bytes_; }
 
     bool reads_published_edf() const { return published_edf_; }
+    bool direct_25hz(ReportSignalId signal) const {
+        return (direct_25hz_mask_ & report_signal_bit(signal)) != 0;
+    }
 
     // Prepared by ReportPlanner from the final operation list.
     size_t decoder_capacity() const { return decoder_capacity_; }
@@ -147,6 +150,7 @@ private:
     std::shared_ptr<const LargeByteBuffer> previous_progress_;
 
     uint32_t requested_signal_mask_ = 0;
+    uint32_t direct_25hz_mask_ = 0;
     uint32_t missing_required_signal_mask_ = 0;
     uint32_t missing_optional_signal_mask_ = 0;
     uint32_t unavailable_signal_mask_ = 0;

@@ -160,12 +160,6 @@ public:
             ? *found : SIZE_MAX;
     }
 
-    const ReportSourceProgressEntry *match(
-        const ReportSourceProgressEntry &needle) const {
-        const size_t index = find(needle);
-        return index == SIZE_MAX ? nullptr : entries_ + index;
-    }
-
 private:
     const ReportSourceProgressEntry *entries_ = nullptr;
     LargeScratchArray<size_t> order_;
@@ -1688,10 +1682,54 @@ bool collect_current_progress_entries(
     return true;
 }
 
+// Keep the statistics cursor exact. Only the plot needs the prefix of
+// the quarter containing the first new cell, possibly from other sessions.
+struct ResumeProgress {
+    explicit ResumeProgress(const ReportSourceProgressReader &saved) : previous(saved) {}
+
+    const ReportSourceProgressReader &previous;
+    LargeScratchArray<uint32_t> indices;
+    uint32_t signals = 0;
+    int64_t first_quarter = 0;
+    uint32_t starts[REPORT_SIGNAL_STORE_MAX_BLOCKS] = {};
+
+    const ReportSourceProgressEntry *remap(ReportReadMapping &mapping) const {
+        const auto index = indices.data()[mapping.source_progress_index];
+        mapping.source_progress_index = index;
+        return index < previous.count() ? previous.data() + index : nullptr;
+    }
+
+    void include(const ReportSourceProgressEntry &entry, const ReportSourceProgressEntry *old) {
+        const auto bit = report_signal_bit(entry.series.signal);
+        if (!(signals & bit) || entry.series.sample_interval_ms != 40) return;
+
+        const int64_t start = old ? old->cursor_ms : entry.mapping_start_ms;
+        if (start >= entry.full_end_ms) return;
+
+        const auto slot = start / REPORT_SIGNAL_STORE_BLOCK_MS - first_quarter;
+        if (slot >= 0 && slot < int64_t(REPORT_SIGNAL_STORE_MAX_BLOCKS)) starts[slot] |= bit;
+    }
+
+    int64_t read_from(const ReportReadMapping &mapping, int64_t cursor) const {
+        if (mapping.series.sample_interval_ms != 40) return cursor;
+
+        // A mapping ending exactly on a boundary shares no cells with
+        // the next quarter. Look at its last included millisecond.
+        const int64_t quarter = std::min(cursor, mapping.output_window.end_ms - 1) /
+            REPORT_SIGNAL_STORE_BLOCK_MS;
+        const auto slot = quarter - first_quarter;
+        if (slot >= 0 && slot < int64_t(REPORT_SIGNAL_STORE_MAX_BLOCKS) &&
+            (starts[slot] & report_signal_bit(mapping.series.signal))) {
+            return quarter * REPORT_SIGNAL_STORE_BLOCK_MS;
+        }
+        return cursor;
+    }
+};
+
 bool append_resumed_numeric(
     const ReportReadPlan &plan,
     const ReportReadOperation &operation,
-    const ProgressIndex &progress,
+    const ResumeProgress &replay,
     LargeScratchArray<PendingOperation> &pending) {
     const NightCatalogSourceFile *file = plan.source_file(operation);
 
@@ -1707,12 +1745,10 @@ bool append_resumed_numeric(
     uint32_t end_record = 0;
     for (size_t i = 0; i < mapping_count; ++i) {
         ReportReadMapping mapping = mappings[i];
-        const auto &current = plan.source_progress(mapping);
-
-        const auto *previous = progress.match(current);
+        const auto *previous = replay.remap(mapping);
         if (previous) {
             mapping.output_window.start_ms = std::max(
-                mapping.output_window.start_ms, previous->cursor_ms);
+                mapping.output_window.start_ms, replay.read_from(mapping, previous->cursor_ms));
             if (mapping.output_window.start_ms >=
                 mapping.output_window.end_ms) {
                 continue;
@@ -1764,7 +1800,7 @@ bool append_resumed_numeric(
 bool append_resumed_fallback_series(
     const ReportReadPlan &plan,
     const ReportReadOperation &operation,
-    const ProgressIndex &progress,
+    const ResumeProgress &replay,
     LargeScratchArray<PendingOperation> &pending) {
     size_t mapping_count = 0;
     const ReportReadMapping *mappings =
@@ -1773,9 +1809,7 @@ bool append_resumed_fallback_series(
         plan.fallback_section(operation);
 
     ReportReadMapping mapping = mappings[0];
-    const auto &current = plan.source_progress(mapping);
-
-    const auto *previous = progress.match(current);
+    const auto *previous = replay.remap(mapping);
     if (previous) {
         mapping.output_window.start_ms = std::max(
             mapping.output_window.start_ms, previous->cursor_ms);
@@ -2177,6 +2211,18 @@ ReportPlanResult ReportPlanner::prepare(
         return result;
     }
 
+    // A mixed track still needs its RAW merge when an EDF mapping grows.
+    uint32_t fallback = 0;
+    for (size_t i = 0; i < plan->source_progress_.size(); ++i) {
+        const auto &entry = plan->source_progress_.data()[i];
+        if (entry.series.sample_interval_ms != 40) continue;
+
+        const auto bit = report_signal_bit(entry.series.signal);
+        if (entry.storage == ReportSourceProgressStorage::Edf) plan->direct_25hz_mask_ |= bit;
+        else fallback |= bit;
+    }
+    plan->direct_25hz_mask_ &= ~fallback;
+
     result.status = ReportPlanStatus::Ready;
     result.plan = std::move(plan);
     return result;
@@ -2203,7 +2249,8 @@ std::shared_ptr<const LargeByteBuffer> ReportPlanner::capture_progress(
 ReportPlanResult ReportPlanner::resume(
     std::shared_ptr<const ReportReadPlan> full,
     std::shared_ptr<const LargeByteBuffer> progress,
-    ReportSourceProgressReader *previous) try {
+    ReportSourceProgressReader *previous,
+    const ReportSignalStoreNightView *published) try {
     ReportPlanResult result;
     if (!full || full->reads_published_edf()) {
         result.status = ReportPlanStatus::InvalidRequest;
@@ -2228,6 +2275,18 @@ ReportPlanResult ReportPlanner::resume(
     }
 
     const auto &current = full->source_progress_;
+    ResumeProgress replay(reader);
+    replay.first_quarter = full->night().day_start_ms / REPORT_SIGNAL_STORE_BLOCK_MS;
+    replay.signals = full->direct_25hz_mask_;
+    if (published) {
+        for (size_t i = 0; i < published->night.track_count; ++i) {
+            ReportSignalStoreTrack track;
+            published->track(i, track);
+            if (track.sample_interval_ms == 40 && !track.presence) {
+                replay.signals &= ~report_signal_bit(track.signal);
+            }
+        }
+    }
 
     for (size_t i = 0; i < reader.count(); ++i) {
         const ReportSourceProgressEntry &old_entry = reader.data()[i];
@@ -2252,6 +2311,9 @@ ReportPlanResult ReportPlanner::resume(
             }
         }
         if (has_base_match) continue;
+        if (old_entry.series.sample_interval_ms == 40) {
+            replay.signals &= ~report_signal_bit(old_entry.series.signal);
+        }
 
         for (size_t j = 0; j < current.size(); ++j) {
             if (processed_progress_overlap(old_entry, current.data()[j])) {
@@ -2267,6 +2329,22 @@ ReportPlanResult ReportPlanner::resume(
                 return result;
             }
         }
+    }
+
+    // Resolve each source once, even when it spans several storage reads.
+    // Reuse the saved index and reserve new entries only for new mappings.
+    if (!replay.indices.allocate(current.size())) {
+        result.status = ReportPlanStatus::AllocationFailed;
+        return result;
+    }
+
+    size_t merged_count = reader.count();
+    for (size_t i = 0; i < current.size(); ++i) {
+        const auto &entry = current.data()[i];
+        const size_t old = previous_index.find(entry);
+        const size_t index = old == SIZE_MAX ? merged_count++ : old;
+        *replay.indices.append() = static_cast<uint32_t>(index);
+        replay.include(entry, old == SIZE_MAX ? nullptr : reader.data() + old);
     }
 
     size_t pending_capacity = 0;
@@ -2294,7 +2372,7 @@ ReportPlanResult ReportPlanner::resume(
         if (operation->kind == ReportReadOperationKind::Numeric) {
             if (!append_resumed_numeric(*full,
                                         *operation,
-                                        previous_index,
+                                        replay,
                                         pending)) {
                 result.status = ReportPlanStatus::InvalidCatalog;
                 return result;
@@ -2302,7 +2380,7 @@ ReportPlanResult ReportPlanner::resume(
         } else if (operation->kind == ReportReadOperationKind::FallbackSeries) {
             if (!append_resumed_fallback_series(*full,
                                                 *operation,
-                                                previous_index,
+                                                replay,
                                                 pending)) {
                 result.status = ReportPlanStatus::InvalidCatalog;
                 return result;
@@ -2344,6 +2422,7 @@ ReportPlanResult ReportPlanner::resume(
     resumed_plan->night_ = full->night_;
     resumed_plan->key_ = full->key_;
     resumed_plan->requested_signal_mask_ = full->requested_signal_mask_;
+    resumed_plan->direct_25hz_mask_ = replay.signals;
     resumed_plan->missing_required_signal_mask_ =
         full->missing_required_signal_mask_;
     resumed_plan->missing_optional_signal_mask_ =
@@ -2375,35 +2454,24 @@ ReportPlanResult ReportPlanner::resume(
     }
     resumed_plan->decoder_capacity_ = decoder_capacity;
 
-    size_t progress_capacity = 0;
-    LargeScratchArray<uint32_t> current_to_merged;
-    if (!CheckedSize::add(reader.count(), current.size(), progress_capacity) ||
-        !resumed_plan->source_progress_.allocate(progress_capacity) ||
-        !current_to_merged.allocate(current.size())) {
+    auto &merged = resumed_plan->source_progress_;
+    if (!merged.allocate(merged_count)) {
         result.status = ReportPlanStatus::AllocationFailed;
         return result;
     }
 
-    auto &merged = resumed_plan->source_progress_;
     for (size_t i = 0; i < reader.count(); ++i) {
         *merged.append() = reader.data()[i];
     }
     for (size_t i = 0; i < current.size(); ++i) {
+        const auto index = replay.indices.data()[i];
         auto next = current.data()[i];
-        const size_t old = previous_index.find(next);
-        if (old == SIZE_MAX) {
-            *current_to_merged.append() = static_cast<uint32_t>(merged.size());
-            *merged.append() = next;
+        if (index < reader.count()) {
+            next.cursor_ms = std::max(next.cursor_ms, merged.data()[index].cursor_ms);
+            merged.data()[index] = next;
         } else {
-            *current_to_merged.append() = static_cast<uint32_t>(old);
-            next.cursor_ms = std::max(next.cursor_ms, merged.data()[old].cursor_ms);
-            merged.data()[old] = next;
+            *merged.append() = next;
         }
-    }
-    for (size_t i = 0; i < resumed_plan->mapping_count_; ++i) {
-        auto &mapping = resumed_plan->mappings_[i];
-        mapping.source_progress_index =
-            current_to_merged.data()[mapping.source_progress_index];
     }
     resumed_plan->previous_progress_ = std::move(progress);
     if (previous) *previous = std::move(reader);

@@ -39,6 +39,8 @@ class ReportLodCopy;
 struct ReportTrackPublication {
     ReportSignalStoreTrack published;
     ReportSamplePresence index;
+    uint8_t pending_replay[REPORT_SIGNAL_STORE_BLOCK_BITMAP_BYTES] = {};
+    bool direct_edf = false;
     bool lod_ready = false;
 
     uint16_t allocate_page(size_t slot) const;
@@ -67,10 +69,12 @@ public:
     // End a complete build, not the per-track reset between block batches.
     void release_write_handles();
 
-    // Raw buffers are shared through storage completion, including cancellation.
+    // Blocks are shared through storage completion, including cancellation.
+    // Direct EDF blocks include their one-second envelopes and sample map.
     // The caller must not modify them while this operation is active.
     // Track contains the accumulated bitmap, including this slot.
-    // existing_block fills missing raw cells from disk. !existing_file truncates
+    // An existing block checks the replayed EDF map or merges missing cells
+    // from disk for other tracks. !existing_file truncates
     // stale bytes even when an abandoned attempt left a file at the same path.
     // Intermediate blocks can defer header updates; the last block of an
     // operation finalizes them before any night metadata may be published.
@@ -162,6 +166,7 @@ private:
     bool merge_read();
     void prepare_planes();
     bool encode_presence();
+    bool stage_presence(std::shared_ptr<const LargeByteBuffer> bits);
     bool encode_current();
     bool submit_range();
     bool finish_range();

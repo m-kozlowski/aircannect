@@ -768,9 +768,9 @@ bool ReportExecutor::emit_series_span(
         return false;
     }
 
-    if (!executor->sink_->accept_series_span(
+    if (!executor->sink_->accept_mapping_span(
             executor->callback_operation_->session_index,
-            executor->callback_mapping_->series,
+            *executor->callback_mapping_,
             span)) {
         executor->sink_rejected_ = true;
         return false;
