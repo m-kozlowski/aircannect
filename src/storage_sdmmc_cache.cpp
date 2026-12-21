@@ -110,7 +110,7 @@ DRESULT transfer(BYTE disk, Buffer *data, DWORD lba, UINT count, Operation opera
         driver_error = ESP_OK;
         cmd13_error = ESP_OK;
         const auto io = operation(disk, stage ? dma_sector : data, lba, chunk);
-        const auto result = (contents || dma_sector) && cmd13_error != ESP_OK ? RES_ERROR : io;
+        const auto result = cmd13_error != ESP_OK ? RES_ERROR : io;
         if (result != RES_OK) {
             record_failure(writing, lba, chunk);
             return result;
