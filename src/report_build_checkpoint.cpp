@@ -97,6 +97,11 @@ void encode_track(uint8_t *out, const ReportBuildTrackState &track) {
 
 }  // namespace
 
+bool ReportBuildCheckpointView::matches(const ReportSignalStoreNight &night) const {
+    return sleep_day == night.sleep_day && generation == night.generation &&
+           source_revision == night.source_revision && track_count == night.track_count;
+}
+
 bool ReportBuildCheckpointView::track(
     size_t index, ReportBuildTrackState &track) const {
     track = {};

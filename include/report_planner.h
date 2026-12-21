@@ -10,6 +10,9 @@ namespace aircannect {
 
 static constexpr int64_t REPORT_SOURCE_EDGE_TOLERANCE_MS = 15000;
 
+struct ReportBuildCheckpointView;
+struct ReportSignalStoreNightView;
+
 struct ReportPlanRequest {
     ReportArtifactKey artifact;
     uint32_t signal_mask = 0;
@@ -42,6 +45,17 @@ public:
         const ReportPlanRequest &request,
         std::shared_ptr<const NightCatalog> catalog);
 
+    // Metadata ordinals, as in ReportSignalStoreNightView::track(). The
+    // returned plan borrows only from its retained catalog. A window in a
+    // session gap is a successful plan with no operations.
+    static ReportPlanResult published_edf(
+        const ReportSignalStoreNightView &metadata,
+        const ReportBuildCheckpointView &checkpoint,
+        std::shared_ptr<const NightCatalog> catalog,
+        NightCatalogTimeRange window,
+        const uint16_t *track_indices,
+        size_t track_count);
+
     static std::shared_ptr<const LargeByteBuffer> capture_progress(
         const ReportReadPlan &prepared,
         int64_t closed_before_ms);
@@ -50,6 +64,14 @@ public:
     static ReportPlanResult resume(
         std::shared_ptr<const ReportReadPlan> full,
         std::shared_ptr<const LargeByteBuffer> progress);
+
+private:
+    struct PublishedWindow;
+
+    static ReportPlanResult prepare(
+        const ReportPlanRequest &request,
+        std::shared_ptr<const NightCatalog> catalog,
+        const PublishedWindow *published);
 };
 
 }  // namespace aircannect

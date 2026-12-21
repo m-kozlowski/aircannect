@@ -54,6 +54,12 @@ enum ReportSignalStoreLodFlag : uint8_t {
     REPORT_SIGNAL_STORE_LOD_10S = 1u << 1,
 };
 
+inline uint32_t report_grid_phase(int64_t timestamp_ms, uint32_t interval_ms) {
+    int64_t phase = timestamp_ms % interval_ms;
+    if (phase < 0) phase += interval_ms;
+    return static_cast<uint32_t>(phase);
+}
+
 struct ReportSignalStoreTrack {
     SleepDayId sleep_day;
     SourceRevision source_revision;
@@ -77,6 +83,11 @@ struct ReportSignalStoreTrack {
     uint64_t valid_sample_count = 0;
     uint64_t expected_sample_count = 0;
     uint8_t present_blocks[REPORT_SIGNAL_STORE_BLOCK_BITMAP_BYTES] = {};
+
+    static ReportSignalStoreTrack format_for(const ReportSeriesDescriptor &series,
+                                             const EdfSignalScale *scale,
+                                             int64_t timestamp_ms);
+    bool same_format(const ReportSignalStoreTrack &other) const;
 
     bool has_level(ReportSignalStoreLevel level) const {
         switch (level) {

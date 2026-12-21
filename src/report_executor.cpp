@@ -280,7 +280,22 @@ bool ReportExecutor::poll_read() {
         return true;
     }
 
-    if (fallback_kind(operation->kind)) {
+    if (plan_->reads_published_edf()) {
+        const auto &file = *operation_context_.source_file;
+
+        // NightCatalogCapture describes the published prefix of files
+        // still being recorded. Files from the SD scan have their own mtime.
+        const bool prefix = file.last_write_ms == 0 &&
+            (plan_->night().source_flags & NIGHT_CATALOG_SOURCE_ACTIVE_CAPTURE);
+        if (completion.file_size < file.file_size ||
+            (!prefix && completion.file_size != file.file_size) ||
+            (file.last_write_ms > 0 &&
+             completion.modified != static_cast<uint64_t>(file.last_write_ms / 1000))) {
+            snprintf(storage_error_, sizeof(storage_error_), "storage_file_changed");
+            finish(ReportExecutorState::Failed, ReportExecutorError::StorageFailed);
+            return true;
+        }
+    } else if (fallback_kind(operation->kind)) {
         if (fallback_read_.snapshot_valid &&
             (completion.file_size != fallback_read_.file_size ||
              completion.modified != fallback_read_.modified)) {

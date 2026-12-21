@@ -9,6 +9,8 @@
 
 namespace aircannect {
 
+struct ReportSignalStoreNight;
+
 struct ReportBuildTrackState {
     uint64_t valid_sample_count = 0;
     int64_t first_valid_sample_ms = 0;
@@ -50,6 +52,7 @@ struct ReportBuildCheckpointView {
     const uint8_t *events = nullptr;
     size_t events_size = 0;
 
+    bool matches(const ReportSignalStoreNight &night) const;
     bool track(size_t index, ReportBuildTrackState &track) const;
 };
 

@@ -37,16 +37,10 @@ int64_t align_block_start(int64_t timestamp_ms) {
     return timestamp_ms - remainder;
 }
 
-uint32_t grid_phase(int64_t timestamp_ms, uint32_t interval_ms) {
-    int64_t phase = timestamp_ms % interval_ms;
-    if (phase < 0) phase += interval_ms;
-    return static_cast<uint32_t>(phase);
-}
-
 int64_t first_grid_sample(int64_t start_ms,
                           uint32_t interval_ms,
                           uint32_t phase_ms) {
-    const uint32_t start_phase = grid_phase(start_ms, interval_ms);
+    const uint32_t start_phase = report_grid_phase(start_ms, interval_ms);
     const uint32_t delta = phase_ms >= start_phase
         ? phase_ms - start_phase
         : interval_ms - (start_phase - phase_ms);
@@ -89,44 +83,6 @@ struct TrackWork {
     size_t last_slot = 0;
     uint32_t next_sample_index = 0;
 };
-
-float fallback_scale(ReportSignalId signal) {
-    switch (signal) {
-        case ReportSignalId::Flow:
-        case ReportSignalId::Leak: return 0.1f;
-        case ReportSignalId::IeRatio: return 1.0f;
-        case ReportSignalId::TidalVolume:
-        case ReportSignalId::FlowLimitation:
-        case ReportSignalId::InspiratoryDuration:
-        case ReportSignalId::Snore: return 0.001f;
-        default: return 0.01f;
-    }
-}
-
-ReportSignalStoreTrack track_format(const ReportSeriesDescriptor &series,
-                                    const EdfSignalScale *scale,
-                                    int64_t timestamp_ms) {
-    ReportSignalStoreTrack track;
-    const float multiplier = report_series_unit_multiplier(series);
-    track.signal = series.signal;
-    track.sample_interval_ms = series.sample_interval_ms;
-    track.grid_phase_ms = grid_phase(timestamp_ms, series.sample_interval_ms);
-    track.value_scale = scale ? scale->scale * multiplier
-                              : fallback_scale(series.signal);
-    track.value_offset = scale ? scale->offset * multiplier : 0.0f;
-    track.missing_value = scale && scale->digital_min == INT16_MIN
-        ? INT16_MAX : INT16_MIN;
-    return track;
-}
-
-bool same_track_format(const ReportSignalStoreTrack &a,
-                       const ReportSignalStoreTrack &b) {
-    return a.signal == b.signal &&
-        a.sample_interval_ms == b.sample_interval_ms &&
-        a.grid_phase_ms == b.grid_phase_ms &&
-        a.value_scale == b.value_scale && a.value_offset == b.value_offset &&
-        a.missing_value == b.missing_value;
-}
 
 auto track_format_key(const ReportSignalStoreTrack &track) {
     return std::tie(track.signal, track.sample_interval_ms, track.grid_phase_ms,
@@ -483,7 +439,7 @@ struct ReportSignalStoreBuilder::Runtime {
                 }
 
                 TrackCoverage entry;
-                entry.format = track_format(
+                entry.format = ReportSignalStoreTrack::format_for(
                     mapping.series, edf ? &mapping.layout.scale : nullptr, origin);
                 entry.session = operation.session_index;
                 entry.expected = expected_samples(
@@ -502,8 +458,7 @@ struct ReportSignalStoreBuilder::Runtime {
 
         size_t unique = 0;
         for (const auto &entry : coverage) {
-            if (unique && same_track_format(coverage[unique - 1].format,
-                                             entry.format)) {
+            if (unique && coverage[unique - 1].format.same_format(entry.format)) {
                 auto &previous = coverage[unique - 1];
                 if (previous.session == entry.session) continue;
                 if (previous.expected > UINT64_MAX - entry.expected) return false;
@@ -524,7 +479,7 @@ struct ReportSignalStoreBuilder::Runtime {
                 return track_format_key(entry.format) < track_format_key(track);
             });
         work.source_present = found != coverage.end() &&
-            same_track_format(found->format, work.track);
+            found->format.same_format(work.track);
         if (work.source_present) work.track.expected_sample_count = found->expected;
     }
 };
@@ -748,7 +703,7 @@ bool ReportSignalStoreBuilder::accept_prepared_sample(
         if (sequential) phase = previous.track.grid_phase_ms;
     }
     if (!sequential) {
-        phase = grid_phase(sample.timestamp_ms, series.sample_interval_ms);
+        phase = report_grid_phase(sample.timestamp_ms, series.sample_interval_ms);
     }
 
     TrackWork *work = nullptr;
@@ -765,11 +720,11 @@ bool ReportSignalStoreBuilder::accept_prepared_sample(
 
     std::optional<ReportSignalStoreTrack> format;
     if (!work) {
-        format = track_format(
+        format = ReportSignalStoreTrack::format_for(
             series, original ? &runtime_->scales[signal_index] : nullptr,
             sample.timestamp_ms);
         for (size_t i = 0; i < runtime_->track_count; ++i) {
-            if (same_track_format(runtime_->tracks[i].track, *format)) {
+            if (runtime_->tracks[i].track.same_format(*format)) {
                 work = &runtime_->tracks[i];
                 break;
             }

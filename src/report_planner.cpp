@@ -10,7 +10,9 @@
 #include "checked_size.h"
 #include "large_scratch_array.h"
 #include "memory_manager.h"
+#include "report_build_checkpoint.h"
 #include "report_records.h"
+#include "report_signal_store.h"
 #include "report_source_progress.h"
 #include "storage_read_port.h"
 
@@ -31,6 +33,7 @@ struct SelectedSource {
     uint16_t session_index = 0;
     uint16_t catalog_file_index = 0;
     bool complete = false;
+    bool published = false;
 };
 
 struct SourceCandidate {
@@ -233,6 +236,18 @@ bool file_data_valid(const NightCatalogSourceFile &file) {
     return complete_bytes <= file.data_size;
 }
 
+void describe_edf_source(ReportSourceProgressEntry &out,
+                         const NightCatalogSourceFile &file,
+                         const EdfReportSignalLayout &layout) {
+    out.scale = layout.scale;
+    out.samples_per_record = layout.samples_per_record;
+    out.byte_offset_in_record = layout.byte_offset_in_record;
+    out.file_start_ms = file.record_start_ms;
+    out.file_header_size = file.header_size;
+    out.file_record_size = file.record_size;
+    out.file_record_duration_ms = file.record_duration_ms;
+}
+
 void make_progress_entry(const ReportReadPlan &plan,
                          const ReportReadOperation &operation,
                          const ReportReadMapping &mapping,
@@ -254,13 +269,7 @@ void make_progress_entry(const ReportReadPlan &plan,
         const NightCatalogSourceFile *file = plan.source_file(operation);
 
         out.storage = ReportSourceProgressStorage::Edf;
-        out.scale = mapping.layout.scale;
-        out.samples_per_record = mapping.layout.samples_per_record;
-        out.byte_offset_in_record = mapping.layout.byte_offset_in_record;
-        out.file_start_ms = file->record_start_ms;
-        out.file_header_size = file->header_size;
-        out.file_record_size = file->record_size;
-        out.file_record_duration_ms = file->record_duration_ms;
+        describe_edf_source(out, *file, mapping.layout);
         return;
     }
 
@@ -680,12 +689,14 @@ bool record_window(const NightCatalogSourceFile &file,
     return true;
 }
 
-uint32_t records_per_operation(const NightCatalogSourceFile &file) {
+uint32_t records_per_operation(const NightCatalogSourceFile &file,
+                               bool published) {
     if (file.record_size == 0 ||
         file.record_size > AC_STORAGE_PREPARED_READ_MAX_BYTES) {
         return 0;
     }
-    const size_t budget = Memory::buffer_budget(
+    // Keep an interactive EDF read bounded, even on a large PSRAM board.
+    const size_t budget = published ? 24 * 1024 : Memory::buffer_budget(
         AC_STORAGE_PREPARED_READ_MAX_BYTES, 64 * 1024);
 
     return static_cast<uint32_t>(
@@ -745,8 +756,9 @@ bool fallback_record_window(const NightCatalogFallbackSection &section,
 }
 
 size_t operation_count_for_records(const NightCatalogSourceFile &file,
-                                   uint32_t record_count) {
-    const uint32_t per_operation = records_per_operation(file);
+                                   uint32_t record_count,
+                                   bool published = false) {
+    const uint32_t per_operation = records_per_operation(file, published);
     if (per_operation == 0) return SIZE_MAX;
     return (static_cast<size_t>(record_count) + per_operation - 1) /
            per_operation;
@@ -780,7 +792,8 @@ bool count_edf_numeric_operations(const NightCatalog &catalog,
         if (!record_window(file, output, first_record, end_record)) continue;
 
         const size_t operations =
-            operation_count_for_records(file, end_record - first_record);
+            operation_count_for_records(file, end_record - first_record,
+                                        selected.published);
         if (operations == SIZE_MAX || !add_count(count, operations)) {
             return false;
         }
@@ -1083,8 +1096,9 @@ bool append_record_operations(LargeScratchArray<PendingOperation> &pending,
                               uint32_t first_record,
                               uint32_t end_record,
                               const NightCatalogTimeRange &event_filter,
-                              const ReportReadMapping *mapping) {
-    const uint32_t per_operation = records_per_operation(file);
+                              const ReportReadMapping *mapping,
+                              bool published = false) {
+    const uint32_t per_operation = records_per_operation(file, published);
     if (per_operation == 0) return false;
 
     for (uint32_t record = first_record; record < end_record;) {
@@ -1157,7 +1171,8 @@ bool append_edf_numeric_operations(
                                       first_record,
                                       end_record,
                                       {},
-                                      &mapping)) {
+                                      &mapping,
+                                      selected.published)) {
             return false;
         }
     }
@@ -1468,6 +1483,7 @@ void count_final_entries(const LargeScratchArray<PendingOperation> &pending,
 }
 
 bool fill_sessions(const ReportPlanRequest &request,
+                   bool published,
                    const NightCatalog &catalog,
                    const NightCatalogRecord &night,
                    const LargeScratchArray<SelectedSource> &selected,
@@ -1508,6 +1524,13 @@ bool fill_sessions(const ReportPlanRequest &request,
             if (source.quality == ReportReadQuality::Fallback) {
                 output.fallback_signal_mask |= bit;
             }
+        }
+
+        // A replay can intentionally contain no samples in this session.
+        // Availability and acquisition decisions belong to full-night builds.
+        if (published) {
+            ++plan_session;
+            continue;
         }
 
         output.missing_signal_mask =
@@ -1789,9 +1812,182 @@ bool ReportPlanRequest::valid() const {
            (event_mask & ~REPORT_EVENT_ALL) == 0;
 }
 
+struct ReportPlanner::PublishedWindow {
+    const ReportSignalStoreNightView &metadata;
+    NightCatalogTimeRange window;
+    ReportSourceProgressReader progress;
+    LargeScratchArray<ReportSignalStoreTrack> tracks;
+
+    bool locate(const NightCatalog &catalog,
+                const NightCatalogSourceFile *files,
+                size_t file_count,
+                const ReportSourceProgressEntry &entry,
+                SelectedSource &source) const;
+    bool select(const NightCatalog &catalog,
+                const NightCatalogRecord &night,
+                LargeScratchArray<SelectedSource> &selected) const;
+};
+
+bool ReportPlanner::PublishedWindow::locate(
+    const NightCatalog &catalog,
+    const NightCatalogSourceFile *files,
+    size_t file_count,
+    const ReportSourceProgressEntry &entry,
+    SelectedSource &source) const {
+    // Only the pinned catalog supplies paths and decoder layouts.
+    // Saved paths are length-delimited and need not be NUL-terminated.
+    size_t index = 0;
+    for (; index < file_count; ++index) {
+        const auto &file = files[index];
+        if (file.path_length == entry.path_length &&
+            memcmp(catalog.path(file), entry.path, entry.path_length) == 0) break;
+    }
+    if (index == file_count) return false;
+
+    const auto &file = files[index];
+    NightCatalogTimeRange session;
+    if (!metadata.session(file.session_index, session) ||
+        entry.session_start_ms != session.start_ms ||
+        entry.mapping_start_ms < session.start_ms ||
+        entry.full_end_ms > session.end_ms) return false;
+
+    const auto quality = entry.series.primary
+        ? ReportReadQuality::Primary : ReportReadQuality::Fallback;
+    const auto *layout = find_signal_layout(catalog, file, entry.series.signal, quality);
+    if (!layout || layout->source != entry.series.source ||
+        layout->sample_interval_ms != entry.series.sample_interval_ms) return false;
+
+    ReportSourceProgressEntry current;
+    describe_edf_source(current, file, *layout);
+    if (compare_progress_layout(entry, current) != 0 ||
+        file.data_offset != entry.file_header_size ||
+        entry.mapping_start_ms < file.record_start_ms ||
+        static_cast<uint64_t>(entry.full_end_ms - file.record_start_ms) >
+            static_cast<uint64_t>(file.complete_records) * file.record_duration_ms) {
+        return false;
+    }
+
+    source.series = entry.series;
+    source.layout = *layout;
+    source.quality = quality;
+    source.session_index = file.session_index;
+    source.catalog_file_index = static_cast<uint16_t>(index);
+    source.published = true;
+    return true;
+}
+
+bool ReportPlanner::PublishedWindow::select(
+    const NightCatalog &catalog,
+    const NightCatalogRecord &night,
+    LargeScratchArray<SelectedSource> &selected) const {
+    size_t file_count = 0;
+    const auto *files = catalog.files(night, file_count);
+    if (!files || night.session_count != metadata.night.session_count) return false;
+
+    // RSP1 records the chosen source before any resume trimming. Its cursor
+    // counts samples already accumulated, not the beginning of a plot.
+    for (size_t t = 0; t < tracks.size(); ++t) {
+        const auto &track = tracks.data()[t];
+        uint8_t uncovered[REPORT_SIGNAL_STORE_BLOCK_BITMAP_BYTES];
+        memcpy(uncovered, track.present_blocks, sizeof(uncovered));
+        const size_t first = selected.size();
+        for (size_t i = 0; i < progress.count(); ++i) {
+            const auto &entry = progress.data()[i];
+            if (entry.series.signal != track.signal ||
+                entry.series.sample_interval_ms != track.sample_interval_ms) continue;
+
+            if (entry.storage != ReportSourceProgressStorage::Edf ||
+                static_cast<uint64_t>(entry.samples_per_record) * track.sample_interval_ms !=
+                    entry.file_record_duration_ms) return false;
+
+            const auto format = ReportSignalStoreTrack::format_for(
+                entry.series, &entry.scale, entry.file_start_ms);
+            if (!track.same_format(format)) continue;
+
+            // Even a gap-only request needs a complete source map. An absent
+            // mapping for a published block is not evidence of a gap.
+            const NightCatalogTimeRange mapped{entry.mapping_start_ms, entry.full_end_ms};
+            for (size_t slot = 0; slot < track.block_slot_count; ++slot) {
+                const int64_t start = track.first_block_start_ms +
+                    static_cast<int64_t>(slot) * REPORT_SIGNAL_STORE_BLOCK_MS;
+                if (start >= mapped.end_ms) break;
+                if (start + REPORT_SIGNAL_STORE_BLOCK_MS > mapped.start_ms) {
+                    uncovered[slot / 8] &= ~(1u << (slot % 8));
+                }
+            }
+
+            const auto range = night_catalog_intersection(window, mapped);
+            if (!range.valid()) continue;
+
+            for (size_t j = first; j < selected.size(); ++j) {
+                if (night_catalog_intersection(
+                        range, selected.data()[j].output_window).valid()) return false;
+            }
+
+            auto *source = selected.append();
+            if (!source || !locate(catalog, files, file_count, entry, *source)) {
+                return false;
+            }
+            source->output_window = range;
+        }
+        for (auto byte : uncovered) {
+            if (byte) return false;
+        }
+    }
+    return true;
+}
+
+ReportPlanResult ReportPlanner::published_edf(
+    const ReportSignalStoreNightView &metadata,
+    const ReportBuildCheckpointView &checkpoint,
+    std::shared_ptr<const NightCatalog> catalog,
+    NightCatalogTimeRange window,
+    const uint16_t *track_indices,
+    size_t track_count) {
+    const auto &night = metadata.night;
+    if (!window.valid() || !track_indices || !track_count ||
+        track_count > night.track_count || !night.checkpoint_slot) return {};
+
+    if (!checkpoint.matches(night)) {
+        return {ReportPlanStatus::StaleRevision, {}};
+    }
+
+    PublishedWindow published{metadata, window, {}, {}};
+    if (!published.tracks.allocate(track_count)) {
+        return {ReportPlanStatus::AllocationFailed, {}};
+    }
+
+    ReportPlanRequest request;
+    request.artifact = ReportArtifactKey::result(night.sleep_day, night.source_revision);
+    for (size_t i = 0; i < track_count; ++i) {
+        auto &track = *published.tracks.append();
+        if (!metadata.track(track_indices[i], track) || track.sample_interval_ms != 40) return {};
+        for (size_t j = 0; j < i; ++j) {
+            if (track.same_format(published.tracks.data()[j])) return {};
+        }
+        request.signal_mask |= report_signal_bit(track.signal);
+    }
+
+    if (!published.progress.open(checkpoint.progress, checkpoint.progress_size,
+                                 request.signal_mask)) {
+        const auto status = published.progress.allocation_failed()
+            ? ReportPlanStatus::AllocationFailed : ReportPlanStatus::InvalidCatalog;
+        return {status, {}};
+    }
+
+    return prepare(request, std::move(catalog), &published);
+}
+
 ReportPlanResult ReportPlanner::build(
     const ReportPlanRequest &request,
     std::shared_ptr<const NightCatalog> catalog) {
+    return prepare(request, std::move(catalog), nullptr);
+}
+
+ReportPlanResult ReportPlanner::prepare(
+    const ReportPlanRequest &request,
+    std::shared_ptr<const NightCatalog> catalog,
+    const PublishedWindow *published) {
     ReportPlanResult result;
     if (!request.valid() || !catalog) {
         result.status = ReportPlanStatus::InvalidRequest;
@@ -1829,11 +2025,15 @@ ReportPlanResult ReportPlanner::build(
     }
 
     LargeScratchArray<SelectedSource> selected;
-    if (!selected.allocate(session_count * requested_signals)) {
+    if (!selected.allocate(published ? published->progress.count()
+                                     : session_count * requested_signals)) {
         result.status = ReportPlanStatus::AllocationFailed;
         return result;
     }
-    if (!select_sources(request, *catalog, *night, selected)) {
+    const bool selected_ok = published
+        ? published->select(*catalog, *night, selected)
+        : select_sources(request, *catalog, *night, selected);
+    if (!selected_ok) {
         result.status = ReportPlanStatus::InvalidCatalog;
         return result;
     }
@@ -1893,16 +2093,18 @@ ReportPlanResult ReportPlanner::build(
 
     plan->catalog_ = std::move(catalog);
     plan->night_ = night;
+    plan->published_edf_ = published != nullptr;
     plan->key_ = request.artifact;
     plan->requested_signal_mask_ = request.signal_mask;
     plan->requested_event_mask_ = request.event_mask;
-    plan->fallback_acquisition_allowed_ =
+    plan->fallback_acquisition_allowed_ = !published &&
         (night->source_flags & (NIGHT_CATALOG_SOURCE_EDF |
                                 NIGHT_CATALOG_SOURCE_LOCAL_HISTORY |
                                 NIGHT_CATALOG_SOURCE_TIME_CONFLICT)) == 0 &&
         !night->unresolved_history;
     size_t decoder_capacity = 0;
     if (!fill_sessions(request,
+                       plan->published_edf_,
                        plan->catalog(),
                        plan->night(),
                        selected,
@@ -1939,6 +2141,8 @@ ReportPlanResult ReportPlanner::build(
 std::shared_ptr<const LargeByteBuffer> ReportPlanner::capture_progress(
     const ReportReadPlan &prepared,
     int64_t closed_before_ms) {
+    if (prepared.reads_published_edf()) return {};
+
     LargeScratchArray<ReportSourceProgressEntry> completed;
     if (!completed.allocate(prepared.source_progress_.size())) return {};
 
@@ -1956,14 +2160,15 @@ ReportPlanResult ReportPlanner::resume(
     std::shared_ptr<const ReportReadPlan> full,
     std::shared_ptr<const LargeByteBuffer> progress) {
     ReportPlanResult result;
-    if (!full) {
+    if (!full || full->reads_published_edf()) {
         result.status = ReportPlanStatus::InvalidRequest;
         return result;
     }
 
     ReportSourceProgressReader reader;
     if (progress && !reader.open(progress->data(), progress->size())) {
-        result.status = ReportPlanStatus::InvalidRequest;
+        result.status = reader.allocation_failed() ? ReportPlanStatus::AllocationFailed
+                                                   : ReportPlanStatus::InvalidRequest;
         return result;
     }
 

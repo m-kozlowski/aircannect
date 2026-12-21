@@ -180,7 +180,9 @@ bool decode_entry(const uint8_t *data,
 
 }  // namespace
 
-bool ReportSourceProgressReader::open(const uint8_t *data, size_t length) {
+bool ReportSourceProgressReader::open(const uint8_t *data, size_t length,
+                                      uint32_t signal_mask) {
+    allocation_failed_ = false;
     decltype(entries_) decoded;
     entries_.swap(decoded);
     decoded.clear();
@@ -199,20 +201,22 @@ bool ReportSourceProgressReader::open(const uint8_t *data, size_t length) {
         return false;
     }
 
-    try {
-        decoded.reserve(count);
-    } catch (const std::bad_alloc &) {
-        return false;
-    }
-
     size_t offset = PROGRESS_HEADER_BYTES;
-    for (size_t i = 0; i < count; ++i) {
-        ReportSourceProgressEntry entry;
-        size_t next = 0;
-        if (!decode_entry(data, length, offset, entry, next)) return false;
+    try {
+        if (signal_mask == UINT32_MAX) decoded.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            ReportSourceProgressEntry entry;
+            size_t next = 0;
+            if (!decode_entry(data, length, offset, entry, next)) return false;
+            offset = next;
 
-        decoded.push_back(entry);
-        offset = next;
+            if (signal_mask & report_signal_bit(entry.series.signal)) {
+                decoded.push_back(entry);
+            }
+        }
+    } catch (const std::bad_alloc &) {
+        allocation_failed_ = true;
+        return false;
     }
     if (offset != length) return false;
 

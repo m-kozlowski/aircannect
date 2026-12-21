@@ -953,11 +953,7 @@ bool ReportEngine::finish_checkpoint_load() {
 
     if (!bytes || !ReportBuildCheckpointCodec::decode(
             bytes->data(), bytes->size(), checkpoint) ||
-        !previous_metadata_.metadata ||
-        checkpoint.sleep_day != previous.sleep_day ||
-        checkpoint.generation != previous.generation ||
-        checkpoint.source_revision != previous.source_revision ||
-        checkpoint.track_count != previous.track_count) {
+        !previous_metadata_.metadata || !checkpoint.matches(previous)) {
         complete_active(OperationOutcome::failed(), ReportPlanStatus::Ready,
                         ReportExecutorError::None, "report_checkpoint_invalid");
         return true;

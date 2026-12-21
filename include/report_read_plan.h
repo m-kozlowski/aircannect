@@ -71,6 +71,8 @@ public:
     const ReportArtifactKey &key() const { return key_; }
     size_t storage_bytes() const { return storage_bytes_; }
 
+    bool reads_published_edf() const { return published_edf_; }
+
     // Prepared by ReportPlanner from the final operation list.
     size_t decoder_capacity() const { return decoder_capacity_; }
 
@@ -150,6 +152,7 @@ private:
     uint32_t unavailable_signal_mask_ = 0;
     uint32_t acquirable_signal_mask_ = 0;
     bool fallback_acquisition_allowed_ = false;
+    bool published_edf_ = false;
     uint8_t requested_event_mask_ = 0;
     uint8_t missing_event_mask_ = 0;
 

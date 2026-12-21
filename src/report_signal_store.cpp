@@ -54,7 +54,45 @@ const char *encoding_suffix(ReportSignalStoreEncoding encoding) {
     return nullptr;
 }
 
+float fallback_scale(ReportSignalId signal) {
+    switch (signal) {
+        case ReportSignalId::Flow:
+        case ReportSignalId::Leak: return 0.1f;
+        case ReportSignalId::IeRatio: return 1.0f;
+        case ReportSignalId::TidalVolume:
+        case ReportSignalId::FlowLimitation:
+        case ReportSignalId::InspiratoryDuration:
+        case ReportSignalId::Snore: return 0.001f;
+        default: return 0.01f;
+    }
+}
+
 }  // namespace
+
+ReportSignalStoreTrack ReportSignalStoreTrack::format_for(
+    const ReportSeriesDescriptor &series,
+    const EdfSignalScale *scale,
+    int64_t timestamp_ms) {
+    ReportSignalStoreTrack track;
+    const float multiplier = report_series_unit_multiplier(series);
+    track.signal = series.signal;
+    track.sample_interval_ms = series.sample_interval_ms;
+    track.grid_phase_ms = report_grid_phase(timestamp_ms, series.sample_interval_ms);
+    track.value_scale = scale ? scale->scale * multiplier
+                              : fallback_scale(series.signal);
+    track.value_offset = scale ? scale->offset * multiplier : 0.0f;
+    track.missing_value = scale && scale->digital_min == INT16_MIN
+        ? INT16_MAX : INT16_MIN;
+    return track;
+}
+
+bool ReportSignalStoreTrack::same_format(const ReportSignalStoreTrack &other) const {
+    return signal == other.signal &&
+        sample_interval_ms == other.sample_interval_ms &&
+        grid_phase_ms == other.grid_phase_ms &&
+        value_scale == other.value_scale && value_offset == other.value_offset &&
+        missing_value == other.missing_value;
+}
 
 bool ReportSignalStoreFilePayload::valid() const {
     return report_signal_store_track_valid(track);

@@ -42,7 +42,9 @@ struct ReportSourceProgressEntry {
 
 class ReportSourceProgressReader {
 public:
-    bool open(const uint8_t *data, size_t length);
+    // Validate the full checkpoint, retaining only requested signals.
+    bool open(const uint8_t *data, size_t length, uint32_t signal_mask = UINT32_MAX);
+    bool allocation_failed() const { return allocation_failed_; }
 
     size_t count() const { return entries_.size(); }
     const ReportSourceProgressEntry *data() const { return entries_.data(); }
@@ -52,6 +54,7 @@ private:
     // Decoded fields are owned here; paths borrow the immutable input buffer.
     std::vector<ReportSourceProgressEntry,
                 LargeAllocator<ReportSourceProgressEntry>> entries_;
+    bool allocation_failed_ = false;
 };
 
 std::shared_ptr<const LargeByteBuffer> encode_report_source_progress(
