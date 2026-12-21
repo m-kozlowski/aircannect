@@ -393,7 +393,8 @@ void add_signal_headers(AsyncWebServerResponse *response,
 }
 
 std::unique_ptr<AsyncWebServerResponse> summary_response(
-        std::shared_ptr<const ReportSummaryPage> page, const String &conditional) {
+        std::shared_ptr<const ReportSummaryPage> page, const String &conditional,
+        uint32_t night_ticket) {
     std::unique_ptr<AsyncWebServerResponse> response;
     if (etag_matches(conditional, page->etag)) {
         response.reset(new (std::nothrow) AsyncBasicResponse(304, "", ""));
@@ -410,6 +411,11 @@ std::unique_ptr<AsyncWebServerResponse> summary_response(
 
     if (!response) return http_json_error_response(503, "response_alloc");
     add_common_headers(response.get(), page->etag, {}, 0);
+    if (night_ticket) {
+        char value[12];
+        snprintf(value, sizeof(value), "%lu", static_cast<unsigned long>(night_ticket));
+        response->addHeader("X-Report-Night-Ticket", value);
+    }
     return response;
 }
 
@@ -684,6 +690,7 @@ struct ReportHttpController::PendingResponses {
         std::shared_ptr<HttpWindowRef> window;
         PendingKind kind = PendingKind::Events;
         ReportSummaryView view = ReportSummaryView::Night;
+        uint32_t night_ticket = 0;
         String conditional;
         std::shared_ptr<AsyncDeferredResponse::State> response;
         StorageStreamCommand command;
@@ -872,7 +879,7 @@ void ReportHttpController::poll() {
             xSemaphoreGive(pending_->mutex);
 
             if (!expired && !waiting) {
-                entry.response->publish(page ? summary_response(page, entry.conditional) :
+                entry.response->publish(page ? summary_response(page, entry.conditional, entry.night_ticket) :
                     http_json_error_response(503, timed_out ? "report_month_timeout" : "summary_alloc"));
             }
             continue;
@@ -1366,6 +1373,15 @@ void ReportHttpController::send_summary(
         send_json_error(request, 400, "bad_report_date");
         return;
     }
+    // Sample before reading the page. A completion during a deferred GET
+    // must still reach the browser as a new event.
+    uint32_t night_ticket = 0;
+    if (view == ReportSummaryView::Night) {
+        const auto night = report_task_->last_completion();
+        if (night.valid() && night.outcome.disposition == OperationDisposition::Succeeded)
+            night_ticket = night.request.ticket.id;
+    }
+
     bool awaiting_month = false;
     const auto page = report_task_->summary_page(day, view, awaiting_month);
     const String conditional = request->hasHeader("If-None-Match")
@@ -1379,11 +1395,12 @@ void ReportHttpController::send_summary(
         entry.kind = PendingKind::Summary;
         entry.sleep_day = day;
         entry.view = view;
+        entry.night_ticket = night_ticket;
         entry.conditional = conditional;
         pending_->submit(request, std::move(entry), media_revision);
         return;
     }
-    auto response = summary_response(page, conditional);
+    auto response = summary_response(page, conditional, night_ticket);
     if (response) request->send(response.release());
     else request->send(503);
 }

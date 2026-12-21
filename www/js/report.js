@@ -4783,17 +4783,15 @@
         const url = "/api/report/plot?night=" + encodeURIComponent(context.nightId) +
           "&part=window&tracks=" + indices + "&from=" + from + "&to=" + to +
           "&v=" + context.generation + "." + encodeURIComponent(context.revision);
-        let reply;
-        try {
-          reply = await AirCANnect.http.requestBody(url, {signal: context.signal});
-        } catch (error) {
-          if (!context.active() || error.name === "AbortError") throw error;
-          return false;
-        }
+        const reply = await pollReportFetch({
+          active: context.active, maxAttempts: REPORT_SIGNAL_POLL_MAX_ATTEMPTS,
+          request: () => AirCANnect.http.requestBody(url, {signal: context.signal}).catch(() => null),
+          handle: value => value?.response.status === 202 ? {waitForReport: true} : {done: true, value},
+        });
 
-        if (!context.active()) return false;
+        if (!reply || !context.active()) return false;
         const {response, body} = reply;
-        if ([202, 400, 404, 422, 503].includes(response.status)) return false;
+        if ([400, 404, 422, 503].includes(response.status)) return false;
         if (response.status !== 200) {
           const text = new TextDecoder().decode(body);
           throw i18n.failure(reportFailureMessage(text || i18n.message("report.signal_failed")));
@@ -5461,11 +5459,12 @@
       if (saved && onSaved) onSaved(saved.body);
       const response = await AirCANnect.http.request(url, conditionalRequestOptions(saved)).catch(() => null);
       if (response?.status === 202) return {preparing: true};
+      const nightTicket = Number(response?.headers.get("X-Report-Night-Ticket") || 0);
       if (response?.status === 200) {
         const body = await response.json();
         void writeReportCache([{key, value: {etag: response.headers.get("ETag"), body},
           bytes: JSON.stringify(body).length * 2}], "pages");
-        return {body};
+        return {body, nightTicket};
       }
       if (response && response.status !== 304) {
         const error = AirCANnect.http.responseError(await response.text(), response.status);
@@ -5473,7 +5472,7 @@
         if (response.status !== 503 || error !== "storage_usb") throw i18n.failure(error);
       }
       if (!saved) throw i18n.failure("report.index_unavailable");
-      return {body: saved.body, cached: response?.status !== 304};
+      return {body: saved.body, cached: response?.status !== 304, nightTicket};
     }
 
     async function loadReportTrend(id) {
@@ -5496,28 +5495,41 @@
       reportIndexNeedsNight ||= loadNight;
       const initialSnapshot = reportIndexNeedsNight && AirCANnect.snapshots.read("report");
       try {
-        const {body, cached, preparing} = await fetchReportPage(reportSelectedNightId ? "?night=" + reportSelectedNightId : "");
+        const {body, cached, preparing, nightTicket} = await fetchReportPage(
+          reportSelectedNightId ? "?night=" + reportSelectedNightId : "");
         if (request !== reportIndexRequest) return;
         if (preparing) {
           AirCANnect.ui.message("reportMsg", i18n.message("report.preparing_index"), true, true);
           scheduleReportPoll(loadNight);
           return;
         }
-        if (reportCurrentNightId && reportCurrentNightId !== body.nights[0]?.id) resetReportData();
-        reportSummary = body;
-        const id = selectedReportNight()?.id;
-        if (reportTrendEnd !== id) reportTrendByDay.clear();
-        if (document.getElementById("reportCalPop")?.classList.contains("open")) loadReportCalendar();
+
+        const night = body.nights[0];
+        const id = night?.id;
         if (initialSnapshot && !cached) {
           const latest = AirCANnect.snapshots.read("report");
-          if (latest.serial !== initialSnapshot.serial && latest.data?.oximetry_revision &&
-              latest.data.oximetry_revision !== reportSummary.oximetry_revision) {
-            return loadReportSummary(loadNight);
+          if (latest.serial === initialSnapshot.serial) {
+            // Loading a month can replay the completion already covered by this GET.
+            if (nightTicket) reportHandledNightTicket = nightTicket;
+          } else {
+            const update = latest.data;
+            const published = update?.success && update.night_ticket &&
+              update.night_ticket !== initialSnapshot.data?.night_ticket && update.night_ticket !== nightTicket;
+            const staleNight = published && (update.night !== id || night?.oximetryOnly ||
+              (night?.report_generation !== undefined && (night.report_generation !== update.generation ||
+                night.report_revision !== update.source_revision)));
+            if (staleNight || (update?.oximetry_revision && update.oximetry_revision !== body.oximetry_revision))
+              return loadReportSummary(loadNight);
           }
         }
+
+        if (reportCurrentNightId && reportCurrentNightId !== id) resetReportData();
+        reportSummary = body;
+        if (reportTrendEnd !== id) reportTrendByDay.clear();
         if (cached) AirCANnect.ui.message(
           "reportMsg", i18n.message("report.browser_copy"), true, true);
 
+        if (document.getElementById("reportCalPop")?.classList.contains("open")) loadReportCalendar();
         renderReportSummary();
         const open = reportIndexNeedsNight;
         reportIndexNeedsNight = false;
