@@ -1,4 +1,5 @@
 #include "report_http_controller.h"
+#include "report_edf_window.h"
 #include "report_oximetry_signals.h"
 #include "storage_usb.h"
 
@@ -8,6 +9,7 @@
 #include <freertos/semphr.h>
 
 #include <algorithm>
+#include <charconv>
 #include <limits.h>
 #include <memory>
 #include <new>
@@ -62,6 +64,7 @@ enum class PendingKind : uint8_t {
     Events,
     Signal,
     Oximetry,
+    Window,
 };
 
 void send_json_error(AsyncWebServerRequest *request,
@@ -158,6 +161,41 @@ bool parse_uint64_arg(AsyncWebServerRequest *request,
 
     value = parsed;
     return true;
+}
+
+bool parse_window(AsyncWebServerRequest *request, ReportEdfWindowRequest &window) {
+    uint64_t from, to;
+    if (!parse_uint64_arg(request, "from", INT64_MAX, from) ||
+        !parse_uint64_arg(request, "to", INT64_MAX, to) ||
+        !from || to <= from || to - from > REPORT_SIGNAL_STORE_BLOCK_MS ||
+        !request->hasArg("v") || !request->hasArg("tracks")) return false;
+    window.range = {static_cast<int64_t>(from), static_cast<int64_t>(to)};
+
+    const String &version = request->arg("v");
+    const char *end = version.c_str() + version.length();
+    uint32_t generation;
+    const auto parsed = std::from_chars(version.c_str(), end, generation);
+    if (parsed.ec != std::errc{} || end - parsed.ptr != 17 || *parsed.ptr != '.') return false;
+    const std::string_view revision(parsed.ptr + 1, 16);
+    if (revision.find_first_not_of("0123456789abcdef") != std::string_view::npos) return false;
+
+    const String &tracks = request->arg("tracks");
+    const char *next = tracks.c_str();
+    end = next + tracks.length();
+    while (window.track_count < ReportEdfWindowRequest::MaxTracks) {
+        uint16_t index;
+        const auto token = std::from_chars(next, end, index);
+        if (token.ec != std::errc{}) return false;
+        for (size_t i = 0; i < window.track_count; ++i) {
+            if (window.tracks[i] == index) return false;
+        }
+
+        window.tracks[window.track_count++] = index;
+        if (token.ptr == end) return true;
+        if (*token.ptr != ',') return false;
+        next = token.ptr + 1;
+    }
+    return false;
 }
 
 bool parse_level(AsyncWebServerRequest *request,
@@ -286,7 +324,7 @@ void add_common_headers(AsyncWebServerResponse *response,
                         bool vary_accept_encoding = false) {
     if (!response) return;
 
-    response->addHeader("Cache-Control", versioned
+    response->addHeader("Cache-Control", !etag ? "no-store" : versioned
         ? "private, max-age=86400, immutable" : "no-cache");
     response->addHeader("Accept-Ranges", "none");
     if (etag && etag[0]) response->addHeader("ETag", etag);
@@ -622,12 +660,53 @@ struct HttpStreamRef {
     }
 };
 
+// PendingResponses and the response filler share one consumer. Dropping
+// either before handoff must also cancel a producer still preparing data.
+struct HttpWindowRef {
+    ReportEdfWindowRequest request;
+    std::shared_ptr<ReportEdfWindow> window;
+
+    ~HttpWindowRef() {
+        if (window && !window->transfer.consumer_closed()) window->transfer.finish(false);
+    }
+
+    PreparedByteRead read(uint8_t *buffer, size_t length, size_t offset) {
+        auto &transfer = window->transfer;
+        const auto read = transfer.read(buffer, length, offset, millis());
+        if (read.state == PreparedByteReadState::Data && offset + read.bytes == window->size()) {
+            transfer.finish(true);
+        }
+        return read;
+    }
+};
+
+std::unique_ptr<AsyncWebServerResponse> window_response(
+    const std::shared_ptr<HttpWindowRef> &ref, SourceRevision revision, uint32_t generation) {
+    auto &window = *ref->window;
+    try {
+        auto response = std::make_unique<AsyncPreparedResponse>(
+            "application/octet-stream", window.size(),
+            [ref](uint8_t *buffer, size_t length, size_t offset) {
+                return ref->read(buffer, length, offset);
+            });
+        if (!response->_sourceValid()) return http_json_error_response(503, "response_alloc");
+
+        add_common_headers(response.get(), nullptr, revision, generation);
+        response->addHeader("X-Report-Window-Cache", window.cache_hit() ? "hit" : "miss");
+        window.transfer.attach(millis());
+        return response;
+    } catch (const std::bad_alloc &) {
+        return http_json_error_response(503, "response_alloc");
+    }
+}
+
 }  // namespace
 
 struct ReportHttpController::PendingResponses {
     struct Entry {
         std::shared_ptr<const ReportSignalStoreCatalog> generation_owner;
         std::shared_ptr<const ReportOximetryRecording> recording;
+        std::shared_ptr<HttpWindowRef> window;
         PendingKind kind = PendingKind::Events;
         ReportSummaryView view = ReportSummaryView::Night;
         String conditional;
@@ -661,7 +740,9 @@ struct ReportHttpController::PendingResponses {
         char level[8] = {};
         char present_blocks[REPORT_SIGNAL_STORE_MAX_BLOCKS + 1] = {};
 
-        bool used() const { return kind == PendingKind::Summary || raw_response_size != 0; }
+        bool used() const {
+            return kind == PendingKind::Summary || kind == PendingKind::Window || raw_response_size != 0;
+        }
     };
 
     StaticSemaphore_t mutex_storage = {};
@@ -755,7 +836,7 @@ void ReportHttpController::poll() {
             continue;
         }
 
-        // Moving leaves the raw response size in the slot, reserving it while poll
+        // Moving leaves the kind and raw response size in the slot, reserving it while poll
         // consults storage without holding the HTTP admission mutex.
         PendingResponses::Entry entry = std::move(slot);
         xSemaphoreGive(pending_->mutex);
@@ -888,8 +969,20 @@ void ReportHttpController::poll() {
             }
         }
 
-        if (!expired && !timed_out && !waiting &&
-            !entry.deflate_active) {
+        using WindowState = ReportEdfWindow::State;
+        WindowState window_state = WindowState::Preparing;
+        if (entry.window) {
+            auto &ref = *entry.window;
+            if (!expired && !timed_out && !ref.window) {
+                // A disconnected client may still own the producer until
+                // the next report step. Keep this GET in the existing queue.
+                const auto *metadata = entry.generation_owner->cached(entry.sleep_day);
+                const auto result = report_task_->request_edf_window(*metadata, ref.request, ref.window);
+                if (result == OperationAdmission::Rejected) window_state = WindowState::Failed;
+            }
+            if (ref.window) window_state = ref.window->state();
+            waiting = window_state == WindowState::Preparing;
+        } else if (!expired && !timed_out && !waiting && !entry.deflate_active) {
             if (!entry.stream) {
                 if (!stream_port_->request_stream(entry.command,
                                                   entry.stream,
@@ -916,8 +1009,9 @@ void ReportHttpController::poll() {
         // Admission now protects the source range. Check its version after
         // admission so a concurrent append cannot enter under an old cache key.
         const bool admitted = !expired && !timed_out && !waiting &&
-            status.state == StorageStreamState::Ready && (entry.raw_attached || entry.deflate_active);
-        bool version_changed = false;
+            (entry.window ? window_state == WindowState::Ready :
+             status.state == StorageStreamState::Ready && (entry.raw_attached || entry.deflate_active));
+        bool version_changed = window_state == WindowState::Stale;
         if (admitted && entry.kind == PendingKind::Oximetry) {
             const auto current = report_task_->catalog_json_snapshot();
             const auto &previous = *entry.recording;
@@ -931,6 +1025,7 @@ void ReportHttpController::poll() {
                 waiting = true;
             } else {
                 version_changed = current.state != ReportStoreQueryState::Ready ||
+                    (entry.window && current.outdated) ||
                     current.source_revision != entry.source_revision || current.generation != entry.generation;
             }
         }
@@ -958,6 +1053,17 @@ void ReportHttpController::poll() {
             finish_stream(ready.sidecar_stream);
             ready.response->publish(
                 http_json_error_response(503, "report_stream_timeout"));
+            return;
+        }
+        if (ready.window) {
+            if (window_state == WindowState::Unavailable) {
+                ready.response->publish(http_json_error_response(422, "report_window_unavailable"));
+            } else if (window_state != WindowState::Ready) {
+                ready.response->publish(http_json_error_response(503, "report_window_failed"));
+            } else {
+                ready.response->publish(window_response(
+                    ready.window, ready.source_revision, ready.generation));
+            }
             return;
         }
         if (status.state == StorageStreamState::Error ||
@@ -1384,7 +1490,51 @@ void ReportHttpController::send_plot(AsyncWebServerRequest *request) {
     command.verification = StorageStreamVerification::Size;
 
     const String part = request->arg("part");
-    if (part == "signal" && request->hasArg("source")) {
+    if (part == "window") {
+        ReportEdfWindowRequest window;
+        if (!parse_window(request, window)) {
+            send_json_error(request, 400, "bad_window_request");
+            return;
+        }
+
+        const auto night = report_task_->query_night(sleep_day);
+        if (!handle_query_state(request, *report_task_, sleep_day, night.state, next_generation()) ||
+            !plot_version_matches(request, night.source_revision, night.generation)) return;
+
+        const auto &published = night.view.night;
+        if (window.range.start_ms < published.day_start_ms ||
+            window.range.end_ms > published.day_end_ms) {
+            send_json_error(request, 400, "bad_window_range");
+            return;
+        }
+        bool supported = !night.outdated && published.checkpoint_slot &&
+            (published.source_flags & NIGHT_CATALOG_SOURCE_EDF);
+        for (size_t i = 0; i < window.track_count; ++i) {
+            ReportSignalStoreTrack track;
+            if (!night.view.track(window.tracks[i], track)) {
+                send_json_error(request, 400, "bad_window_track");
+                return;
+            }
+            if (track.sample_interval_ms != 40) supported = false;
+        }
+        if (!supported) {
+            send_json_error(request, 422, "report_window_unavailable");
+            return;
+        }
+
+        pending.kind = PendingKind::Window;
+        pending.source_revision = night.source_revision;
+        pending.generation = night.generation;
+        pending.generation_owner = night.generation_owner;
+        try {
+            pending.window = std::make_shared<HttpWindowRef>();
+        } catch (const std::bad_alloc &) {
+            send_json_error(request, 503, "response_alloc");
+            return;
+        }
+
+        pending.window->request = window;
+    } else if (part == "signal" && request->hasArg("source")) {
         const auto summary = report_task_->catalog_json_snapshot();
         const String source = request->arg("source"), id = request->arg("id");
         const String slice = request->arg("slice"), level = request->arg("level");
@@ -1649,7 +1799,12 @@ void ReportHttpController::PendingResponses::submit(
         return;
     }
 
-    pending.response = std::make_shared<AsyncDeferredResponse::State>();
+    try {
+        pending.response = std::make_shared<AsyncDeferredResponse::State>();
+    } catch (const std::bad_alloc &) {
+        send_json_error(request, 503, "response_alloc");
+        return;
+    }
     auto *response = new (std::nothrow) AsyncDeferredResponse(pending.response);
     if (!response) {
         send_json_error(request, 503, "response_alloc");

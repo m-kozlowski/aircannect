@@ -1815,7 +1815,7 @@ bool ReportPlanRequest::valid() const {
 struct ReportPlanner::PublishedWindow {
     const ReportSignalStoreNightView &metadata;
     NightCatalogTimeRange window;
-    ReportSourceProgressReader progress;
+    const ReportSourceProgressReader &progress;
     LargeScratchArray<ReportSignalStoreTrack> tracks;
 
     bool locate(const NightCatalog &catalog,
@@ -1937,22 +1937,46 @@ bool ReportPlanner::PublishedWindow::select(
     return true;
 }
 
+ReportPlanStatus ReportPublishedEdf::open(
+    const ReportSignalStoreMetadata &metadata,
+    const ReportBuildCheckpointView &checkpoint) {
+    *this = {};
+    const auto &night = metadata.view.night;
+    if (!metadata.metadata || !night.checkpoint_slot || !checkpoint.matches(night)) {
+        return ReportPlanStatus::StaleRevision;
+    }
+
+    uint32_t mask = 0;
+    for (size_t i = 0; i < night.track_count; ++i) {
+        ReportSignalStoreTrack track;
+        if (!metadata.view.track(i, track)) return ReportPlanStatus::InvalidCatalog;
+        if (track.sample_interval_ms == 40) mask |= report_signal_bit(track.signal);
+    }
+    if (!mask || !checkpoint.progress_size) return ReportPlanStatus::InvalidCatalog;
+
+    bytes_ = LargeByteBuffer::copy_and_freeze(checkpoint.progress, checkpoint.progress_size);
+    if (!bytes_) return ReportPlanStatus::AllocationFailed;
+    if (!progress_.open(bytes_->data(), bytes_->size(), mask)) {
+        return progress_.allocation_failed()
+            ? ReportPlanStatus::AllocationFailed : ReportPlanStatus::InvalidCatalog;
+    }
+
+    metadata_ = metadata;
+    return ReportPlanStatus::Ready;
+}
+
 ReportPlanResult ReportPlanner::published_edf(
-    const ReportSignalStoreNightView &metadata,
-    const ReportBuildCheckpointView &checkpoint,
+    const ReportPublishedEdf &publication,
     std::shared_ptr<const NightCatalog> catalog,
     NightCatalogTimeRange window,
     const uint16_t *track_indices,
     size_t track_count) {
+    const auto &metadata = publication.metadata_.view;
     const auto &night = metadata.night;
     if (!window.valid() || !track_indices || !track_count ||
-        track_count > night.track_count || !night.checkpoint_slot) return {};
+        track_count > night.track_count || !publication.metadata_.metadata) return {};
 
-    if (!checkpoint.matches(night)) {
-        return {ReportPlanStatus::StaleRevision, {}};
-    }
-
-    PublishedWindow published{metadata, window, {}, {}};
+    PublishedWindow published{metadata, window, publication.progress_, {}};
     if (!published.tracks.allocate(track_count)) {
         return {ReportPlanStatus::AllocationFailed, {}};
     }
@@ -1966,13 +1990,6 @@ ReportPlanResult ReportPlanner::published_edf(
             if (track.same_format(published.tracks.data()[j])) return {};
         }
         request.signal_mask |= report_signal_bit(track.signal);
-    }
-
-    if (!published.progress.open(checkpoint.progress, checkpoint.progress_size,
-                                 request.signal_mask)) {
-        const auto status = published.progress.allocation_failed()
-            ? ReportPlanStatus::AllocationFailed : ReportPlanStatus::InvalidCatalog;
-        return {status, {}};
     }
 
     return prepare(request, std::move(catalog), &published);

@@ -200,6 +200,9 @@ enum class ReportStoreQueryState : uint8_t {
     Ready,
 };
 
+struct ReportEdfWindowRequest;
+class ReportEdfWindow;
+
 struct ReportNightQuery {
     std::shared_ptr<const ReportSignalStoreCatalog> generation_owner;
     ReportStoreQueryState state = ReportStoreQueryState::Unavailable;
@@ -353,6 +356,9 @@ public:
     ReportMemoryUsage memory_usage() const;
 
     ReportNightQuery query_night(SleepDayId sleep_day) const;
+    OperationAdmission request_edf_window(const ReportSignalStoreMetadata &metadata,
+                                          const ReportEdfWindowRequest &request,
+                                          std::shared_ptr<ReportEdfWindow> &out);
     ReportSignalRangeQuery query_signal(
         SleepDayId sleep_day,
         size_t metadata_track_index,

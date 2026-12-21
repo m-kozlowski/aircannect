@@ -17,6 +17,7 @@
 #include "night_catalog_capture.h"
 #include "night_catalog_page_storage.h"
 #include "report_catalog_changes.h"
+#include "report_edf_window.h"
 #include "report_fallback_artifact.h"
 #include "report_generation_cleanup.h"
 #include "storage_space_policy.h"
@@ -144,9 +145,10 @@ struct ReportPublishedState {
         return catalog ? report_period_revision(key, *catalog, store_catalog.get(), layout_issues.get()) : 0;
     }
 
-    const NightCatalog *month_for(SleepDayId day) const {
+    std::shared_ptr<const NightCatalog> month_for(SleepDayId day) const {
+        if (!indexed_days) return catalog;
         for (const auto &month : months) {
-            if (month && month->find(day)) return month.get();
+            if (month && month->find(day)) return month;
         }
         return nullptr;
     }
@@ -1671,8 +1673,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         if (!sleep_day.valid() || !lock(timeout_ms)) return false;
 
         const auto state = published_state();
-        const auto *month = state && state->indexed_days ? state->month_for(sleep_day)
-            : state ? state->catalog.get() : nullptr;
+        const auto month = state ? state->month_for(sleep_day) : nullptr;
         const NightCatalogRecord *night = month ? month->find(sleep_day) : nullptr;
         const auto &entries = intent == ReportRequestIntent::LoadMetadata
             ? metadata_failures : failures;
@@ -3591,6 +3592,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
 #pragma GCC diagnostic pop
 
             engine.clear();
+            edf_window.forget_media();
             period_service.cancel();
             oximetry_archive.reset();
             oximetry_clock_catalog_ready = false;
@@ -3706,6 +3708,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
 
     ReportArtifactRequest build_slots[AC_REPORT_TASK_BUILD_CAPACITY] = {};
     ReportEngine engine;
+    ReportEdfWindowService edf_window;
     ReportSummaryAcquisition summary_acquisition;
     ReportSpoolAvailabilityProbe spool_availability_probe;
     NightCatalogRefreshService catalog_refresh;
@@ -4406,6 +4409,27 @@ ReportMemoryUsage ReportTask::memory_usage() const {
     return out;
 }
 
+OperationAdmission ReportTask::request_edf_window(
+    const ReportSignalStoreMetadata &metadata,
+    const ReportEdfWindowRequest &request,
+    std::shared_ptr<ReportEdfWindow> &out) {
+    if (!runtime_ || !runtime_->initialized || !storage_available()) return OperationAdmission::Rejected;
+    if (runtime_->edf_window.busy()) return OperationAdmission::Busy;
+
+    const auto state = runtime_->published_state();
+    const auto day = metadata.view.night.sleep_day;
+    auto page = state ? state->month_for(day) : nullptr;
+
+    if (!runtime_->lock(0)) return OperationAdmission::Busy;
+    const auto admission = runtime_->storage_suspend_requested.load()
+        ? OperationAdmission::Rejected
+        : runtime_->edf_window.submit(metadata, std::move(page), request, out);
+    runtime_->unlock();
+
+    if (admission == OperationAdmission::Accepted) runtime_->notify_task();
+    return admission;
+}
+
 ReportNightQuery ReportTask::query_night(SleepDayId sleep_day) const {
     ReportNightQuery out;
     out.sleep_day = sleep_day;
@@ -4424,7 +4448,7 @@ ReportNightQuery ReportTask::query_night(SleepDayId sleep_day) const {
         return out;
     }
 
-    const auto *month = state->indexed_days ? state->month_for(sleep_day) : state->catalog.get();
+    const auto month = state->month_for(sleep_day);
     const NightCatalogRecord *source = month ? month->find(sleep_day) : nullptr;
     if (!source) {
         if (state->indexed_days && state->indexed_days->contains(sleep_day)) {
@@ -4607,18 +4631,21 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
         runtime.schedule_reconcile(now_ms, false);
     }
 
+    const bool window_worked = runtime.edf_window.busy() &&
+        runtime.edf_window.poll(*runtime.catalog_reads, now_ms);
+
     if (!wake_inputs_.load() && !runtime.pending_inputs &&
         !(runtime.reconcile_pending && !runtime.rebuild_started && deadline_due(now_ms, runtime.reconcile_due_ms))) {
         const auto owner = runtime.continuation;
         if (owner == Runtime::Continuation::None && runtime.settled) {
             const auto space = runtime.storage_status->space_snapshot();
-            if (space.known && space.free_bytes >= StorageSpacePolicy::ReclaimTarget) return false;
+            if (space.known && space.free_bytes >= StorageSpacePolicy::ReclaimTarget) return window_worked;
         }
 
         if (owner != Runtime::Continuation::None &&
             now_ms - runtime.last_full_ms < AC_REPORT_TASK_FULL_PASS_MS) {
             if (runtime.waiting_owner == owner && runtime.waiting_ticket.valid() &&
-                storage_revision_.load() == runtime.waiting_revision) return false;
+                storage_revision_.load() == runtime.waiting_revision) return window_worked;
 
             bool progress = false;
             const bool needs_full = runtime.poll_engine(now_ms, record_budget, progress) ||
@@ -4629,7 +4656,7 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
                 runtime.observe_engine(now_ms);
                 runtime.status_pending = true;
             }
-            return progress || needs_full;
+            return progress || needs_full || window_worked;
         }
     }
 
@@ -4639,7 +4666,7 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
     runtime.settled = false;
 
     runtime.continuation = Runtime::Continuation::None;
-    bool worked = runtime.apply_pending_refresh_inputs(now_ms);
+    bool worked = runtime.apply_pending_refresh_inputs(now_ms) || window_worked;
     worked = runtime.apply_pending_source_changes(now_ms) || worked;
     if (!runtime.reconcile_deadline_initialized) {
         runtime.reconcile_pending = true;
@@ -5811,6 +5838,7 @@ void ReportTask::run() {
                 }
             }
 
+            if (runtime_->edf_window.busy()) wait = std::min(wait, AC_REPORT_TASK_WAIT_TICK_MS);
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait));
         }
 

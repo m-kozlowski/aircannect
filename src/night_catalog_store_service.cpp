@@ -229,7 +229,7 @@ NightCatalogStoreService::~NightCatalogStoreService() {
     LargeObject::destroy(runtime_);
 }
 
-void NightCatalogStoreService::begin(StorageReadPort &read_port) {
+bool NightCatalogStoreService::begin(StorageReadPort &read_port) {
     cancel();
     pages_ = nullptr;
     materialized_.reset();
@@ -240,6 +240,7 @@ void NightCatalogStoreService::begin(StorageReadPort &read_port) {
     range_write_port_ = nullptr;
     write_port_ = nullptr;
     if (!runtime_ || runtime_->delete_id == 0) delete_port_ = nullptr;
+    return runtime_ != nullptr;
 }
 
 void NightCatalogStoreService::begin(

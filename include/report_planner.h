@@ -5,13 +5,13 @@
 
 #include "large_byte_buffer.h"
 #include "report_read_plan.h"
+#include "report_signal_store.h"
 
 namespace aircannect {
 
 static constexpr int64_t REPORT_SOURCE_EDGE_TOLERANCE_MS = 15000;
 
 struct ReportBuildCheckpointView;
-struct ReportSignalStoreNightView;
 
 struct ReportPlanRequest {
     ReportArtifactKey artifact;
@@ -39,6 +39,21 @@ struct ReportPlanResult {
     }
 };
 
+// A published plot needs only the progress section of its checkpoint.
+// Keep the backing bytes with the decoded entries that borrow their paths.
+class ReportPublishedEdf {
+public:
+    ReportPlanStatus open(const ReportSignalStoreMetadata &metadata,
+                          const ReportBuildCheckpointView &checkpoint);
+    const ReportSignalStoreMetadata &metadata() const { return metadata_; }
+
+private:
+    friend class ReportPlanner;
+    ReportSignalStoreMetadata metadata_;
+    std::shared_ptr<const LargeByteBuffer> bytes_;
+    ReportSourceProgressReader progress_;
+};
+
 class ReportPlanner {
 public:
     static ReportPlanResult build(
@@ -49,8 +64,7 @@ public:
     // returned plan borrows only from its retained catalog. A window in a
     // session gap is a successful plan with no operations.
     static ReportPlanResult published_edf(
-        const ReportSignalStoreNightView &metadata,
-        const ReportBuildCheckpointView &checkpoint,
+        const ReportPublishedEdf &publication,
         std::shared_ptr<const NightCatalog> catalog,
         NightCatalogTimeRange window,
         const uint16_t *track_indices,

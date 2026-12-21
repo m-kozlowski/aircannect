@@ -81,7 +81,7 @@ public:
     NightCatalogStoreService &operator=(
         const NightCatalogStoreService &) = delete;
 
-    void begin(StorageReadPort &read_port);
+    bool begin(StorageReadPort &read_port);
     void begin(StorageReadPort &read_port,
                StorageRangeWritePort &range_write_port,
                StorageAtomicWritePort &write_port,

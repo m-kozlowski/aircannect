@@ -4059,7 +4059,7 @@
         ua_count: view.getUint32(204, true),
         arousal_count: view.getUint32(208, true),
         csr_count: view.getUint32(212, true),
-        store: {tracks, tracksByName},
+        store: {tracks, tracksByName, edfWindow: !!(sourceFlags & 1) && !!view.getUint8(70)},
       };
       metrics.forEach(([field, index, value]) => {
         if (!(metricValid & (1 << index))) return;
@@ -4473,7 +4473,7 @@
                                     rawBucketState = null) {
       const view = new DataView(buffer, byteOffset, blockBytes);
       const points = [];
-      const cells = SIGNAL_STORE_BLOCK_MS / level.interval;
+      const cells = blockBytes / (level.name === "raw" ? 2 : 4);
       const firstSample = level.name === "raw"
         ? signalStoreFirstSample(track, blockStart) : blockStart;
       const firstCell = Math.max(0, level.name === "raw"
@@ -4495,9 +4495,7 @@
         const minimum = view.getInt16(offset, true);
         const maximum = level.name === "raw"
           ? minimum : view.getInt16(offset + 2, true);
-        if (minimum === track.missingValue ||
-            maximum === track.missingValue ||
-            t >= blockStart + SIGNAL_STORE_BLOCK_MS) {
+        if (minimum === track.missingValue || maximum === track.missingValue) {
           if (rawBucket) {
             markSignalStoreRawGap(rawBucket, t);
           } else if (haveValue) {
@@ -4634,7 +4632,7 @@
     }
 
     async function ensureSignalStoreTrackBlocks(track, level, from, to,
-                                                context) {
+                                                context, cacheOnly = false) {
       if (!context.active()) return;
 
       const absent = [];
@@ -4677,6 +4675,7 @@
         if (missing) runs.push(tile);
       }
 
+      if (cacheOnly) return !runs.length;
       if (runs.length && context.offline) {
         throw i18n.failure("report.range_not_saved");
       }
@@ -4714,11 +4713,118 @@
       return to > from ? {from, to, trackEnd, level:signalStoreLevel(track, hi - lo, from, to)} : null;
     }
 
+    function decodeSignalStoreWindow(body, batch, from, to) {
+      if (!signalStoreMagic(new Uint8Array(body), "ACEWIN01")) return false;
+      const view = new DataView(body);
+      for (let pos = 8; pos < body.byteLength;) {
+        if (body.byteLength - pos < 12) return false;
+        const index = view.getUint32(pos, true);
+        const start = from + view.getUint32(pos + 4, true);
+        const count = view.getUint32(pos + 8, true);
+        pos += 12;
+
+        const entry = batch.find(item => item.track.metadataIndex === index);
+        if (!entry || !count || start < entry.next || pos + count * 2 > body.byteLength) return false;
+        const interval = entry.track.interval;
+        const cell = (start - entry.first) / interval;
+        if (!Number.isInteger(cell) || start + (count - 1) * interval >= to) return false;
+
+        new Uint8Array(entry.buffer, cell * 2, count * 2).set(new Uint8Array(body, pos, count * 2));
+        entry.next = start + count * interval;
+        pos += count * 2;
+      }
+      return true;
+    }
+
+    async function fetchSignalStoreWindow(batch, lo, hi, context) {
+      const indices = batch.map(item => item.track.metadataIndex).join(",");
+      for (let from = lo; from < hi; from += SIGNAL_STORE_BLOCK_MS) {
+        const to = Math.min(hi, from + SIGNAL_STORE_BLOCK_MS);
+        const url = "/api/report/plot?night=" + encodeURIComponent(context.nightId) +
+          "&part=window&tracks=" + indices + "&from=" + from + "&to=" + to +
+          "&v=" + context.generation + "." + encodeURIComponent(context.revision);
+        let reply;
+        try {
+          reply = await AirCANnect.http.requestBody(url, {signal: context.signal});
+        } catch (error) {
+          if (!context.active() || error.name === "AbortError") throw error;
+          return false;
+        }
+
+        if (!context.active()) return false;
+        const {response, body} = reply;
+        if ([202, 400, 404, 422, 503].includes(response.status)) return false;
+        if (response.status !== 200) {
+          const text = new TextDecoder().decode(body);
+          throw i18n.failure(reportFailureMessage(text || i18n.message("report.signal_failed")));
+        }
+        if (reportArtifactRevision(response) !== context.revision ||
+            Number(response.headers.get("X-Report-Generation")) !== context.generation) {
+          throw i18n.failure("report.signal_identity");
+        }
+        if (!decodeSignalStoreWindow(body, batch, from, to)) return false;
+      }
+      return true;
+    }
+
+    async function loadSignalStoreWindows(context) {
+      const {lo, hi, tracks} = context.edfWindow;
+      const result = new Map();
+      const entries = [];
+      for (const track of tracks) {
+        const window = signalTrackWindow(track, lo, hi);
+        if (!window || window.level.name !== "raw") continue;
+        const {level, from, to} = window;
+        if (await ensureSignalStoreTrackBlocks(track, level, from, to, context, true)) continue;
+        if (!context.active()) return result;
+
+        const first = signalStoreFirstSample(track, lo);
+        const count = Math.ceil((hi - first) / track.interval);
+        const key = ["window", context.nightId, context.generation, context.revision,
+          track.metadataIndex, lo, hi].join(":");
+        entries.push({track, first, next: first, count, key});
+      }
+
+      // Only a complete viewport can be reused. It never counts as a full RAW block.
+      const saved = await readReportCache(entries.map(item => item.key));
+      const pending = [];
+      for (const entry of entries) {
+        const buffer = saved.get(entry.key);
+        if (buffer instanceof ArrayBuffer && buffer.byteLength === entry.count * 2) {
+          result.set(entry.track, buffer);
+        } else if (!context.offline) {
+          entry.buffer = new Int16Array(entry.count).fill(entry.track.missingValue).buffer;
+          pending.push(entry);
+        }
+      }
+
+      for (let i = 0; i < pending.length && context.active(); i += 3) {
+        const batch = pending.slice(i, i + 3);
+        if (!await fetchSignalStoreWindow(batch, lo, hi, context)) continue;
+        batch.forEach(item => result.set(item.track, item.buffer));
+        void writeReportCache(batch.map(({key, buffer}) => ({key, value: buffer, bytes: buffer.byteLength})));
+      }
+      return result;
+    }
+
     async function loadSignalStoreTrack(track, lo, hi, context) {
       if (track.file) return loadSourceTrack(track,lo,hi,context);
       const window = signalTrackWindow(track, lo, hi);
       if (!window) return [];
       const {from, to, trackEnd, level} = window;
+      const detail = context.edfWindow;
+      const windowed = level.name === "raw" && detail?.tracks.has(track);
+      if (windowed) {
+        if (detail.hi <= detail.lo) return [];
+        detail.promise ||= loadSignalStoreWindows(context);
+        const buffer = (await detail.promise).get(track);
+        if (!context.active()) return [];
+        if (buffer) {
+          return decodeSignalStoreBlock(buffer, 0, track, level, detail.lo, buffer.byteLength,
+            lo, hi, signalStoreRawDisplayInterval(track, hi - lo));
+        }
+      }
+
       await ensureSignalStoreTrackBlocks(track, level, from, to, context);
       if (!context.active()) return [];
 
@@ -4750,7 +4856,7 @@
       }
       if (rawBucketState) flushSignalStoreRawBucket(rawBucketState);
 
-      if (context.prefetchJobs && !context.offline) {
+      if (context.prefetchJobs && !context.offline && !windowed) {
         const margin = SIGNAL_STORE_PREFETCH_BLOCKS * SIGNAL_STORE_BLOCK_MS;
         const ranges = [
           {from: Math.max(track.firstBlock, from - margin), to: from},
@@ -5084,6 +5190,20 @@
             .filter((key) => !entry.loadedCharts.has(key));
           entry.requestedCharts.clear();
           if (!keys.length) break;
+
+          if (context.store?.edfWindow && entry.to - entry.from <= SIGNAL_STORE_RAW_CURVE_MAX_SPAN_MS) {
+            const tracks = new Set(keys
+              .flatMap(key => signalStoreChartParts(reportChartDefinition(key)))
+              .flatMap(name => reportSignalTracks(name, context.store))
+              .filter(track => !track.file && track.interval === 40));
+
+            // Panning can produce fractional milliseconds, and Oxi can extend past the EDF day.
+            context.edfWindow = {
+              lo: Math.max(reportResult.day_start, Math.ceil(entry.from)),
+              hi: Math.min(reportResult.day_end, Math.ceil(entry.to)),
+              tracks,
+            };
+          }
 
           await runReportFetchJobs(keys.map((key) => async () => {
             const definition = reportChartDefinition(key);
