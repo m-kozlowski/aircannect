@@ -54,6 +54,21 @@ enum ReportSignalStoreLodFlag : uint8_t {
     REPORT_SIGNAL_STORE_LOD_10S = 1u << 1,
 };
 
+enum class ReportSampleStorage : uint8_t {
+    Raw = 0,
+    RawWithPresence = 1,
+};
+
+struct ReportSamplePresence {
+    static constexpr size_t IndexBytes = REPORT_SIGNAL_STORE_MAX_BLOCKS * 2;
+    static constexpr size_t Cells = REPORT_SIGNAL_STORE_BLOCK_MS / 40;
+    static constexpr size_t PageBytes = (Cells + 7) / 8;
+    static constexpr uint8_t LastMask = 0xff >> (PageBytes * 8 - Cells);
+    static constexpr size_t MaxPages = 2 * REPORT_SIGNAL_STORE_MAX_BLOCKS;
+
+    uint8_t bytes[IndexBytes] = {};
+};
+
 inline uint32_t report_grid_phase(int64_t timestamp_ms, uint32_t interval_ms) {
     int64_t phase = timestamp_ms % interval_ms;
     if (phase < 0) phase += interval_ms;
@@ -68,6 +83,8 @@ struct ReportSignalStoreTrack {
         ReportSignalStoreEncoding::Signed16;
     ReportSignalStoreUnit unit = ReportSignalStoreUnit::None;
     uint8_t lod_mask = 0;
+    ReportSampleStorage storage = ReportSampleStorage::Raw;
+    uint8_t lod_bank = 0;
     uint16_t track_index = 0;
     uint16_t block_slot_count = 0;
     uint16_t present_block_count = 0;
@@ -83,11 +100,15 @@ struct ReportSignalStoreTrack {
     uint64_t valid_sample_count = 0;
     uint64_t expected_sample_count = 0;
     uint8_t present_blocks[REPORT_SIGNAL_STORE_BLOCK_BITMAP_BYTES] = {};
+    // Borrowed from the metadata or builder. Page zero means full for a
+    // present block and absent otherwise.
+    const uint8_t *presence = nullptr;
 
     static ReportSignalStoreTrack format_for(const ReportSeriesDescriptor &series,
                                              const EdfSignalScale *scale,
                                              int64_t timestamp_ms);
     bool same_format(const ReportSignalStoreTrack &other) const;
+    uint16_t presence_page(size_t slot) const;
 
     bool has_level(ReportSignalStoreLevel level) const {
         switch (level) {
@@ -225,6 +246,8 @@ struct ReportSignalStoreNightView {
     ReportSignalStoreNight night;
     const uint8_t *session_records = nullptr;
     const uint8_t *track_records = nullptr;
+    // The index offsets are absolute. Older versions reserve these fields.
+    const uint8_t *presence_base = nullptr;
 
     bool session(size_t index, NightCatalogTimeRange &range) const;
     bool track(size_t index, ReportSignalStoreTrack &track) const;
@@ -285,7 +308,7 @@ public:
         const ReportSignalStoreMetadata &saved, SleepDayId day,
         SourceRevision revision, uint32_t generation);
     static constexpr size_t MaxBytes = 64 * 1024;
-    static constexpr uint16_t Version = 6;
+    static constexpr uint16_t Version = 7;
     static constexpr size_t ExtraStatisticsOffset = 520;
     static constexpr size_t LeakDurationOffset = ExtraStatisticsOffset +
         (ReportCalculatedMetrics::Count - 8) * 24;
@@ -380,6 +403,9 @@ bool report_signal_store_signal_path(const ReportSignalStoreTrack &track,
                                      ReportSignalStoreLevel level,
                                      char *out,
                                      size_t out_size);
+bool report_signal_store_presence_path(const ReportSignalStoreTrack &track,
+                                       char *out,
+                                       size_t out_size);
 bool report_signal_store_events_path(SleepDayId sleep_day,
                                      uint32_t generation,
                                      char *out,

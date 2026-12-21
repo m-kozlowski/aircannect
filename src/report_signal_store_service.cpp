@@ -1,11 +1,13 @@
 #include "report_signal_store_service.h"
 
 #include <algorithm>
+#include <cstring>
 #include <utility>
 
 #include "little_endian.h"
 #include "large_object.h"
 #include "report_build_checkpoint.h"
+#include "report_lod_copy.h"
 #include "report_night_histogram.h"
 #include "report_session_statistics.h"
 #include "string_util.h"
@@ -36,7 +38,10 @@ struct ReportSignalStoreService::Preservation {
     size_t side = 0;
     ReportSignalStoreTrack tracks[2];
     ReportSignalStorePlaneRange ranges[2];
-    uint8_t present[ReadBytes / sizeof(int16_t) / 8] = {};
+    bool append = false;
+    bool lost_sample = false;
+    size_t saved_cells = 0;
+    uint8_t present[ReportSamplePresence::PageBytes] = {};
 };
 
 bool ReportSignalStoreStatus::active() const {
@@ -83,7 +88,8 @@ OperationAdmission ReportSignalStoreService::start_block(
     bool existing_file,
     uint32_t operation_generation,
     StorageAtomicWriteLane lane,
-    bool finalize_header) {
+    bool finalize_header,
+    ReportTrackPublication *publication) {
     if (phase_ != Phase::Idle) return OperationAdmission::Busy;
 
     if (existing_block && (!read_port_ || !existing_file)) {
@@ -95,7 +101,7 @@ OperationAdmission ReportSignalStoreService::start_block(
     const std::shared_ptr<LargeByteBuffer> raw_blocks[] = {raw};
     const OperationAdmission admission = start_blocks(
         track, slot, raw_blocks, 1, existing_file, operation_generation,
-        lane, finalize_header);
+        lane, finalize_header, publication);
     if (admission != OperationAdmission::Accepted) return admission;
 
     raw_ = reinterpret_cast<int16_t *>(raw->data());
@@ -111,10 +117,12 @@ OperationAdmission ReportSignalStoreService::start_blocks(
     bool existing_file,
     uint32_t operation_generation,
     StorageAtomicWriteLane lane,
-    bool finalize_header) {
+    bool finalize_header,
+    ReportTrackPublication *publication) {
     if (phase_ != Phase::Idle) return OperationAdmission::Busy;
 
     if (!range_write_port_ || !raw_blocks || block_count == 0 ||
+        (track.storage == ReportSampleStorage::RawWithPresence) != (publication != nullptr) ||
         block_count > MaxWriteBatchBlocks ||
         (lane != StorageAtomicWriteLane::Foreground &&
          lane != StorageAtomicWriteLane::Maintenance) ||
@@ -169,7 +177,8 @@ OperationAdmission ReportSignalStoreService::start_blocks(
     status_.state = ReportSignalStoreState::WritingBlock;
     status_.sleep_day = track.sleep_day;
     status_.signal_count = 1;
-    phase_ = write_header_ ? Phase::EncodeHeader : Phase::EncodeBlock;
+    publication_ = publication;
+    prepare_planes();
     return OperationAdmission::Accepted;
 }
 
@@ -187,8 +196,15 @@ OperationAdmission ReportSignalStoreService::start(
         return OperationAdmission::Rejected;
     }
 
-    if (previous.metadata && protected_signals) {
-        if (!read_port_ || previous.view.night.generation == bundle->generation) {
+    const bool append = previous.view.night.generation == bundle->generation;
+    bool protect = protected_signals != 0;
+    for (size_t i = 0; !protect && i < previous.view.night.track_count; ++i) {
+        ReportSignalStoreTrack old;
+        previous.view.track(i, old);
+        protect = append ? old.presence != nullptr : old.sample_interval_ms == 40;
+    }
+    if (previous.metadata && protect) {
+        if (!read_port_ || (append && protected_signals)) {
             copy_cstr(status_.error, sizeof(status_.error),
                       "report_preservation_generation_invalid");
             return OperationAdmission::Rejected;
@@ -201,6 +217,7 @@ OperationAdmission ReportSignalStoreService::start(
             return OperationAdmission::Rejected;
         }
         preservation_->previous = previous;
+        preservation_->append = append;
         preservation_->signals = protected_signals;
     }
 
@@ -247,17 +264,20 @@ OperationAdmission ReportSignalStoreService::start_metadata(
 
 bool ReportSignalStoreService::submit_read() {
     char path[AC_STORAGE_PATH_MAX] = {};
+    const uint16_t page = presence_bytes_ ? 0 : track_.presence_page(slot_);
+    const bool have_path = page
+        ? report_signal_store_presence_path(track_, path, sizeof(path))
+        : report_signal_store_signal_path(track_, ReportSignalStoreLevel::Raw, path, sizeof(path));
 
-    if (!report_signal_store_signal_path(
-            track_, ReportSignalStoreLevel::Raw, path, sizeof(path))) {
+    if (!have_path) {
         fail("report_signal_store_block_path_invalid");
         return true;
     }
 
     StorageReadCommand command;
     command.path = path;
-    command.offset = range_.offset;
-    command.length = range_.length;
+    command.offset = page ? (page - 1) * ReportSamplePresence::PageBytes : range_.offset;
+    command.length = page ? ReportSamplePresence::PageBytes : range_.length;
     command.generation = operation_generation_;
     command.lane = lane_ == StorageAtomicWriteLane::Foreground
         ? StorageReadLane::Foreground : StorageReadLane::Maintenance;
@@ -280,9 +300,11 @@ bool ReportSignalStoreService::finish_read() {
 
     read_ticket_ = {};
     prepared_ = completion.prepared;
+    const size_t expected = !presence_bytes_ && track_.presence_page(slot_)
+        ? ReportSamplePresence::PageBytes : range_.length;
 
     if (completion.outcome.disposition != OperationDisposition::Succeeded ||
-        !prepared_.valid() || prepared_.length != range_.length) {
+        !prepared_.valid() || prepared_.length != expected) {
         fail(completion.error[0] ? completion.error
                                  : "report_signal_store_read_failed");
         return true;
@@ -293,6 +315,28 @@ bool ReportSignalStoreService::finish_read() {
 }
 
 bool ReportSignalStoreService::merge_read() {
+    // A failed append can leave extra words in RAW. Only merge cells in
+    // the committed page, or in this build's last successful flush.
+    if (!presence_bytes_ && track_.presence_page(slot_)) {
+        const auto page = read_port_->view_prepared(prepared_);
+        if (page.state == PreparedByteReadState::Retry) return false;
+        if (!page.valid() || page.length != ReportSamplePresence::PageBytes) {
+            fail("report_presence_read_incomplete");
+            return true;
+        }
+
+        presence_bytes_ = LargeByteBuffer::allocate_shared(page.length);
+        if (!presence_bytes_) {
+            fail("report_presence_allocation_failed");
+            return true;
+        }
+        memcpy(presence_bytes_->data(), page.data, page.length);
+        read_port_->release_prepared(prepared_);
+        prepared_ = {};
+        phase_ = Phase::SubmitRead;
+        return true;
+    }
+
     uint8_t bytes[512];
     const size_t wanted = std::min(sizeof(bytes), range_.length - read_offset_);
     const PreparedByteRead read = read_port_->read_prepared(
@@ -310,11 +354,14 @@ bool ReportSignalStoreService::merge_read() {
         const size_t position = read_offset_ + i;
         if (position % sizeof(int16_t) == 0) {
             read_low_byte_ = bytes[i];
-        } else if (raw_[position / sizeof(int16_t)] ==
-                   track_.missing_value) {
+        } else {
+            const size_t index = position / sizeof(int16_t);
+            if (raw_[index] != track_.missing_value) continue;
+            if (presence_bytes_ && !(presence_bytes_->data()[index / 8] & (1u << (index % 8)))) {
+                continue;
+            }
             const uint8_t cell[] = {read_low_byte_, bytes[i]};
-            raw_[position / sizeof(int16_t)] =
-                static_cast<int16_t>(LittleEndian::get_le16(cell));
+            raw_[index] = static_cast<int16_t>(LittleEndian::get_le16(cell));
         }
     }
 
@@ -322,8 +369,82 @@ bool ReportSignalStoreService::merge_read() {
     if (read_offset_ == range_.length) {
         read_port_->release_prepared(prepared_);
         prepared_ = {};
+        presence_bytes_.reset();
+        prepare_planes();
+    }
+    return true;
+}
+
+uint16_t ReportTrackPublication::allocate_page(size_t slot) const {
+    // Reserve both the published pages and this build's staged pages.
+    // Reuse a dirty page on the next flush, even under a small RAM budget.
+    uint8_t used[ReportSamplePresence::MaxPages / 8] = {};
+    for (size_t i = 0; i < REPORT_SIGNAL_STORE_MAX_BLOCKS; ++i) {
+        const auto old = published.presence_page(i);
+        const auto next = LittleEndian::get_le16(index.bytes + 2 * i);
+        if (i == slot && next && next != old) return next;
+
+        for (auto page : {old, next}) {
+            if (page) used[(page - 1) / 8] |= 1u << ((page - 1) % 8);
+        }
+    }
+
+    // Always use the first hole. The storage port cannot write past EOF.
+    for (size_t i = 0; i < ReportSamplePresence::MaxPages; ++i) {
+        if (!(used[i / 8] & (1u << (i % 8)))) return i + 1;
+    }
+    return 0;
+}
+
+void ReportSignalStoreService::prepare_planes() {
+    if (publication_ && presence_block_ < block_count_) {
+        phase_ = Phase::EncodePresence;
+    } else {
         phase_ = write_header_ ? Phase::EncodeHeader : Phase::EncodeBlock;
     }
+}
+
+bool ReportSignalStoreService::encode_presence() {
+    // An uninterrupted quarter needs only the zero entry in night.meta.
+    // Allocate one page at the first missing word, after merging any old RAW.
+    constexpr size_t cells = ReportSamplePresence::Cells;
+    const auto *raw = raw_blocks_[presence_block_];
+    const size_t end = std::min(cells, presence_cell_ + 2048);
+    for (; presence_cell_ < end; ++presence_cell_) {
+        if (raw[presence_cell_] != track_.missing_value) continue;
+        if (!presence_bytes_) {
+            presence_bytes_ = LargeByteBuffer::allocate_shared(ReportSamplePresence::PageBytes);
+            if (!presence_bytes_) {
+                fail("report_presence_allocation_failed");
+                return true;
+            }
+
+            memset(presence_bytes_->data(), 0xff, presence_bytes_->size());
+            presence_bytes_->data()[ReportSamplePresence::PageBytes - 1] = ReportSamplePresence::LastMask;
+        }
+        presence_bytes_->data()[presence_cell_ / 8] &= ~(1u << (presence_cell_ % 8));
+    }
+    if (presence_cell_ != cells) return true;
+
+    const size_t slot = slot_ + presence_block_++;
+    presence_cell_ = 0;
+    auto *entry = publication_->index.bytes + slot * 2;
+    if (!presence_bytes_) {
+        LittleEndian::put_le16(entry, 0);
+        prepare_planes();
+        return true;
+    }
+
+    const uint16_t page = publication_->allocate_page(slot);
+    if (!page) {
+        fail("report_presence_index_full");
+        return true;
+    }
+
+    LittleEndian::put_le16(entry, page);
+    block_bytes_ = std::move(presence_bytes_);
+    write_size_ = block_bytes_->size();
+    phase_ = Phase::SubmitPresence;
     return true;
 }
 
@@ -427,8 +548,12 @@ bool ReportSignalStoreService::encode_current() {
 bool ReportSignalStoreService::submit_range() {
     char path[AC_STORAGE_PATH_MAX] = {};
 
-    if (!report_signal_store_signal_path(
-            track_, level_, path, sizeof(path))) {
+    const bool presence = phase_ == Phase::SubmitPresence;
+    const bool have_path = presence
+        ? report_signal_store_presence_path(track_, path, sizeof(path))
+        : report_signal_store_signal_path(track_, level_, path, sizeof(path));
+
+    if (!have_path) {
         fail("report_signal_store_block_path_invalid");
         return true;
     }
@@ -438,8 +563,13 @@ bool ReportSignalStoreService::submit_range() {
     command.path = path;
     command.bytes = block_bytes_;
     command.buffers = block_buffers_;
-    command.offset = header ? 0 : range_.offset;
-    command.truncate = command.offset == 0 && !existing_file_;
+    if (presence) {
+        const auto page = track_.presence_page(slot_ + presence_block_ - 1);
+        command.offset = (page - 1) * ReportSamplePresence::PageBytes;
+    } else {
+        command.offset = header ? 0 : range_.offset;
+        command.truncate = command.offset == 0 && !existing_file_;
+    }
     command.retain_handle = true;
     command.generation = operation_generation_;
     command.lane = lane_;
@@ -454,7 +584,8 @@ bool ReportSignalStoreService::submit_range() {
     }
 
     range_ticket_ = submission.ticket;
-    phase_ = header ? Phase::WaitHeader : Phase::WaitBlock;
+    phase_ = presence ? Phase::WaitPresence :
+        header ? Phase::WaitHeader : Phase::WaitBlock;
     return true;
 }
 
@@ -474,7 +605,9 @@ bool ReportSignalStoreService::finish_range() {
     }
 
     status_.bytes_written += completion.bytes_written;
-    if (phase_ == Phase::WaitHeader) {
+    if (phase_ == Phase::WaitPresence) {
+        prepare_planes();
+    } else if (phase_ == Phase::WaitHeader) {
         phase_ = Phase::EncodeBlock;
     } else {
         advance_level();
@@ -524,8 +657,9 @@ bool ReportSignalStoreService::select_preserved_block() {
     if (!check.tracks[0].sample_interval_ms) {
         check.previous.view.track(check.track_index, check.tracks[0]);
         const auto &old = check.tracks[0];
-        if (!old.valid_sample_count ||
-            !(check.signals & report_signal_bit(old.signal))) {
+        const bool protect = check.append ? old.presence != nullptr :
+            old.sample_interval_ms == 40 || (check.signals & report_signal_bit(old.signal));
+        if (!old.valid_sample_count || !protect) {
             ++check.track_index;
             check.tracks[0] = {};
             return true;
@@ -536,6 +670,7 @@ bool ReportSignalStoreService::select_preserved_block() {
             bundle_->metadata_view.track(i, check.tracks[1]);
             const auto &next = check.tracks[1];
             if (next.signal == old.signal &&
+                (!check.append || (next.presence && next.track_index == old.track_index)) &&
                 next.sample_interval_ms == old.sample_interval_ms &&
                 next.grid_phase_ms == old.grid_phase_ms &&
                 next.first_valid_sample_ms <= old.first_valid_sample_ms &&
@@ -553,8 +688,20 @@ bool ReportSignalStoreService::select_preserved_block() {
 
     const auto &old = check.tracks[0];
     if (check.slot == old.block_slot_count) {
+        // A rebuild visits the entire old track. An inconsistent bitmap is
+        // a storage error, not proof that the source revision lost samples.
+        if (!check.append && old.presence && check.saved_cells != old.valid_sample_count) {
+            fail("report_presence_invalid");
+            return true;
+        }
+        if (check.lost_sample) {
+            fail("report_source_changed_incomplete");
+            return true;
+        }
+
         ++check.track_index;
         check.slot = 0;
+        check.saved_cells = 0;
         check.tracks[0] = {};
         return true;
     }
@@ -566,15 +713,36 @@ bool ReportSignalStoreService::select_preserved_block() {
     const int64_t start = old.first_block_start_ms +
         static_cast<int64_t>(check.slot) * REPORT_SIGNAL_STORE_BLOCK_MS;
     for (size_t side = 0; side < 2; ++side) {
-        if (!ReportSignalStoreFileCodec::plane_range(
-                check.tracks[side], start, 1, ReportSignalStoreLevel::Raw,
-                check.ranges[side])) {
+        const auto &track = check.tracks[side];
+        auto &range = check.ranges[side];
+        if (!track.presence) {
+            if (!ReportSignalStoreFileCodec::plane_range(
+                    track, start, 1, ReportSignalStoreLevel::Raw, range) || !range.length) {
+                fail("report_source_changed_incomplete");
+                return true;
+            }
+            continue;
+        }
+
+        // Slot numbers belong to a report's own time origin. Even when that
+        // origin moves, compare both tracks at the same absolute quarter.
+        const auto slot = (start - track.first_block_start_ms) / REPORT_SIGNAL_STORE_BLOCK_MS;
+        if (slot < 0 || slot >= track.block_slot_count ||
+            !(track.present_blocks[slot / 8] & (1u << (slot % 8)))) {
             fail("report_source_changed_incomplete");
             return true;
         }
+
+        const auto page = track.presence_page(slot);
+        range.length = page ? ReportSamplePresence::PageBytes : 0;
+        range.offset = page ? (page - 1) * ReportSamplePresence::PageBytes : 0;
     }
-    if (check.ranges[1].length != check.ranges[0].length) {
-        fail("report_source_changed_incomplete");
+
+    // Within a generation identical page references are immutable. Never
+    // skip the comparison on the basis of equal offsets across generations.
+    if (check.append && check.ranges[0].length == check.ranges[1].length &&
+        check.ranges[0].offset == check.ranges[1].offset) {
+        ++check.slot;
         return true;
     }
 
@@ -586,19 +754,33 @@ bool ReportSignalStoreService::select_preserved_block() {
 
 bool ReportSignalStoreService::submit_preserved_read() {
     auto &check = *preservation_;
+    const auto &track = check.tracks[check.side];
+    const auto &range = check.ranges[check.side];
+    if (!range.length) {
+        // Full block. The unused high bits of the final byte stay clear.
+        if (!check.side) {
+            memset(check.present, 0xff, sizeof(check.present));
+            check.present[sizeof(check.present) - 1] = ReportSamplePresence::LastMask;
+            check.saved_cells += ReportSamplePresence::Cells;
+        }
+        next_preserved_side();
+        return true;
+    }
+
     char path[AC_STORAGE_PATH_MAX] = {};
-    if (!report_signal_store_signal_path(
-            check.tracks[check.side], ReportSignalStoreLevel::Raw,
-            path, sizeof(path))) {
+    const bool have_path = track.presence
+        ? report_signal_store_presence_path(track, path, sizeof(path))
+        : report_signal_store_signal_path(track, ReportSignalStoreLevel::Raw, path, sizeof(path));
+
+    if (!have_path) {
         fail("report_preservation_path_invalid");
         return true;
     }
 
-    check.length = std::min(Preservation::ReadBytes,
-                            check.ranges[0].length - check.offset);
+    check.length = std::min(Preservation::ReadBytes, range.length - check.offset);
     StorageReadCommand command;
     command.path = path;
-    command.offset = check.ranges[check.side].offset + check.offset;
+    command.offset = range.offset + check.offset;
     command.length = check.length;
     command.generation = operation_generation_;
     command.lane = lane_ == StorageAtomicWriteLane::Foreground
@@ -642,37 +824,57 @@ bool ReportSignalStoreService::compare_preserved_samples() {
         return true;
     }
 
-    // Retain only a presence bitmap, not another storage slot or RAW buffer.
-    for (size_t cell = 0; cell < check.length / sizeof(int16_t); ++cell) {
-        const int16_t raw = static_cast<int16_t>(
-            LittleEndian::get_le16(bytes.data + cell * sizeof(int16_t)));
-        const uint8_t bit = 1u << (cell % 8);
-        if (check.side == 0) {
-            if (raw != check.tracks[0].missing_value) check.present[cell / 8] |= bit;
-            else check.present[cell / 8] &= ~bit;
-        } else if ((check.present[cell / 8] & bit) &&
-                   raw == check.tracks[1].missing_value) {
-            fail("report_source_changed_incomplete");
+    const auto &track = check.tracks[check.side];
+    if (track.presence) {
+        size_t count = 0;
+        for (size_t i = 0; i < bytes.length; ++i) {
+            const uint8_t bits = bytes.data[i];
+            count += __builtin_popcount(bits);
+            if (!check.side) check.present[i] = bits;
+            else if (check.present[i] & ~bits) check.lost_sample = true;
+        }
+
+        if (!count || count >= ReportSamplePresence::Cells ||
+            (bytes.data[bytes.length - 1] & ~ReportSamplePresence::LastMask)) {
+            fail("report_presence_invalid");
             return true;
+        }
+        if (!check.side) check.saved_cells += count;
+    } else {
+        // Legacy planes use their own signed missing marker. Keep only a
+        // bit per cell between the old and new reads, never a second ticket.
+        for (size_t i = 0; i < check.length; i += 2) {
+            const int16_t raw = static_cast<int16_t>(LittleEndian::get_le16(bytes.data + i));
+            const size_t cell = (check.offset + i) / 2;
+            const uint8_t bit = 1u << (cell % 8);
+            if (!check.side) {
+                if (raw != track.missing_value) check.present[cell / 8] |= bit;
+                else check.present[cell / 8] &= ~bit;
+            } else if ((check.present[cell / 8] & bit) && raw == track.missing_value) {
+                fail("report_source_changed_incomplete");
+                return true;
+            }
         }
     }
 
     read_port_->release_prepared(prepared_);
     prepared_ = {};
-    if (check.side == 0) {
+    check.offset += check.length;
+    if (check.offset == check.ranges[check.side].length) next_preserved_side();
+    else phase_ = Phase::SubmitPreservedRead;
+    return true;
+}
+
+void ReportSignalStoreService::next_preserved_side() {
+    auto &check = *preservation_;
+    check.offset = 0;
+    if (!check.side) {
         check.side = 1;
         phase_ = Phase::SubmitPreservedRead;
-        return true;
-    }
-    check.offset += check.length;
-    check.side = 0;
-    if (check.offset == check.ranges[0].length) {
+    } else {
         ++check.slot;
         phase_ = Phase::SelectPreservedBlock;
-    } else {
-        phase_ = Phase::SubmitPreservedRead;
     }
-    return true;
 }
 
 void ReportSignalStoreService::advance_level() {
@@ -858,12 +1060,38 @@ bool ReportSignalStoreService::finish_current() {
 }
 
 OperationTicket ReportSignalStoreService::storage_wait() const {
+    if (lod_copy_) return lod_copy_->storage_wait();
     if (read_ticket_.valid()) return read_ticket_;
     if (range_ticket_.valid()) return range_ticket_;
     return write_ticket_;
 }
 
 bool ReportSignalStoreService::poll() {
+    if (publication_ && track_.lod_bank != publication_->published.lod_bank &&
+        !publication_->lod_ready) {
+        if (!lod_copy_) {
+            lod_copy_ = LargeObject::create<ReportLodCopy>();
+            if (!lod_copy_ || !read_port_ || !lod_copy_->start(*read_port_, *range_write_port_,
+                    publication_->published, operation_generation_, lane_)) {
+                fail("report_lod_copy_start_failed");
+                return true;
+            }
+        }
+
+        const bool worked = lod_copy_->poll();
+        if (lod_copy_->active()) return worked;
+        status_.bytes_written += lod_copy_->bytes_written();
+        if (lod_copy_->error()[0]) {
+            fail(lod_copy_->error());
+            return true;
+        }
+
+        publication_->lod_ready = true;
+        LargeObject::destroy(lod_copy_);
+        lod_copy_ = nullptr;
+        return true;
+    }
+
     switch (phase_) {
         case Phase::SubmitRead:
             return submit_read();
@@ -871,12 +1099,16 @@ bool ReportSignalStoreService::poll() {
             return finish_read();
         case Phase::MergeRead:
             return merge_read();
+        case Phase::EncodePresence:
+            return encode_presence();
         case Phase::EncodeHeader:
         case Phase::EncodeBlock:
             return encode_current();
+        case Phase::SubmitPresence:
         case Phase::SubmitHeader:
         case Phase::SubmitBlock:
             return submit_range();
+        case Phase::WaitPresence:
         case Phase::WaitHeader:
         case Phase::WaitBlock:
             return finish_range();
@@ -913,10 +1145,10 @@ bool ReportSignalStoreService::poll() {
 }
 
 void ReportSignalStoreService::fail(const char *error) {
+    copy_cstr(status_.error, sizeof(status_.error), error);
     release_io();
     phase_ = Phase::Failed;
     status_.state = ReportSignalStoreState::Failed;
-    copy_cstr(status_.error, sizeof(status_.error), error);
     bundle_.reset();
     published_metadata_ = {};
 }
@@ -935,6 +1167,12 @@ void ReportSignalStoreService::cancel() {
 }
 
 void ReportSignalStoreService::release_io() {
+    LargeObject::destroy(lod_copy_);
+    lod_copy_ = nullptr;
+    publication_ = nullptr;
+    presence_bytes_.reset();
+    presence_cell_ = presence_block_ = 0;
+
     if (preservation_) {
         LargeObject::destroy(preservation_);
         preservation_ = nullptr;

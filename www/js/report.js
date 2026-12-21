@@ -3892,7 +3892,8 @@
       if (!((version === 2 && headerBytes === 224) ||
             (version === 3 && headerBytes === 232) ||
             (version === 4 && headerBytes === 520) ||
-            ((version === 5 || version === 6) && headerBytes === 888)) ||
+            (version >= 5 && version <= 7 && headerBytes === 888)) ||
+          (version >= 7 && buffer.byteLength > 65536) ||
           buffer.byteLength < headerBytes) {
         return invalid;
       }
@@ -3903,11 +3904,11 @@
       const dayEnd = Number(view.getBigInt64(40, true));
       const sessionCount = view.getUint16(64, true);
       const trackCount = view.getUint16(66, true);
-      const expectedSize = headerBytes +
+      let expectedSize = headerBytes +
         sessionCount * SIGNAL_STORE_SESSION_BYTES +
         trackCount * SIGNAL_STORE_TRACK_BYTES;
       if (!generation || revisionValue === 0n || !(dayEnd > dayStart) ||
-          expectedSize !== buffer.byteLength) {
+          expectedSize > buffer.byteLength) {
         return invalid;
       }
 
@@ -3981,11 +3982,39 @@
             track.presentCount > track.blockSlots) {
           return invalid;
         }
+
+        // v7 packs the presence indexes after all fixed track records.
+        if (version >= 7) {
+          const storage = view.getUint8(offset + 10);
+          const bank = view.getUint8(offset + 11);
+          const presence = view.getUint16(offset + 86, true);
+          if (storage === 0) {
+            if (bank || presence) return invalid;
+          } else {
+            const indexBytes = SIGNAL_STORE_MAX_BLOCKS * 2;
+            if (storage !== 1 || interval !== 40 || bank > 1 ||
+                presence !== expectedSize || presence + indexBytes > buffer.byteLength) {
+              return invalid;
+            }
+
+            const pages = new Set();
+            for (let slot = 0; slot < SIGNAL_STORE_MAX_BLOCKS; slot++) {
+              const page = view.getUint16(presence + slot * 2, true);
+              if (!page) continue;
+              if (!signalStoreBlockPresent(track, slot) ||
+                  page > 2 * SIGNAL_STORE_MAX_BLOCKS || pages.has(page)) return invalid;
+              pages.add(page);
+            }
+            expectedSize += indexBytes;
+          }
+        }
+
         tracks.push(track);
         if (!tracksByName[name]) tracksByName[name] = [];
         tracksByName[name].push(track);
         availableSignals |= 1 << signal;
       }
+      if (expectedSize !== buffer.byteLength) return invalid;
 
       const requestedSignals = view.getUint32(80, true);
       const missingRequired = view.getUint32(84, true);

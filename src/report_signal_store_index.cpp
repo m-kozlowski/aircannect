@@ -111,15 +111,38 @@ bool sessions_valid(const ReportSignalStoreNight &night) {
     return duration == night.closed_therapy_duration_ms;
 }
 
-bool tracks_valid(const ReportSignalStoreNight &night) {
+bool presence_valid(const ReportSignalStoreTrack &track) {
+    if (track.storage == ReportSampleStorage::Raw) {
+        return !track.presence && !track.lod_bank;
+    }
+    if (track.storage != ReportSampleStorage::RawWithPresence ||
+        track.sample_interval_ms != 40 || !track.presence || track.lod_bank > 1) {
+        return false;
+    }
+
+    uint8_t used[ReportSamplePresence::MaxPages / 8] = {};
+    for (size_t slot = 0; slot < REPORT_SIGNAL_STORE_MAX_BLOCKS; ++slot) {
+        const uint16_t page = get_le16(track.presence + slot * 2);
+        if (!page) continue;
+        if (slot >= track.block_slot_count || !bit(track.present_blocks, slot) ||
+            page > ReportSamplePresence::MaxPages || bit(used, page - 1)) return false;
+
+        set_bit(used, page - 1);
+    }
+    return true;
+}
+
+bool tracks_valid(const ReportSignalStoreNight &night, size_t &indexed_tracks) {
+    indexed_tracks = 0;
     for (size_t i = 0; i < night.track_count; ++i) {
         const ReportSignalStoreTrack &track = night.tracks[i];
-        if (!report_signal_store_track_valid(track) ||
+        if (!report_signal_store_track_valid(track) || !presence_valid(track) ||
             track.sleep_day != night.sleep_day ||
             track.source_revision != night.source_revision ||
             track.generation != night.generation) {
             return false;
         }
+        if (track.presence) ++indexed_tracks;
         for (size_t n = 0; n < i; ++n) {
             const ReportSignalStoreTrack &other = night.tracks[n];
             if (track.signal == other.signal &&
@@ -140,6 +163,8 @@ void encode_track(uint8_t *out, const ReportSignalStoreTrack &track) {
     put_le16(out + 4, track.track_index);
     put_le16(out + 6, track.block_slot_count);
     put_le16(out + 8, track.present_block_count);
+    out[10] = static_cast<uint8_t>(track.storage);
+    out[11] = track.lod_bank;
     put_le32(out + 12, track.sample_interval_ms);
 
     uint32_t scale_bits = 0;
@@ -163,9 +188,10 @@ void encode_track(uint8_t *out, const ReportSignalStoreTrack &track) {
 }
 
 bool decode_track(const uint8_t *in,
-                  const ReportSignalStoreNight &night,
+                  const ReportSignalStoreNightView &view,
                   ReportSignalStoreTrack &track) {
     track = {};
+    const auto &night = view.night;
     track.sleep_day = night.sleep_day;
     track.source_revision = night.source_revision;
     track.generation = night.generation;
@@ -176,6 +202,12 @@ bool decode_track(const uint8_t *in,
     track.track_index = get_le16(in + 4);
     track.block_slot_count = get_le16(in + 6);
     track.present_block_count = get_le16(in + 8);
+    if (view.presence_base) {
+        track.storage = static_cast<ReportSampleStorage>(in[10]);
+        track.lod_bank = in[11];
+        const uint16_t offset = get_le16(in + 86);
+        if (offset) track.presence = view.presence_base + offset;
+    }
     track.sample_interval_ms = get_le32(in + 12);
 
     const uint32_t scale_bits = get_le32(in + 16);
@@ -259,7 +291,7 @@ bool ReportSignalStoreNightView::track(
     return track_records && index < night.track_count &&
            decode_track(track_records + index *
                             ReportSignalStoreNightCodec::TrackBytes,
-                        night,
+                        *this,
                         track);
 }
 
@@ -267,8 +299,9 @@ std::shared_ptr<const LargeByteBuffer> ReportSignalStoreNightCodec::encode(
     const ReportSignalStoreNight &night,
     ReportSignalStoreNightView *view) {
     if (view) *view = {};
+    size_t indexed_tracks;
     if (!night_data_valid(night) || !sessions_valid(night) ||
-        !tracks_valid(night)) {
+        !tracks_valid(night, indexed_tracks)) {
         return {};
     }
 
@@ -279,7 +312,9 @@ std::shared_ptr<const LargeByteBuffer> ReportSignalStoreNightCodec::encode(
         !CheckedSize::add_array(total_bytes,
                                 night.track_count,
                                 TrackBytes) ||
-        total_bytes > UINT32_MAX) {
+        !CheckedSize::add_array(total_bytes, indexed_tracks,
+                                ReportSamplePresence::IndexBytes) ||
+        total_bytes > MaxBytes) {
         return {};
     }
 
@@ -362,8 +397,16 @@ std::shared_ptr<const LargeByteBuffer> ReportSignalStoreNightCodec::encode(
 
     uint8_t *track_records = session_records +
         night.session_count * SessionBytes;
+    uint8_t *index = track_records + night.track_count * TrackBytes;
     for (size_t i = 0; i < night.track_count; ++i) {
-        encode_track(track_records + i * TrackBytes, night.tracks[i]);
+        uint8_t *record = track_records + i * TrackBytes;
+        const auto &track = night.tracks[i];
+        encode_track(record, track);
+        if (!track.presence) continue;
+
+        put_le16(record + 86, static_cast<uint16_t>(index - bytes));
+        memcpy(index, track.presence, ReportSamplePresence::IndexBytes);
+        index += ReportSamplePresence::IndexBytes;
     }
 
     if (view) {
@@ -372,6 +415,7 @@ std::shared_ptr<const LargeByteBuffer> ReportSignalStoreNightCodec::encode(
         view->night.tracks = nullptr;
         view->session_records = session_records;
         view->track_records = track_records;
+        view->presence_base = bytes;
     }
 
     return LargeByteBuffer::freeze(std::move(output));
@@ -393,8 +437,8 @@ bool ReportSignalStoreNightCodec::decode(
     if (!((version == 2 && header_bytes == 224) ||
           (version == 3 && header_bytes == 232) ||
           (version == 4 && header_bytes == 520) ||
-          (version == 5 && header_bytes == HeaderBytes) ||
-          (version == Version && header_bytes == HeaderBytes)) ||
+          (version >= 5 && version <= Version && header_bytes == HeaderBytes)) ||
+        (version >= 7 && length > MaxBytes) ||
         length < header_bytes) {
         return false;
     }
@@ -508,7 +552,7 @@ bool ReportSignalStoreNightCodec::decode(
         !CheckedSize::add_array(expected,
                                 night.track_count,
                                 TrackBytes) ||
-        expected != length) {
+        expected > length) {
         return false;
     }
 
@@ -516,6 +560,7 @@ bool ReportSignalStoreNightCodec::decode(
     view.session_records = bytes + header_bytes;
     view.track_records = view.session_records +
         night.session_count * SessionBytes;
+    if (version >= 7) view.presence_base = bytes;
 
     uint64_t duration = 0;
     int64_t previous_end = 0;
@@ -538,8 +583,22 @@ bool ReportSignalStoreNightCodec::decode(
     }
 
     for (size_t i = 0; i < night.track_count; ++i) {
+        // Check the offset before allowing track() to borrow the index.
+        // Requiring packed order excludes holes, overlaps and aliases.
+        if (view.presence_base) {
+            const uint16_t offset = get_le16(view.track_records + i * TrackBytes + 86);
+            if (offset) {
+                if (offset != expected || length - expected < ReportSamplePresence::IndexBytes) {
+                    view = {};
+                    return false;
+                }
+                expected += ReportSamplePresence::IndexBytes;
+            }
+        }
+
         ReportSignalStoreTrack track;
-        if (!view.track(i, track) || !report_signal_store_track_valid(track)) {
+        if (!view.track(i, track) || !report_signal_store_track_valid(track) ||
+            !presence_valid(track)) {
             view = {};
             return false;
         }
@@ -552,6 +611,10 @@ bool ReportSignalStoreNightCodec::decode(
                 return false;
             }
         }
+    }
+    if (expected != length) {
+        view = {};
+        return false;
     }
     return true;
 }
@@ -571,6 +634,7 @@ ReportSignalStoreMetadata ReportSignalStoreNightCodec::with_compression_version(
         (saved.view.session_records - saved.metadata->data());
     view.track_records = bytes->data() +
         (saved.view.track_records - saved.metadata->data());
+    if (view.presence_base) view.presence_base = bytes->data();
 
     return {LargeByteBuffer::freeze(std::move(bytes)), view};
 }
@@ -608,6 +672,7 @@ ReportSignalStoreMetadata ReportSignalStoreNightCodec::repair_date(
     put_le32(bytes->data() + 60, view.night.timezone_offset_minutes);
     view.session_records = bytes->data() + HeaderBytes;
     view.track_records = view.session_records + view.night.session_count * SessionBytes;
+    view.presence_base = bytes->data();
     return {LargeByteBuffer::freeze(std::move(bytes)), view};
 }
 
@@ -615,9 +680,10 @@ ReportSignalStoreMetadata ReportSignalStoreNightCodec::reject_revision(
     const ReportSignalStoreMetadata &saved,
     SourceRevision revision) {
     const auto &view = saved.view;
-    const size_t records_size = view.night.session_count * SessionBytes +
-        view.night.track_count * TrackBytes;
+    const size_t records_size = saved.metadata->size() -
+        (view.session_records - saved.metadata->data());
     const size_t total_bytes = HeaderBytes + records_size;
+    if (total_bytes > MaxBytes) return {};
     auto output = LargeByteBuffer::allocate(total_bytes);
     if (!output) return {};
 
@@ -633,11 +699,20 @@ ReportSignalStoreMetadata ReportSignalStoreNightCodec::reject_revision(
     encode_night_details(bytes, view.night);
     memcpy(bytes + HeaderBytes, view.session_records, records_size);
 
+    uint8_t *tracks = bytes + HeaderBytes + view.night.session_count * SessionBytes;
+    if (!view.presence_base) {
+        // Legacy readers ignored these reserved bytes, even when nonzero.
+        for (size_t i = 0; i < view.night.track_count; ++i) {
+            put_le16(tracks + i * TrackBytes + 10, 0);
+            put_le16(tracks + i * TrackBytes + 86, 0);
+        }
+    }
+
     auto updated = view;
     updated.night.rejected_source_revision = revision;
     updated.session_records = bytes + HeaderBytes;
-    updated.track_records = updated.session_records +
-        view.night.session_count * SessionBytes;
+    updated.track_records = tracks;
+    updated.presence_base = bytes;
     return {LargeByteBuffer::freeze(std::move(output)), updated};
 }
 

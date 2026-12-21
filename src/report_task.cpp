@@ -4481,8 +4481,8 @@ ReportNightQuery ReportTask::query_night(SleepDayId sleep_day) const {
     out.outdated = stored->source_revision != source->source_revision;
     if (out.outdated && (source->source_flags & NIGHT_CATALOG_SOURCE_EDF) &&
         (stored->source_flags & NIGHT_CATALOG_SOURCE_EDF)) {
-        // An EDF append may update the published generation's tail in place.
-        // This failure is detected before any write, so its old data is intact.
+        // A rejected source retains the published metadata and LOD bank.
+        // Other pending EDF appends can still be writing the numeric tail.
         ReportNightFailureStatus failure;
         if (!runtime_->find_failure(sleep_day, failure, 0) ||
             strcmp(failure.error, "report_source_changed_incomplete") != 0) {

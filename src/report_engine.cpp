@@ -270,6 +270,7 @@ ReportRequestEnqueueResult ReportEngine::request(
         queued.status != ReportRequestEnqueueStatus::Full &&
         queued.status != ReportRequestEnqueueStatus::Invalid;
     const bool can_preempt = accepted && phase_ != ActivePhase::Idle &&
+        !store_.committing_metadata() &&
         report_request_priority_higher(priority, active_request_.priority) &&
         source_current(active_request_.artifact);
     if (!can_preempt) return queued;
@@ -290,7 +291,7 @@ ReportRequestEnqueueResult ReportEngine::request(
 
 size_t ReportEngine::cancel_background() {
     size_t cancelled = queue_.cancel_background();
-    if (phase_ != ActivePhase::Idle &&
+    if (phase_ != ActivePhase::Idle && !store_.committing_metadata() &&
         active_request_.priority != ReportRequestPriority::Foreground) {
         cancel_active_work();
         ++cancelled;
@@ -1427,7 +1428,9 @@ void ReportEngine::cancel_active_work() {
                             ReportExecutorError::None);
             break;
         case ActivePhase::Publishing:
-            store_.cancel();
+            // Once submitted, night.meta may already select the other LOD
+            // bank and pages. Drain the completion so the catalog sees it.
+            if (!store_.committing_metadata()) store_.cancel();
             break;
         case ActivePhase::Idle:
             break;

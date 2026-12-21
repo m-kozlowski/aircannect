@@ -67,6 +67,8 @@ uint8_t lod_mask(uint32_t interval_ms) {
 
 struct TrackWork {
     ReportSignalStoreTrack track;
+    std::unique_ptr<ReportTrackPublication, void (*)(ReportTrackPublication *)> publication{
+        nullptr, LargeObject::destroy<ReportTrackPublication>};
     ReportBuildTrackState closed;
     ReportBuildTrackState previous_full;
     ReportMetricAccumulator *tail_metrics = nullptr;
@@ -107,6 +109,7 @@ struct ReportSignalStoreBuilder::Runtime {
     ReportArtifactRequest request;
     const ReportReadPlan *plan = nullptr;
     std::shared_ptr<const ReportReadPlan> execution_plan;
+    std::shared_ptr<const LargeByteBuffer> previous_metadata;
     TrackWork *tracks = nullptr;
     size_t track_count = 0;
     size_t track_capacity = 0;
@@ -185,6 +188,7 @@ struct ReportSignalStoreBuilder::Runtime {
         request = {};
         plan = nullptr;
         execution_plan.reset();
+        previous_metadata.reset();
         first_block_start_ms = 0;
         block_slot_count = 0;
         store_generation = 0;
@@ -538,6 +542,7 @@ bool ReportSignalStoreBuilder::begin_build(
     runtime_->checkpoint_slot = previous_night.night.checkpoint_slot == 1
         ? 2 : 1;
     runtime_->previous_checkpoint = checkpoint_input;
+    runtime_->previous_metadata = previous.metadata;
     for (size_t i = 0; i < plan.session_count(); ++i) {
         runtime_->closed_before_ms = std::max(
             runtime_->closed_before_ms,
@@ -565,6 +570,19 @@ bool ReportSignalStoreBuilder::begin_build(
     for (size_t i = 0; i < previous_night.night.track_count; ++i) {
         TrackWork &work = runtime_->tracks[runtime_->track_count++];
         previous_night.track(i, work.track);
+        if (work.track.storage == ReportSampleStorage::RawWithPresence) {
+            work.publication.reset(LargeObject::create<ReportTrackPublication>());
+            if (!work.publication) {
+                failure_reason_ = "report_presence_allocation_failed";
+                return false;
+            }
+
+            auto &state = *work.publication;
+            state.published = work.track;
+            memcpy(state.index.bytes, work.track.presence, sizeof(state.index.bytes));
+            work.track.presence = state.index.bytes;
+        }
+
         memcpy(work.written_blocks, work.track.present_blocks,
                sizeof(work.written_blocks));
         work.file_exists = true;
@@ -773,6 +791,17 @@ bool ReportSignalStoreBuilder::accept_prepared_sample(
         work->track.block_slot_count = runtime_->block_slot_count;
         work->track.generation = runtime_->store_generation;
         work->track.sample_interval_ms = series.sample_interval_ms;
+        if (original && series.sample_interval_ms == 40) {
+            work->publication.reset(LargeObject::create<ReportTrackPublication>());
+            if (!work->publication) {
+                failure_reason_ = "report_presence_allocation_failed";
+                return false;
+            }
+
+            work->track.storage = ReportSampleStorage::RawWithPresence;
+            work->track.presence = work->publication->index.bytes;
+        }
+
         work->track.value_scale = format->value_scale;
         work->track.value_offset = format->value_offset;
         work->track.missing_value = format->missing_value;
@@ -1083,17 +1112,25 @@ bool ReportSignalStoreBuilder::flush_blocks(bool include_partial,
                 }
             }
 
+            // A new quarter extends the packed file beyond all published
+            // ranges. Switch banks only when rewriting a published quarter,
+            // and keep that bank for the rest of this chronological build.
+            if (work.publication &&
+                (work.publication->published.present_blocks[slot / 8] & (1u << (slot % 8)))) {
+                work.track.lod_bank = work.publication->published.lod_bank ^ 1;
+            }
+
             OperationAdmission admitted = OperationAdmission::Rejected;
             if (existing_block) {
                 admitted = store_->start_block(
                     work.track, slot, work.raw_blocks[slot], true,
                     work.file_exists, runtime_->request.ticket.generation,
-                    lane, include_partial);
+                    lane, include_partial, work.publication.get());
             } else {
                 admitted = store_->start_blocks(
                     work.track, slot, work.raw_blocks + slot, block_count,
                     work.file_exists, runtime_->request.ticket.generation,
-                    lane, include_partial);
+                    lane, include_partial, work.publication.get());
             }
 
             if (admitted == OperationAdmission::Busy) return false;
@@ -1474,6 +1511,13 @@ bool ReportSignalStoreBuilder::finish_build(bool *progressed) {
     if (!bundle->metadata) {
         failure_reason_ = "report_signal_store_metadata_encode_failed";
         return false;
+    }
+
+    // Transfer borrowed page indexes to the metadata owner before retiring
+    // the per-track work buffers.
+    for (size_t i = 0; i < bundle->signal_count(); ++i) {
+        auto &track = bundle->signals_[i].track;
+        if (track.presence) bundle->metadata_view.track(i, track);
     }
 
     bundle->histogram = ReportNightHistogramCodec::encode(

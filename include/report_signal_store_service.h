@@ -32,6 +32,18 @@ struct ReportSignalStoreStatus {
     bool terminal() const;
 };
 
+class ReportLodCopy;
+
+// Owned by one builder track across all of its flushes. Existing pages
+// remain reserved until night.meta publishes the staged index.
+struct ReportTrackPublication {
+    ReportSignalStoreTrack published;
+    ReportSamplePresence index;
+    bool lod_ready = false;
+
+    uint16_t allocate_page(size_t slot) const;
+};
+
 class ReportSignalStoreService {
 public:
     static constexpr size_t MaxWriteBatchBlocks = REPORT_SIGNAL_STORE_MAX_BLOCKS;
@@ -70,7 +82,8 @@ public:
         bool existing_file,
         uint32_t operation_generation,
         StorageAtomicWriteLane lane,
-        bool finalize_header = true);
+        bool finalize_header = true,
+        ReportTrackPublication *publication = nullptr);
 
     // Persists RAW and its LOD levels before completing the batch. LOD is
     // computed from these buffers, without retaining data from earlier batches.
@@ -84,11 +97,12 @@ public:
         bool existing_file,
         uint32_t operation_generation,
         StorageAtomicWriteLane lane,
-        bool finalize_header = true);
+        bool finalize_header = true,
+        ReportTrackPublication *publication = nullptr);
 
     // Closes signal files first; metadata is published only after success.
-    // For partial rebuilds, every previously present sample of protected_signals
-    // must still be present on the same grid in the new generation.
+    // Protect every 25 Hz track on generation replacement, plus signals
+    // with partial coverage. Append only checks changed presence pages.
     OperationAdmission start(
         std::shared_ptr<ReportSignalStoreBundle> bundle,
         uint32_t operation_generation,
@@ -103,6 +117,7 @@ public:
         StorageAtomicWriteLane lane);
 
     const ReportSignalStoreStatus &status() const { return status_; }
+    bool committing_metadata() const { return phase_ == Phase::WaitMetadata; }
     ReportSignalStoreMetadata take_published_metadata();
 
 private:
@@ -111,6 +126,9 @@ private:
         SubmitRead,
         WaitRead,
         MergeRead,
+        EncodePresence,
+        SubmitPresence,
+        WaitPresence,
         EncodeHeader,
         SubmitHeader,
         WaitHeader,
@@ -142,6 +160,8 @@ private:
     bool submit_read();
     bool finish_read();
     bool merge_read();
+    void prepare_planes();
+    bool encode_presence();
     bool encode_current();
     bool submit_range();
     bool finish_range();
@@ -160,6 +180,7 @@ private:
     bool submit_preserved_read();
     bool finish_preserved_read();
     bool compare_preserved_samples();
+    void next_preserved_side();
 
     // Operation lifetime
     void fail(const char *error);
@@ -172,6 +193,11 @@ private:
 
     // Block persistence
     ReportSignalStoreTrack track_;
+    ReportTrackPublication *publication_ = nullptr;
+    ReportLodCopy *lod_copy_ = nullptr;
+    size_t presence_block_ = 0;
+    size_t presence_cell_ = 0;
+    std::shared_ptr<LargeByteBuffer> presence_bytes_;
     ReportSignalStoreLevel level_ = ReportSignalStoreLevel::Raw;
     ReportSignalStorePlaneRange range_;
     size_t slot_ = 0;

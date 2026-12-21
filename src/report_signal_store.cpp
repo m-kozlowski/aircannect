@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "little_endian.h"
 #include "memory_manager.h"
 #include "storage_path.h"
 #include "storage_scan_port.h"
@@ -306,22 +307,15 @@ bool report_signal_store_generation_path(SleepDayId sleep_day,
     return written > 0 && static_cast<size_t>(written) < out_size;
 }
 
-bool report_signal_store_signal_path(const ReportSignalStoreTrack &track,
-                                     ReportSignalStoreLevel level,
-                                     char *out,
-                                     size_t out_size) {
+uint16_t ReportSignalStoreTrack::presence_page(size_t slot) const {
+    return presence && slot < block_slot_count ? LittleEndian::get_le16(presence + slot * 2) : 0;
+}
+
+static bool signal_path(const ReportSignalStoreTrack &track, const char *plane,
+                        const char *suffix, char *out, size_t out_size) {
     char generation_path[AC_STORAGE_PATH_MAX] = {};
     char cadence[24] = {};
     const char *name = report_signal_store_name(track.signal);
-    const char *suffix = encoding_suffix(track.encoding);
-    const char *plane = nullptr;
-    switch (level) {
-        case ReportSignalStoreLevel::Raw: plane = "raw"; break;
-        case ReportSignalStoreLevel::OneSecond: plane = "1s.minmax"; break;
-        case ReportSignalStoreLevel::TenSeconds: plane = "10s.minmax"; break;
-        default: return false;
-    }
-
     if (!out || !name || !name[0] || !suffix ||
         !report_signal_store_generation_path(
             track.sleep_day, track.generation,
@@ -351,6 +345,31 @@ bool report_signal_store_signal_path(const ReportSignalStoreTrack &track,
                    plane,
                    suffix);
     return written > 0 && static_cast<size_t>(written) < out_size;
+}
+
+bool report_signal_store_signal_path(const ReportSignalStoreTrack &track,
+                                     ReportSignalStoreLevel level,
+                                     char *out, size_t out_size) {
+    const char *plane = nullptr;
+    switch (level) {
+        case ReportSignalStoreLevel::Raw:
+            plane = "raw";
+            break;
+        case ReportSignalStoreLevel::OneSecond:
+            plane = track.lod_bank ? "1s.alt.minmax" : "1s.minmax";
+            break;
+        case ReportSignalStoreLevel::TenSeconds:
+            plane = track.lod_bank ? "10s.alt.minmax" : "10s.minmax";
+            break;
+        default: return false;
+    }
+
+    return signal_path(track, plane, encoding_suffix(track.encoding), out, out_size);
+}
+
+bool report_signal_store_presence_path(const ReportSignalStoreTrack &track,
+                                       char *out, size_t out_size) {
+    return signal_path(track, "presence", "bin", out, out_size);
 }
 
 bool report_signal_store_events_path(SleepDayId sleep_day,

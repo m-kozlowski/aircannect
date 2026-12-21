@@ -52,6 +52,7 @@ public:
     void cancel();
     void reset();
 
+    OperationTicket storage_wait() const { return ticket_; }
     const StorageBoundedFileLoadStatus &status() const { return status_; }
     std::shared_ptr<const LargeByteBuffer> take_completed();
 
