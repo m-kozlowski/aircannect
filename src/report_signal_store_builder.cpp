@@ -1171,15 +1171,21 @@ bool ReportSignalStoreBuilder::flush_blocks(bool include_partial,
                 ? StorageAtomicWriteLane::Foreground
                 : StorageAtomicWriteLane::Maintenance;
 
-            const size_t largest_plane = work.track.storage == ReportSampleStorage::Edf
-                ? ReportEdfQuarter::SecondsBytes
+            // While encoding 10 s envelopes the writer still holds the packed
+            // 1 s plane and the builder retains every quarter and its bitmap.
+            constexpr size_t edf_batch_block_bytes = ReportEdfQuarter::Bytes +
+                ReportEdfQuarter::SecondsBytes + ReportEdfQuarter::SecondsBytes / 10;
+
+            const size_t bytes_per_block = work.track.storage == ReportSampleStorage::Edf
+                ? Memory::buffer_budget(edf_batch_block_bytes, ReportEdfQuarter::SecondsBytes)
                 : (REPORT_SIGNAL_STORE_BLOCK_MS / work.track.sample_interval_ms) * sizeof(int16_t);
             const size_t batch_bytes = Memory::buffer_budget(
                 AC_STORAGE_RANGE_WRITE_MAX_BYTES, 64 * 1024);
+
             const size_t batch_limit = std::max<size_t>(1, std::min(
                 ReportSignalStoreService::MaxWriteBatchBlocks,
-                (batch_bytes - ReportSignalStoreFileCodec::HeaderBytes) /
-                    largest_plane));
+                (batch_bytes - ReportSignalStoreFileCodec::HeaderBytes) / bytes_per_block));
+
             size_t block_count = 1;
             if (!existing_block) {
                 for (; block_count < batch_limit; ++block_count) {
