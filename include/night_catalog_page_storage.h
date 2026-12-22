@@ -73,6 +73,8 @@ public:
     const NightCatalogMonthRef *committed_month(SleepDayId day) const;
     const NightCatalogAvailableYears &available_years() const { return available_years_; }
     size_t unavailable_sources() const { return unavailable_; }
+    const ReportCalendarDays &missing_edf_sources() const { return missing_edf_sources_; }
+    bool note_missing_edf_sources(SleepDayId day);
     NightCatalogMonth *loaded() { return state_ == State::Loaded ? &page_ : nullptr; }
 
 private:
@@ -114,6 +116,7 @@ private:
     bool first_v9_adoption_ = false;
     std::shared_ptr<const ReportSignalStoreCatalog> import_store_;
     size_t source_cursor_ = 0, unavailable_ = 0;
+    ReportCalendarDays missing_edf_sources_;
     bool pin_started_ = false;
     StorageAtomicWriteCommand write_;
     OperationTicket ticket_;

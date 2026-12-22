@@ -740,6 +740,7 @@ struct NightCatalogRefreshRuntime {
 
     bool verified(SleepDayId day) const {
         if (!inputs || !inputs->complete || !cacheable_listing) return false;
+        if (committed->missing_edf_sources().contains(day)) return false;
         const auto it = inputs->months.find(MonthInputListing::first(day));
         return it != inputs->months.end() && !it->second.dirty;
     }
@@ -809,7 +810,8 @@ struct NightCatalogRefreshRuntime {
             if (old && old->present && (old->remote_end_ms == INT64_MIN ||
                 old->metadata_listing != month.metadata_listing)) metadata_changed = true;
         }
-        if (metadata_changed || !history_str_size || !history_str_modified ||
+        if (metadata_changed || committed->missing_edf_sources().size() ||
+            !history_str_size || !history_str_modified ||
             (layout_issues && !layout_issues->days.empty()))
             return false;
 

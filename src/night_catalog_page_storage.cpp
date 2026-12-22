@@ -102,6 +102,7 @@ void NightCatalogPageStorage::forget_media() {
     import_store_.reset();
     pin_started_ = false;
     source_cursor_ = unavailable_ = 0;
+    missing_edf_sources_ = {};
     if (ticket_.valid() && writes_) writes_->abandon(ticket_);
     ticket_ = {};
     write_ = {};
@@ -378,6 +379,7 @@ void NightCatalogPageStorage::fail(const char *error) {
     // before reusing a slot whose write might have reached the card.
     auto head = head_;
     auto years = std::move(available_years_);
+    auto missing = std::move(missing_edf_sources_);
     auto present = present_, visible = visible_;
     const auto counts = counts_;
     const auto generation = generation_;
@@ -385,6 +387,7 @@ void NightCatalogPageStorage::fail(const char *error) {
     forget_media();
     head_ = draft_ = std::move(head);
     available_years_ = std::move(years);
+    missing_edf_sources_ = std::move(missing);
     visible_ = std::move(visible);
     present_ = std::move(present);
     counts_ = draft_counts_ = counts;
@@ -489,6 +492,7 @@ bool NightCatalogPageStorage::poll_staged_date() {
 
     const bool visible = calendar_visible(*pinned_date_->record(0), staged_store_.get());
     if (!page_.apply_pinned(*pinned_date_, visible)) { fail(); return true; }
+    missing_edf_sources_.set(reading_date_.sleep_day, false);
     pinned_date_.reset();
     staged_store_.reset();
     state_ = State::Loaded;
@@ -638,6 +642,15 @@ bool NightCatalogPageStorage::stage_year() {
     return schedule_write(path, year_.encode(), State::WriteYear);
 }
 
+bool NightCatalogPageStorage::note_missing_edf_sources(SleepDayId day) {
+    try {
+        missing_edf_sources_.set(day, true);
+        return true;
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
+}
+
 bool NightCatalogPageStorage::pin_sources() {
     using Pin = NightCatalogSourcePin::State;
     if (pin_started_) {
@@ -647,7 +660,18 @@ bool NightCatalogPageStorage::pin_sources() {
             return true;
         }
         if (pin_.state() != Pin::Ready && pin_.state() != Pin::Unavailable) return worked;
-        if (pin_.state() == Pin::Unavailable) ++unavailable_;
+        const auto *row = page_.records()->record(source_cursor_ - 1);
+        if (pin_.state() == Pin::Unavailable) {
+            ++unavailable_;
+            if ((row->source_flags & NIGHT_CATALOG_SOURCE_EDF) &&
+                !note_missing_edf_sources(row->sleep_day)) {
+                fail("night_catalog_missing_sources_alloc_failed");
+                return true;
+            }
+        } else {
+            missing_edf_sources_.set(row->sleep_day, false);
+        }
+
         if (const auto recovered = pin_.take_recovered()) {
             const auto visible = calendar_visible(*recovered->record(0), import_store_.get());
             if (!page_.recover_imported_source(*recovered, visible)) { fail(); return true; }
@@ -657,8 +681,12 @@ bool NightCatalogPageStorage::pin_sources() {
     }
     const auto &records = page_.records();
     while (records && source_cursor_ < records->size()) {
-        const auto day = records->record(source_cursor_++)->sleep_day;
-        if (!page_.needs_pin(day)) continue;
+        const auto *row = records->record(source_cursor_++);
+        const auto day = row->sleep_day;
+        // A targeted rebuild can supply the missing description at the same revision.
+        if (!page_.needs_pin(day) &&
+            (row->sources_external || !missing_edf_sources_.contains(day))) continue;
+
         pin_started_ = pin_.start(records, day, generation_, page_.imported() && first_v9_adoption_,
                                   std::move(layout_wire_));
         if (!pin_started_) fail();

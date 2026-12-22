@@ -1461,6 +1461,9 @@ void ReportEngine::complete_active(OperationOutcome outcome,
     last_completion_.plan_status = plan_status;
     last_completion_.executor_error = executor_error;
     last_completion_.fallback_source = fallback_source;
+    last_completion_.missing_edf_sources = phase_ == ActivePhase::LoadingSources &&
+        (sources_expected_flags_ & NIGHT_CATALOG_SOURCE_EDF) && error &&
+        strcmp(error, "read_not_found") == 0;
     last_completion_.source_preservation_failed =
         outcome.disposition == OperationDisposition::Failed &&
         (phase_ == ActivePhase::AcquiringFallback ||

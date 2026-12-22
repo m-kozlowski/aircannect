@@ -2305,7 +2305,8 @@ bool NightCatalogStoreService::poll(bool allow_layout_mutation) {
                     return true;
                 }
 
-                if (sources_stored(*record)) {
+                if (sources_stored(*record) &&
+                    !(pages_ && pages_->missing_edf_sources().contains(record->sleep_day))) {
                     reset_operation();
                     runtime_->phase = NightCatalogStoreRuntime::Phase::Ready;
                     status_.state = NightCatalogStoreState::Ready;

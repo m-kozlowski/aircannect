@@ -2647,7 +2647,10 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         }
 
         const auto indexed = catalog_pages.present_days();
-        if (indexed && !indexed->contains(day)) {
+        // The mount review will revisit these days after publishing their
+        // descriptions. A build before that would only repeat the failed read.
+        if (indexed && (!indexed->contains(day) ||
+            (!mount_work_reviewed && catalog_pages.missing_edf_sources().contains(day)))) {
             advance_idle(day);
             return true;
         }
@@ -2861,7 +2864,9 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
                     if (!target.valid()) {
                         target.sleep_day.format_yyyymmdd(
                             target.datalog_sleep_day, sizeof(target.datalog_sleep_day));
-                        target.all_datalog_days = true;
+                        // Without provenance try just this directory. The saved
+                        // revision must match before we can use its files.
+                        target.all_datalog_days = !previous->sources_external;
                     }
 
                     const uint32_t generation = next_catalog_generation();
@@ -2978,6 +2983,11 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         const auto *next = updated.find(refresh_target.sleep_day);
         if (!previous || !next) return "report_rebuild_sources_incomplete";
 
+        if (previous->sources_external) {
+            return !next->sources_external && previous->source_revision == next->source_revision &&
+                previous->source_flags == next->source_flags ? nullptr : "report_rebuild_sources_incomplete";
+        }
+
         // Missing historical inputs must not replace the only saved description.
         constexpr uint8_t physical_sources = NIGHT_CATALOG_SOURCE_EDF |
             NIGHT_CATALOG_SOURCE_STR | NIGHT_CATALOG_SOURCE_SPOOL_FALLBACK |
@@ -3038,6 +3048,12 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
                                completion.request.artifact.sleep_day);
             }
             return true;
+        }
+
+        if (completion.missing_edf_sources &&
+            !catalog_pages.note_missing_edf_sources(completion.request.artifact.sleep_day)) {
+            record_failure("load_sources", "night_catalog_missing_sources_alloc_failed",
+                           completion.request.artifact.sleep_day);
         }
 
         const bool retained = completion.retained_for_missing_sources();
@@ -5027,14 +5043,22 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
                 auto loaded = runtime.catalog_store.take_snapshot();
                 const auto *prior = runtime.catalog
                     ? runtime.catalog->find(runtime.rebuild_previous_index.sleep_day) : nullptr;
-                if (status.state != NightCatalogStoreState::Ready) {
+                if (!prior || prior->source_revision != runtime.rebuild_previous_index.source_revision ||
+                    prior->source_flags != runtime.rebuild_previous_flags) {
+                    runtime.fail_rebuild("report_sources_index_changed");
+                } else if (prior->revision_sources && strcmp(status.error, "read_not_found") == 0 &&
+                           (prior->source_flags == NIGHT_CATALOG_SOURCE_EDF ||
+                            prior->source_flags == (NIGHT_CATALOG_SOURCE_EDF | NIGHT_CATALOG_SOURCE_STR))) {
+                    runtime.rebuild_previous_sources = NightCatalogBuilder::select_night(
+                        *runtime.catalog, prior->sleep_day);
+                    if (!runtime.rebuild_previous_sources ||
+                        !runtime.catalog_pages.note_missing_edf_sources(prior->sleep_day)) {
+                        runtime.fail_rebuild("report_rebuild_alloc_failed");
+                    }
+                } else if (status.state != NightCatalogStoreState::Ready) {
                     runtime.fail_rebuild(status.error);
                 } else if (!loaded) {
                     runtime.fail_rebuild("report_sources_load_failed");
-                } else if (!prior || prior->source_revision !=
-                               runtime.rebuild_previous_index.source_revision ||
-                           prior->source_flags != runtime.rebuild_previous_flags) {
-                    runtime.fail_rebuild("report_sources_index_changed");
                 } else {
                     runtime.rebuild_previous_sources = std::move(loaded);
                 }

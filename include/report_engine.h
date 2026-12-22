@@ -36,6 +36,7 @@ struct ReportEngineCompletion {
     ReportSourceId fallback_source = ReportSourceId::Summary;
     uint32_t store_generation = 0;
     bool source_preservation_failed = false;
+    bool missing_edf_sources = false;
     char error[AC_STORAGE_ERROR_MAX] = {};
 
     bool valid() const { return request.ticket.valid(); }
