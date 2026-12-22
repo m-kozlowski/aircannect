@@ -593,7 +593,12 @@ void As11DeviceService::complete_query(
         state_.apply_bootloader_response(
             completion.cause == RpcCompletionCause::Response
                 ? rpc_payload_view(completion.payload) : RpcPayloadView{});
-        note_change();
+
+        if (state_.awaiting_openfgbl()) {
+            schedule_query(QueryKind::Bootloader, now_ms, active_query_source_);
+        } else {
+            note_change();
+        }
         return;
     }
 
@@ -871,7 +876,10 @@ std::string As11DeviceService::query_params(QueryKind kind) const {
             return build_get_params({RESMED_MOTOR_RUNTIME});
         case QueryKind::Timezone: return build_get_params({protocol->timezone});
         case QueryKind::Bootloader:
-            return R"(["OpenFgblVersion","OpenFgblPolicy","_SBA","_SBE","_SKF"])";
+            // Some APPL builds emit invalid JSON for absent OpenFGBL objects.
+            return state_.awaiting_openfgbl()
+                ? R"(["OpenFgblVersion","OpenFgblPolicy"])"
+                : R"(["_SBA","_SBE","_SKF"])";
         case QueryKind::Humidifier: return "[\"_HUS\"]";
         case QueryKind::Clock:
         case QueryKind::None:
