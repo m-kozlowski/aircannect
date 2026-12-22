@@ -60,6 +60,20 @@
       return data;
     }
 
+    function otaError(data, fallback, fileSize) {
+      const code = data?.last_error || data?.error;
+      if (code === "image_too_large" && fileSize && data.partition_size) {
+        return i18n.message("ota.image_too_large", {
+          size: fileSize, limit: data.partition_size,
+        });
+      }
+      if ((code === "image_too_large" || code === "decoded_image_too_large") &&
+          data.partition_size) {
+        return i18n.message("ota.partition_limit", {limit: data.partition_size});
+      }
+      return i18n.error(code || fallback);
+    }
+
     function observeFileUpload(data) {
       if (!fileUpload) return;
 
@@ -78,10 +92,9 @@
       }
 
       if (data.method === "idle" && data.last_error) {
+        const error = otaError(data, null, fileUpload.wireSize);
         fileUpload = null;
-        AirCANnect.ui.message("otaMsg", i18n.message("ota.failed", {
-          error: i18n.error(data.last_error),
-        }), false, true);
+        AirCANnect.ui.message("otaMsg", i18n.message("ota.failed", {error}), false, true);
       }
     }
 
@@ -421,7 +434,7 @@
       let data = await response.json();
       renderOta(data);
       if (!response.ok) {
-        throw i18n.failure(data.last_error || data.error || i18n.message("ota.url_rejected"));
+        throw i18n.failure(otaError(data, i18n.message("ota.url_rejected")));
       }
 
       data = await waitForOtaSnapshot(
@@ -429,7 +442,7 @@
           (!!next.last_error && !next.url_active),
         eventSerial, 15 * 60 * 1000, i18n.message("ota.url_timeout"));
       if (data.last_error && !data.url_active && !data.reboot_pending) {
-        throw i18n.failure(data.last_error);
+        throw i18n.failure(otaError(data));
       }
 
       AirCANnect.ui.message(messageId, i18n.message("ota.restarting"), true, true);
@@ -474,14 +487,13 @@
     async function prepareOtaUpload(plan) {
       lastOtaEventId = "";
       const eventSerial = AirCANnect.snapshots.read("ota").serial;
-      const prepareResponse = await AirCANnect.http.requestOk("/api/ota/prepare?" +
+      const prepareResponse = await AirCANnect.http.request("/api/ota/prepare?" +
         otaUploadQuery(plan), {method: "POST"});
       let data = await prepareResponse.json();
-      renderOta(data);
       if (!prepareResponse.ok) {
-        throw i18n.failure(data.last_error || data.error ||
-          i18n.message("ota.prepare_rejected"));
+        throw i18n.failure(otaError(data, i18n.message("ota.prepare_rejected"), plan.wireSize));
       }
+      renderOta(data);
 
       if (!data.http_prepared) {
         data = await waitForOtaSnapshot(
@@ -489,7 +501,7 @@
             !next.http_prepare_pending,
           eventSerial, 65000, i18n.message("ota.prepare_timeout"));
       }
-      if (data.last_error) throw i18n.failure(data.last_error);
+      if (data.last_error) throw i18n.failure(otaError(data, null, plan.wireSize));
       if (!data.http_prepared) throw i18n.failure("ota.prepare_not_started");
       return data;
     }
@@ -504,7 +516,7 @@
       const form = new FormData();
       form.append("firmware", file);
 
-      const attempt = {partition: prepared.partition, responseLost: false};
+      const attempt = {partition: prepared.partition, wireSize: plan.wireSize, responseLost: false};
       fileUpload = attempt;
       let result, data;
       try {
@@ -517,7 +529,7 @@
       if (fileUpload !== attempt) return; // A status event already supplied the result.
       if (result && result.status >= 400 && result.status < 500) {
         fileUpload = null;
-        throw i18n.failure(data?.last_error || data?.error || result.statusText);
+        throw i18n.failure(otaError(data, result.statusText, plan.wireSize));
       }
       if (data?.http_ready) {
         applyOtaSnapshot(data);

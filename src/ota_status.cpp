@@ -48,6 +48,7 @@ OtaStatusSnapshot collect_ota_status(
     status.encoding = ota_upload_encoding_name(install.encoding);
     status.running_partition = install.running_partition;
     status.partition = install.partition;
+    status.partition_size = install.partition_size;
     status.last_error = install.last_error;
     if (!status.last_error.length() && url.last_error.length() &&
         (url.active || install.source == FirmwareInstallSource::Url ||

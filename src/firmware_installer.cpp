@@ -363,16 +363,16 @@ bool FirmwareInstaller::request_prepare(size_t image_size,
     prepared_encoding_ = encoding;
 
     partition_ = esp_ota_get_next_update_partition(nullptr);
+    status_.partition_size = partition_ ? partition_->size : 0;
     if (!partition_) {
         clear_install_state_locked();
         set_error_locked("no_ota_partition");
         unlock();
         return false;
     }
-    if ((encoding == OtaUploadEncoding::Plain && image_size == 0) ||
-        image_size > partition_->size) {
-        clear_install_state_locked();
-        set_error_locked("image_size_invalid");
+    if (image_size > partition_->size ||
+        (encoding == OtaUploadEncoding::Plain && image_size == 0)) {
+        abort(image_size ? "image_too_large" : "image_size_invalid");
         unlock();
         return false;
     }
@@ -656,6 +656,11 @@ bool FirmwareInstaller::resolve_encoding(const uint8_t header[2]) {
             abort("upload_size_mismatch");
             return false;
         }
+        if (status_.wire_total_size > partition_->size) {
+            abort("image_too_large");
+            unlock();
+            return false;
+        }
         status_.total_size = status_.wire_total_size;
     } else if (!begin_zlib_decoder()) {
         unlock();
@@ -716,30 +721,21 @@ bool FirmwareInstaller::write_plain(size_t index,
 
     write_last_activity_ms_ = millis();
 
-    const char *write_error = nullptr;
     size_t offset = 0;
     while (offset < len) {
         const size_t chunk = std::min(kWriteChunkBytes, len - offset);
-        const esp_err_t err = write_flash_chunk(data + offset, chunk);
-        if (err != ESP_OK) {
-            write_error = esp_err_to_name(err);
-            break;
+        if (!write_flash_chunk(data + offset, chunk) ||
+            !apply_wire_progress(chunk)) {
+            unlock();
+            return false;
         }
-        if (!apply_progress(chunk) || !apply_wire_progress(chunk)) break;
         offset += chunk;
         yield();
     }
 
     write_last_activity_ms_ = millis();
-    if (write_error) {
-        abort(write_error);
-        unlock();
-        return false;
-    }
-
-    const bool complete = offset == len;
     unlock();
-    return complete;
+    return true;
 }
 
 bool FirmwareInstaller::write_zlib(size_t index,
@@ -820,8 +816,8 @@ bool FirmwareInstaller::write_zlib(size_t index,
 
         if (out_size > 0 &&
             !write_decompressed_bytes(dict + out_pos, out_size)) {
-            decode_error = "ota_write_failed";
-            break;
+            unlock();
+            return false;
         }
 
         input += in_size;
@@ -961,14 +957,15 @@ void FirmwareInstaller::abort(const char *reason, bool log_error) {
 
         Log::logf(CAT_OTA, LOG_ERROR,
                   "ESP OTA failed source=%s: %s bytes=%u/%u "
-                  "wire_bytes=%u/%u idle_ms=%lu\n",
+                  "wire_bytes=%u/%u idle_ms=%lu partition_size=%u\n",
                   firmware_install_source_name(source),
                   reason ? reason : "aborted",
                   static_cast<unsigned>(status_.bytes),
                   static_cast<unsigned>(status_.total_size),
                   static_cast<unsigned>(status_.wire_bytes),
                   static_cast<unsigned>(status_.wire_total_size),
-                  static_cast<unsigned long>(idle_ms));
+                  static_cast<unsigned long>(idle_ms),
+                  static_cast<unsigned>(status_.partition_size));
     }
 
     if (ota_handle_) esp_ota_abort(ota_handle_);
@@ -1122,12 +1119,7 @@ bool FirmwareInstaller::write_decompressed_bytes(const uint8_t *data,
     size_t offset = 0;
     while (offset < len) {
         const size_t chunk = std::min(kWriteChunkBytes, len - offset);
-        const esp_err_t err = write_flash_chunk(data + offset, chunk);
-        if (err != ESP_OK) {
-            abort(esp_err_to_name(err));
-            return false;
-        }
-        if (!apply_progress(chunk)) return false;
+        if (!write_flash_chunk(data + offset, chunk)) return false;
         offset += chunk;
         yield();
     }
@@ -1135,35 +1127,23 @@ bool FirmwareInstaller::write_decompressed_bytes(const uint8_t *data,
     return true;
 }
 
-esp_err_t FirmwareInstaller::write_flash_chunk(const uint8_t *data, size_t len) {
-    // IDF writes PSRAM input through a 32-byte bounce buffer. Keep one
-    // internal buffer for this upload so flash writes retain their chunk size.
-    memcpy(write_buffer_, data, len);
-    return esp_ota_write(ota_handle_, write_buffer_, len);
-}
-
-bool FirmwareInstaller::apply_progress(size_t bytes) {
-    if (!lock()) return false;
-    const bool partition_overrun =
-        partition_ &&
-        (status_.bytes > partition_->size ||
-         bytes > partition_->size - status_.bytes);
-    const bool declared_overrun =
-        status_.total_size &&
-        (status_.bytes > status_.total_size ||
-         bytes > status_.total_size - status_.bytes);
-    if (!status_.writing || !partition_ || partition_overrun ||
-        declared_overrun) {
-        if (!status_.last_error.length()) {
-            set_error_locked(partition_overrun || declared_overrun
-                                 ? "upload_overrun"
-                                 : "upload_not_active");
-        }
-        unlock();
+bool FirmwareInstaller::write_flash_chunk(const uint8_t *data, size_t len) {
+    const size_t limit = status_.total_size ? status_.total_size : partition_->size;
+    if (status_.bytes > limit || len > limit - status_.bytes) {
+        abort(status_.total_size ? "upload_overrun" : "decoded_image_too_large");
         return false;
     }
 
-    status_.bytes += bytes;
+    // IDF writes PSRAM input through a 32-byte bounce buffer. Keep one
+    // internal buffer for this upload so flash writes retain their chunk size.
+    memcpy(write_buffer_, data, len);
+    const esp_err_t err = esp_ota_write(ota_handle_, write_buffer_, len);
+    if (err != ESP_OK) {
+        abort(esp_err_to_name(err));
+        return false;
+    }
+
+    status_.bytes += len;
     write_last_activity_ms_ = millis();
     if (status_.total_size) {
         status_.progress_percent = static_cast<uint8_t>(
@@ -1176,7 +1156,6 @@ bool FirmwareInstaller::apply_progress(size_t bytes) {
         Log::logf(CAT_OTA, LOG_DEBUG, "ESP OTA %u%%\n",
                   static_cast<unsigned>(status_.progress_percent));
     }
-    unlock();
     return true;
 }
 

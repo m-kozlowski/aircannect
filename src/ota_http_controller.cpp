@@ -15,6 +15,7 @@
 #include "firmware_installer.h"
 #include "firmware_url_source.h"
 #include "http_request_utils.h"
+#include "http_response_utils.h"
 #include "json_util.h"
 #include "ota_status.h"
 #include "ota_upload_response.h"
@@ -26,75 +27,52 @@
 namespace aircannect {
 namespace {
 
-bool required_size_arg(AsyncWebServerRequest *request,
-                       const char *name,
-                       size_t &out) {
-    return http_size_arg(request, name, 0, AC_RESMED_OTA_MAX_FILE_BYTES, out) &&
-           out > 0;
-}
+const char *parse_ota_args(AsyncWebServerRequest *request,
+                           size_t &image_size,
+                           OtaUploadEncoding &encoding,
+                           size_t &wire_size,
+                           String *url = nullptr) {
+    if (url) {
+        if (!request->hasArg("url")) return "invalid_ota_url";
+        *url = request->arg("url");
+        url->trim();
+        if (!url->length() || url->length() > AC_OTA_URL_MAX_LENGTH) {
+            return "invalid_ota_url";
+        }
+    }
 
-bool request_upload_args(AsyncWebServerRequest *request,
-                         size_t &image_size,
-                         OtaUploadEncoding &encoding,
-                         size_t &wire_size) {
-    image_size = 0;
-    wire_size = 0;
     encoding = OtaUploadEncoding::Auto;
-
-    if (!http_size_arg(request, "size", 0, AC_RESMED_OTA_MAX_FILE_BYTES,
-                       image_size)) {
-        return false;
-    }
-
-    if (request && request->hasArg("encoding")) {
-        const String value = request->arg("encoding");
-        if (!parse_ota_upload_encoding(value.c_str(), encoding)) return false;
-    }
-
-    if (request && request->hasArg("wire_size")) {
-        if (!required_size_arg(request, "wire_size", wire_size)) return false;
-    } else if (image_size) {
-        wire_size = image_size;
-    }
-
-    if (!wire_size) return false;
-    if (encoding == OtaUploadEncoding::Plain) {
-        return image_size > 0 && image_size == wire_size;
-    }
-    return true;
-}
-
-bool request_url_args(AsyncWebServerRequest *request,
-                      String &url,
-                      size_t &image_size,
-                      OtaUploadEncoding &encoding,
-                      size_t &wire_size) {
-    url = "";
-    image_size = 0;
-    wire_size = 0;
-    encoding = OtaUploadEncoding::Auto;
-
-    if (!request || !request->hasArg("url")) return false;
-    url = request->arg("url");
-    url.trim();
-    if (!url.length() || url.length() > AC_OTA_URL_MAX_LENGTH) return false;
-
     if (request->hasArg("encoding")) {
         const String value = request->arg("encoding");
-        if (!parse_ota_upload_encoding(value.c_str(), encoding)) return false;
+        if (!parse_ota_upload_encoding(value.c_str(), encoding)) {
+            return "invalid_ota_encoding";
+        }
     }
 
-    if (!http_size_arg(request, "size", 0, AC_RESMED_OTA_MAX_FILE_BYTES,
-                       image_size) ||
-        !http_size_arg(request, "wire_size", 0,
-                       AC_RESMED_OTA_MAX_FILE_BYTES, wire_size)) {
-        return false;
+    if (!http_size_arg(request, "size", 0, SIZE_MAX, image_size)) {
+        return "image_size_invalid";
+    }
+
+    // URL transfers can obtain the wire size from Content-Length.
+    if (!http_size_arg(request, "wire_size", url ? 0 : image_size,
+                       SIZE_MAX, wire_size) || (!url && !wire_size)) {
+        return "wire_size_invalid";
     }
 
     if (encoding == OtaUploadEncoding::Plain) {
-        return !image_size || !wire_size || image_size == wire_size;
+        if (!url && !image_size) return "image_size_invalid";
+        if (image_size && wire_size && image_size != wire_size) {
+            return "upload_size_mismatch";
+        }
     }
-    return true;
+    return nullptr;
+}
+
+void reject_ota_args(AsyncWebServerRequest *request, const char *error) {
+    Log::logf(CAT_OTA, LOG_WARN, "ESP OTA request rejected: %s\n", error);
+    auto response = http_json_error_response(400, error);
+    if (response) request->send(response.release());
+    else request->send(400);
 }
 
 bool ota_status_active(const OtaStatusSnapshot &status) {
@@ -128,6 +106,7 @@ bool same_ota_status(const OtaStatusSnapshot &lhs,
            lhs.progress_percent == rhs.progress_percent &&
            lhs.method == rhs.method && lhs.encoding == rhs.encoding &&
            lhs.partition == rhs.partition &&
+           lhs.partition_size == rhs.partition_size &&
            lhs.last_error == rhs.last_error &&
            lhs.update_version == rhs.update_version &&
            lhs.update_error == rhs.update_error;
@@ -174,6 +153,7 @@ void build_ota_json(JsonOut &json, const OtaStatusSnapshot &ota) {
     json_add_string(json, "encoding", ota.encoding.c_str());
     json_add_string(json, "running_partition", ota.running_partition);
     json_add_string(json, "partition", ota.partition.c_str());
+    json_add_int(json, "partition_size", ota.partition_size);
     json_add_string(json, "last_error", ota.last_error.c_str());
     json += '}';
 }
@@ -442,11 +422,11 @@ void OtaHttpController::register_routes(HttpRouteRegistry &server) {
         size_t image_size = 0;
         size_t wire_size = 0;
         OtaUploadEncoding encoding = OtaUploadEncoding::Auto;
-        if (!http_size_arg(request, "force", 0, 1, force) ||
-            !request_url_args(request, url, image_size, encoding,
-                              wire_size)) {
-            request->send(400, "application/json",
-                          "{\"error\":\"invalid_url_args\"}");
+        const char *error = http_size_arg(request, "force", 0, 1, force)
+            ? parse_ota_args(request, image_size, encoding, wire_size, &url)
+            : "invalid_ota_force";
+        if (error) {
+            reject_ota_args(request, error);
             return;
         }
 
@@ -473,10 +453,11 @@ void OtaHttpController::register_routes(HttpRouteRegistry &server) {
         size_t wire_size = 0;
         OtaUploadEncoding encoding = OtaUploadEncoding::Auto;
         size_t force = 0;
-        if (!http_size_arg(request, "force", 0, 1, force) ||
-            !request_upload_args(request, image_size, encoding, wire_size)) {
-            request->send(400, "application/json",
-                          "{\"error\":\"invalid_upload_args\"}");
+        const char *error = http_size_arg(request, "force", 0, 1, force)
+            ? parse_ota_args(request, image_size, encoding, wire_size)
+            : "invalid_ota_force";
+        if (error) {
+            reject_ota_args(request, error);
             return;
         }
 
@@ -525,8 +506,7 @@ void OtaHttpController::register_routes(HttpRouteRegistry &server) {
                 size_t image_size = 0;
                 size_t wire_size = 0;
                 OtaUploadEncoding encoding = OtaUploadEncoding::Auto;
-                if (!request_upload_args(request, image_size, encoding,
-                                         wire_size)) {
+                if (parse_ota_args(request, image_size, encoding, wire_size)) {
                     request->abort();
                     return;
                 }

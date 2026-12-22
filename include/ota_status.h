@@ -33,6 +33,7 @@ struct OtaStatusSnapshot {
     String encoding = "auto";
     const char *running_partition = "";
     String partition;
+    size_t partition_size = 0;
     String last_error;
     String update_version;
     String update_error;
