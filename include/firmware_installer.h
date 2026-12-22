@@ -43,6 +43,7 @@ struct FirmwareInstallStatus {
     uint8_t progress_percent = 0;
     const char *running_partition = "";
     String partition;
+    size_t partition_size = 0;
     String last_error;
 };
 
@@ -112,8 +113,7 @@ private:
     bool write_zlib(size_t index, const uint8_t *data, size_t len);
     bool finish_zlib();
     bool write_decompressed_bytes(const uint8_t *data, size_t len);
-    esp_err_t write_flash_chunk(const uint8_t *data, size_t len);
-    bool apply_progress(size_t bytes);
+    bool write_flash_chunk(const uint8_t *data, size_t len);
     bool apply_wire_progress(size_t bytes);
 
     // Shared state
