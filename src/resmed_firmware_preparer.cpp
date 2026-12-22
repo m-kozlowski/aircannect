@@ -5,7 +5,7 @@
 #include <new>
 #include <string.h>
 
-#include "as11_device_state.h"
+#include "as11_device_service.h"
 #include "background_operation_control.h"
 #include "debug_log.h"
 #include "large_byte_buffer.h"
@@ -19,6 +19,8 @@
 namespace aircannect {
 namespace {
 
+// Includes waiting for a previous device query and RPC queue admission.
+constexpr uint32_t BootloaderReadTimeoutMs = 30000;
 constexpr uint32_t PrepareNoProgressTimeoutMs = 5UL * 60UL * 1000UL;
 constexpr uint32_t UploadWaitTimeoutMs = 2UL * 60UL * 1000UL;
 constexpr uint32_t CleanupWaitTimeoutMs = 5000;
@@ -52,10 +54,15 @@ const char *resmed_firmware_prepare_state_name(
 }
 
 struct ResmedFirmwarePreparer::ColdState {
-    Request request;
-    ResmedPreparedFirmware result;
-    ResmedFirmwarePrepareStatus status;
-    Device device;
+    As11DeviceService &device;
+    RpcRequestPort &rpc;
+    const String &digest_hex;
+
+    Request request{};
+    ResmedPreparedFirmware result{};
+    ResmedFirmwarePrepareStatus status{};
+    Device snapshot{};
+    bool waiting_for_bootloader = false;
     bool result_pending = false;
 };
 
@@ -73,7 +80,10 @@ ResmedFirmwarePreparer::~ResmedFirmwarePreparer() {
 
 bool ResmedFirmwarePreparer::begin(StorageStreamPort &stream_port,
                                    StorageUploadPort &upload_port,
-                                   StoragePathPort &path_port) {
+                                   StoragePathPort &path_port,
+                                   As11DeviceService &device,
+                                   RpcRequestPort &rpc,
+                                   const String &digest_hex) {
     if (mutex_ && cold_) return true;
 
     if (!mutex_) mutex_ = xSemaphoreCreateMutex();
@@ -86,7 +96,7 @@ bool ResmedFirmwarePreparer::begin(StorageStreamPort &stream_port,
         return false;
     }
 
-    cold_ = new (memory) ColdState();
+    cold_ = new (memory) ColdState{device, rpc, digest_hex};
 
     stream_port_ = &stream_port;
     upload_port_ = &upload_port;
@@ -128,7 +138,6 @@ bool ResmedFirmwarePreparer::enqueue(
     copy_cstr(cold_->request.path, sizeof(cold_->request.path), path);
     copy_cstr(cold_->request.filename, sizeof(cold_->request.filename),
               filename && filename[0] ? filename : path_filename(path));
-    cold_->request.device = cold_->device;
     cold_->request.bootloader = std::move(bootloader);
     cold_->request.transient_source = transient_source;
     cold_->request.target = target;
@@ -158,6 +167,23 @@ bool ResmedFirmwarePreparer::enqueue(
         return false;
     }
 
+    const As11DeviceState &state = cold_->device.state();
+    cold_->waiting_for_bootloader =
+        transport == ResmedFirmwareInstallTransport::Rpc &&
+        state.model() == ResmedDeviceModel::AirSense11 && state.available();
+    if (cold_->waiting_for_bootloader) {
+        cold_->device.refresh_bootloader(cold_->rpc, millis());
+    }
+
+    Device &snapshot = cold_->snapshot;
+    copy_cstr(snapshot.identifier, sizeof(snapshot.identifier),
+              state.software_identifier().c_str());
+    copy_cstr(snapshot.digest_hex, sizeof(snapshot.digest_hex),
+              cold_->digest_hex.c_str());
+    snapshot.boot_revision = state.bootloader_revision();
+    snapshot.boot = state.bootloader();
+
+    if (!cold_->waiting_for_bootloader) xTaskNotifyGive(task_);
     unlock();
     Log::logf(CAT_OTA, LOG_INFO,
               "[RESMED] firmware preparation queued transport=%s target=%s "
@@ -204,28 +230,42 @@ void ResmedFirmwarePreparer::publish_activity(
                               std::memory_order_release);
 }
 
-void ResmedFirmwarePreparer::publish_device(
-    const As11DeviceState &state, const char *digest_hex) {
+void ResmedFirmwarePreparer::poll() {
     if (!cold_ || !lock(0)) return;
 
-    Device &device = cold_->device;
-    const char *identifier = state.software_identifier().c_str();
-    if (!digest_hex) digest_hex = "";
+    if (task_ || cold_->result_pending) check_device_locked();
+    unlock();
+}
 
-    if (device.boot_revision != state.bootloader_revision() ||
-        strcmp(device.identifier, identifier) ||
-        strcmp(device.digest_hex, digest_hex)) {
-        if (task_ || cold_->result_pending) {
-            cancel_requested_.store(true, std::memory_order_release);
-        }
+void ResmedFirmwarePreparer::check_device_locked() {
+    const As11DeviceState &state = cold_->device.state();
+    Device &snapshot = cold_->snapshot;
+    const uint32_t revision = state.bootloader_revision();
+    const char *digest_hex = cold_->digest_hex.c_str();
 
-        copy_cstr(device.identifier, sizeof(device.identifier), identifier);
-        copy_cstr(device.digest_hex, sizeof(device.digest_hex), digest_hex);
-        device.boot = state.bootloader();
-        device.boot_revision = state.bootloader_revision();
+    // refresh_bootloader invalidated the old result before the snapshot.
+    // Only its completion may advance the revision during preparation.
+    const bool completed = cold_->waiting_for_bootloader &&
+        revision == snapshot.boot_revision + 1 && state.bootloader().queried;
+
+    if ((revision != snapshot.boot_revision && !completed) ||
+        strcmp(snapshot.identifier, state.software_identifier().c_str()) ||
+        strcmp(snapshot.digest_hex, digest_hex ? digest_hex : "")) {
+        cancel_requested_.store(true, std::memory_order_release);
     }
 
-    unlock();
+    if (!cold_->waiting_for_bootloader) return;
+    if (should_abort()) {
+        cancel_requested_.store(true, std::memory_order_release);
+    } else if (completed) {
+        snapshot.boot_revision = revision;
+        snapshot.boot = state.bootloader();
+    } else {
+        return;
+    }
+
+    cold_->waiting_for_bootloader = false;
+    xTaskNotifyGive(task_);
 }
 
 bool ResmedFirmwarePreparer::active() const {
@@ -253,6 +293,7 @@ bool ResmedFirmwarePreparer::take_result(ResmedPreparedFirmware &result,
         return false;
     }
 
+    check_device_locked();
     result = cold_->result;
     cancelled = cancel_requested_.load(std::memory_order_acquire);
     cold_->result = {};
@@ -278,6 +319,9 @@ bool ResmedFirmwarePreparer::operation_should_abort(void *context) {
 }
 
 void ResmedFirmwarePreparer::run() {
+    const bool ready = ulTaskNotifyTake(
+        pdTRUE, pdMS_TO_TICKS(BootloaderReadTimeoutMs)) != 0;
+
     Request request;
     if (!lock(100)) {
         finish_task(ResmedFirmwarePrepareState::Error,
@@ -285,11 +329,15 @@ void ResmedFirmwarePreparer::run() {
         return;
     }
     request = std::move(cold_->request);
+    request.device = cold_->snapshot;
+    cold_->waiting_for_bootloader = false;
     unlock();
 
     char error[AC_STORAGE_ERROR_MAX] = {};
     ResmedFirmwareImageInfo info;
-    if (!inspect_source(request, info, error, sizeof(error))) {
+    if (!ready) copy_cstr(error, sizeof(error), "boot_info_timeout");
+    if (!ready || should_abort() ||
+        !inspect_source(request, info, error, sizeof(error))) {
         if (request.transient_source) cleanup_path(request.path);
         finish_task(should_abort()
                         ? ResmedFirmwarePrepareState::Cancelled

@@ -11,10 +11,13 @@
 #include "runtime_snapshots.h"
 #include "storage_path.h"
 
+class String;
+
 namespace aircannect {
 
-class As11DeviceState;
+class As11DeviceService;
 class LargeByteBuffer;
+class RpcRequestPort;
 class StoragePathPort;
 class StorageStreamPort;
 class StorageUploadPort;
@@ -72,7 +75,12 @@ public:
 
     bool begin(StorageStreamPort &stream_port,
                StorageUploadPort &upload_port,
-               StoragePathPort &path_port);
+               StoragePathPort &path_port,
+               As11DeviceService &device,
+               RpcRequestPort &rpc,
+               const String &digest_hex);
+
+    // Main loop owns the device read and the snapshot passed to the worker.
     bool request(const char *path,
                  const char *filename,
                  bool transient_source,
@@ -81,11 +89,11 @@ public:
                      AC_RESMED_FIRMWARE_DEFAULT_TRANSPORT);
     bool request_bootloader(const char *path,
                             std::shared_ptr<const LargeByteBuffer> bytes);
+    void poll();
     void cancel();
     bool set_storage_suspended(bool suspended);
 
     void publish_activity(const ActivitySnapshot &activity);
-    void publish_device(const As11DeviceState &state, const char *digest_hex);
 
     bool active() const;
     ResmedFirmwarePrepareStatus status() const;
@@ -120,6 +128,8 @@ private:
     bool enqueue(const char *path, const char *filename, bool transient_source,
                  ResmedFirmwareTarget target, ResmedFirmwareInstallTransport transport,
                  std::shared_ptr<const LargeByteBuffer> bootloader);
+    void check_device_locked();
+
     bool inspect_source(const Request &request,
                         ResmedFirmwareImageInfo &info,
                         char *error,

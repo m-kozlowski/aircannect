@@ -1558,7 +1558,9 @@ void setup() {
     }
     if (!resmed_firmware_preparer.begin(StorageService::stream_port(),
                                         StorageService::upload_port(),
-                                        StorageService::path_port())) {
+                                        StorageService::path_port(),
+                                        as11_device_service, rpc_transport,
+                                        config_service.data().as11_fg_digest)) {
         Log::logf(CAT_GENERAL, LOG_ERROR,
                   "[INIT] ResMed firmware preparer failed to start\n");
     }
@@ -1960,8 +1962,7 @@ void loop() {
         device_model != ResmedDeviceModel::Unknown;
     rpc_transport.set_as11_unavailable(!as11_rpc_available);
 
-    resmed_firmware_preparer.publish_device(
-        as11_device_service.state(), config_service.data().as11_fg_digest.c_str());
+    resmed_firmware_preparer.poll();
 
     as11_settings_manager.poll(
         rpc_transport, now_ms,
