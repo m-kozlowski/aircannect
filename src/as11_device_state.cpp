@@ -209,19 +209,28 @@ void As11DeviceState::poll(uint32_t now_ms) {
 }
 
 void As11DeviceState::apply_bootloader_response(RpcPayloadView payload) {
-    invalidate_bootloader();
-    if (model() != ResmedDeviceModel::AirSense11) return;
-    bootloader_.queried = true;
+    if (model() != ResmedDeviceModel::AirSense11) {
+        invalidate_bootloader();
+        return;
+    }
 
     JsonDocument doc;
-    if (payload.empty() || deserializeJson(doc, payload.data(), payload.size())) return;
+    const auto error = deserializeJson(
+        doc, payload.data() ? payload.data() : "", payload.size());
 
+    if (payload.empty() || error == DeserializationError::NoMemory) {
+        invalidate_bootloader();
+        bootloader_.queried = true;
+        return;
+    }
+
+    // Never use fields from a partially decoded JSON document.
+    if (error) doc.clear();
     JsonObjectConst result = doc["result"].as<JsonObjectConst>();
     const bool partial = !result && doc["error"]["code"] == -11201;
     if (partial) {
         result = doc["error"]["data"].as<JsonObjectConst>();
     }
-    if (!result) return;
 
     const auto listed_invalid = [result](const char *name) {
         for (JsonVariantConst entry : result["InvalidObjects"].as<JsonArrayConst>()) {
@@ -235,35 +244,47 @@ void As11DeviceState::apply_bootloader_response(RpcPayloadView payload) {
         return result[name];
     };
 
-    const char *version = value("OpenFgblVersion").as<const char *>();
-    if (version && openfgbl_version_valid(version)) {
-        strcpy(bootloader_.openfgbl_version, version);
-    }
+    if (pending_bootloader_) {
+        // Publish both replies together, even if the optional provider returned
+        // malformed JSON. Its version and policy then remain unknown.
+        auto &pending = *pending_bootloader_;
+        const char *version = value("OpenFgblVersion").as<const char *>();
+        if (version && openfgbl_version_valid(version)) {
+            strcpy(pending.openfgbl_version, version);
+        }
 
-    const auto policy = value("OpenFgblPolicy");
-    if (policy.is<uint8_t>() && policy.as<uint8_t>() <= 0x0f) {
-        bootloader_.policy = policy.as<uint8_t>();
-    } else if (!policy.isNull()) {
-        bootloader_.unsupported_policy = true;
-    }
+        const auto policy = value("OpenFgblPolicy");
+        if (policy.is<uint8_t>() && policy.as<uint8_t>() <= 0x0f) {
+            pending.policy = policy.as<uint8_t>();
+        } else if (!policy.isNull()) {
+            pending.unsupported_policy = true;
+        }
 
-    // Older APPL versions explicitly reject the _SBA selector in a partial Get.
-    const auto available = result["_SBA"];
-    if (listed_invalid("_SBA")) {
-        if (partial && available.isUnbound()) bootloader_.boot_info = false;
+        pending.queried = true;
+        bootloader_ = pending;
+        pending_bootloader_.reset();
+        ++bootloader_revision_;
         return;
     }
 
-    if (available == "No") bootloader_.boot_info = false;
+    // Older APPL versions explicitly reject the _SBA selector in a partial Get.
+    auto &pending = pending_bootloader_.emplace();
+    const auto available = result["_SBA"];
+    if (listed_invalid("_SBA")) {
+        if (partial && available.isUnbound()) pending.boot_info = false;
+        return;
+    }
+
+    if (available == "No") pending.boot_info = false;
     if (available != "Yes") return;
-    bootloader_.boot_info = true;
+    pending.boot_info = true;
 
     const auto secure = value("_SBE");
-    if (secure == "On" || secure == "Off") bootloader_.secure_area = secure == "On";
+    if (secure == "On" || secure == "Off") pending.secure_area = secure == "On";
 
     const auto skf = value("_SKF");
-    if (skf.is<uint32_t>()) bootloader_.skf = skf.as<uint32_t>();
-    else if (skf.is<int32_t>()) bootloader_.skf = static_cast<uint32_t>(skf.as<int32_t>());
+    if (skf.is<uint32_t>()) pending.skf = skf.as<uint32_t>();
+    else if (skf.is<int32_t>()) pending.skf = static_cast<uint32_t>(skf.as<int32_t>());
 }
 
 bool As11DeviceState::apply_status_get_response(RpcPayloadView payload,
@@ -314,6 +335,7 @@ bool As11DeviceState::apply_status_get_response(RpcPayloadView payload,
         updated = true;
     }
     if (get_string(result, identity.software_identifier, text)) {
+        if (software_identifier_ != text) invalidate_bootloader();
         software_identifier_ = text;
         char version[16];
         unsigned major = 0, minor = 0;

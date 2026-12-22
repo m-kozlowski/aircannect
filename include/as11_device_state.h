@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <stdint.h>
 #include <string>
 
@@ -70,7 +71,9 @@ public:
     // Optional Air11 boot information
     const ResmedBootloaderInfo &bootloader() const { return bootloader_; }
     uint32_t bootloader_revision() const { return bootloader_revision_; }
+    bool awaiting_openfgbl() const { return pending_bootloader_.has_value(); }
     void invalidate_bootloader() {
+        pending_bootloader_.reset();
         bootloader_ = {};
         ++bootloader_revision_;
     }
@@ -169,6 +172,7 @@ private:
     bool stock_warmup_supported_ = false;
     std::string bootloader_identifier_;
     ResmedBootloaderInfo bootloader_;
+    std::optional<ResmedBootloaderInfo> pending_bootloader_;
     uint32_t bootloader_revision_ = 0;
     std::string active_therapy_profile_;
     std::string mhr_;
