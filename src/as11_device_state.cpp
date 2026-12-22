@@ -217,15 +217,21 @@ void As11DeviceState::apply_bootloader_response(RpcPayloadView payload) {
     if (payload.empty() || deserializeJson(doc, payload.data(), payload.size())) return;
 
     JsonObjectConst result = doc["result"].as<JsonObjectConst>();
-    if (!result && doc["error"]["code"] == -11201) {
+    const bool partial = !result && doc["error"]["code"] == -11201;
+    if (partial) {
         result = doc["error"]["data"].as<JsonObjectConst>();
     }
     if (!result) return;
 
-    const auto value = [result](const char *name) -> JsonVariantConst {
-        for (JsonVariantConst invalid : result["InvalidObjects"].as<JsonArrayConst>()) {
-            if (invalid == name) return {};
+    const auto listed_invalid = [result](const char *name) {
+        for (JsonVariantConst entry : result["InvalidObjects"].as<JsonArrayConst>()) {
+            if (entry == name) return true;
         }
+        return false;
+    };
+
+    const auto value = [result, &listed_invalid](const char *name) -> JsonVariantConst {
+        if (listed_invalid(name)) return {};
         return result[name];
     };
 
@@ -241,7 +247,13 @@ void As11DeviceState::apply_bootloader_response(RpcPayloadView payload) {
         bootloader_.unsupported_policy = true;
     }
 
-    const auto available = value("_SBA");
+    // Older APPL versions explicitly reject the _SBA selector in a partial Get.
+    const auto available = result["_SBA"];
+    if (listed_invalid("_SBA")) {
+        if (partial && available.isUnbound()) bootloader_.boot_info = false;
+        return;
+    }
+
     if (available == "No") bootloader_.boot_info = false;
     if (available != "Yes") return;
     bootloader_.boot_info = true;
