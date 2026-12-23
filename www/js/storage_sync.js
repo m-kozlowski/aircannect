@@ -160,6 +160,14 @@
       storageSelectionUi();
     }
 
+    function clearStorageListing() {
+      storageOffset = 0;
+      storageNextOffset = null;
+      storageEntries = [];
+      document.getElementById("storageList").replaceChildren();
+      storageClearSelection();
+    }
+
     function storageToggleSelected(name, checked) {
       if (!name) return;
       if (checked) {
@@ -219,18 +227,10 @@
         if (!visibleNames.has(name)) storageSelectedNames.delete(name);
       });
 
-      const upBtn = document.getElementById("storageUpBtn");
-      const prevBtn = document.getElementById("storagePrevBtn");
-      const nextBtn = document.getElementById("storageNextBtn");
-      if (upBtn) upBtn.disabled = storagePath === "/";
-      if (prevBtn) prevBtn.disabled = storageOffset <= 0;
-      if (nextBtn) nextBtn.disabled = storageNextOffset === null;
       storageSetBadge(i18n.message(data && data.truncated ?
         "storage.page_items" : "storage.items", {count: entries.length}),
         data && data.truncated ? "warn" : "good");
 
-      const message = document.getElementById("storageMsg");
-      if (message) message.className = "msg";
       const root = document.getElementById("storageList");
       if (!root) return;
       root.innerHTML = "";
@@ -312,26 +312,28 @@
       storageSelectionUi();
     }
 
-    async function loadStorageList(reset) {
+    async function loadStorageList(reset, result = null) {
+      if (result) AirCANnect.ui.message("storageMsg", result.text, result.ok, true);
       if (storageUsbState !== "local") return;
       storageListController?.abort();
       const controller = new AbortController();
       storageListController = controller;
 
-      if (reset) {
-        storageOffset = 0;
-        storageClearSelection();
-      }
+      if (reset) clearStorageListing();
       storageSetBadge(i18n.message("ui.loading"), "warn");
       try {
         const data = await fetchStorageList(storagePath,
           storageOffset, storageLimit, reset, controller.signal);
         if (controller.signal.aborted) return;
         renderStorageList(data);
+        if (result) AirCANnect.ui.message("storageMsg", result.text, result.ok, !result.ok);
+        else AirCANnect.ui.clearMessage("storageMsg");
       } catch (error) {
         if (controller.signal.aborted) return;
         storageSetBadge(i18n.message("status.unavailable"), "bad");
-        AirCANnect.ui.message("storageMsg", i18n.error(error), false, true);
+        const detail = i18n.error(error);
+        AirCANnect.ui.message("storageMsg",
+          result ? i18n.join([result.text, " · ", detail]) : detail, false, true);
       } finally {
         if (storageListController === controller) storageListController = null;
       }
@@ -379,15 +381,16 @@
         "storage.renaming", {name: entry.name}), true, false);
       try {
         const renamed = await storageRenamePath(storagePath, entry.name);
-        if (!renamed) return;
+        if (!renamed) {
+          AirCANnect.ui.clearMessage("storageMsg");
+          return;
+        }
 
-        AirCANnect.ui.message("storageMsg", i18n.message(
-          "storage.renamed", {name: entry.name, renamed}),
-          true, false);
-        storageClearSelection();
-        await loadStorageList(true);
+        await loadStorageList(true, {
+          text: i18n.message("storage.renamed", {name: entry.name, renamed}), ok: true,
+        });
       } catch (error) {
-        AirCANnect.ui.message("storageMsg", i18n.error(error), false, true);
+        await loadStorageList(true, {text: i18n.error(error), ok: false});
       } finally {
         storageRenameBusy = false;
         storageSelectionUi();
@@ -1021,16 +1024,13 @@
       if (!storageDeleteBusy || !id || !data || Number(data.id) !== id) return;
 
       const state = data.state || "unknown";
-      AirCANnect.ui.message("storageMsg", storageDeleteStatusText(data),
-        state !== "error", state === "error");
-      if (state === "done") {
+      const text = storageDeleteStatusText(data);
+      if (state === "done" || state === "error" || state === "idle") {
         storageDeleteJobId = 0;
         storageDeleteSetBusy(false);
-        storageClearSelection();
-        loadStorageList(true);
-      } else if (state === "error" || state === "idle") {
-        storageDeleteJobId = 0;
-        storageDeleteSetBusy(false);
+        loadStorageList(true, {text, ok: state === "done"});
+      } else {
+        AirCANnect.ui.message("storageMsg", text, true, false);
       }
     }
 
@@ -1065,11 +1065,8 @@
       else AirCANnect.ui.clearMessage("storageUsbMsg");
 
       if (previous !== storageUsbState && storageUsbState !== "local") {
-        ++storageListRequestSeq;
-        storageEntries = [];
-        storageSelectedNames.clear();
-        const list = document.getElementById("storageList");
-        if (list) list.replaceChildren();
+        storageListController?.abort();
+        clearStorageListing();
         storageSetBadge("USB", "warn");
       }
       storageSelectionUi();
@@ -1195,7 +1192,7 @@
       } catch (error) {
         storageDeleteJobId = 0;
         storageDeleteSetBusy(false);
-        AirCANnect.ui.message("storageMsg", i18n.error(error), false, true);
+        await loadStorageList(true, {text: i18n.error(error), ok: false});
       }
     }
 
@@ -1247,11 +1244,7 @@
       const path = new URLSearchParams(location.hash.split("?")[1]).get("path") || "/";
       if (path !== storagePath) {
         storagePath = path;
-        storageOffset = 0;
-        storageNextOffset = null;
-        storageEntries = [];
-        document.getElementById("storageList").replaceChildren();
-        storageClearSelection();
+        clearStorageListing();
       }
       document.getElementById("storagePath").value = path;
       loadStorageList(refresh || storageRefreshOnOpen);
