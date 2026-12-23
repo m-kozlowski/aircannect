@@ -10,7 +10,7 @@ Boolean values accept `on`/`off`, `yes`/`no`, `true`/`false`, `1`/`0`, and
 | Key | Values | Default | Description |
 | --- | --- | --- | --- |
 | `onboard` | boolean | `off` on a fresh device | Mark the first-run wizard complete. Set it off or open `/wizard` to run setup again. |
-| `host` | Hostname, 1-63 alnum/hyphen chars, not starting or ending with hyphen | `aircannect` | Device hostname and SoftAP SSID prefix. |
+| `host` | Hostname, 1-63 alnum/hyphen chars, not starting or ending with hyphen | `aircannect` | DHCP and mDNS hostname and SoftAP SSID prefix. |
 | `ui_language` | `auto`, or a language tag | `auto` | WebUI language. Auto follows each browser's preferences; an explicit language applies to all browsers. Independent of the ResMed language. The Config tab and `config help ui_language` list the available languages. |
 | `edf_cap` | boolean | on when the build has SD storage | Enable ResMed-style EDF capture on SD card. |
 

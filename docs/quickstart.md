@@ -74,18 +74,17 @@ Set `softap_mode=forced` to keep it up alongside STA.
 
 ## 4. Continue in the web UI
 
-```
-http://aircannect/
-```
+Open `http://aircannect.local/` on the same network. If you changed the
+hostname, use `http://<hostname>.local/`.
 
 Default login: `admin` / `aircannect`. If you used SoftAP setup, you are already
 in the wizard. A fresh device walks through Wi-Fi and hostname, the AS11
 connection, time, access credentials, SMB, and SleepHQ. Every step is optional.
-Open `http://aircannect/wizard` to run it again without resetting the stored
+Open `http://aircannect.local/wizard` to run it again without resetting the stored
 configuration.
 
-If `aircannect` does not resolve on your network, find the IP from your
-router or use the SoftAP URL.
+If your device lacks mDNS support or the network blocks multicast, try
+`http://aircannect/`, find the IP in your router or use the SoftAP URL.
 
 ## 5. Connect the AS11
 
