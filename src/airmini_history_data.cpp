@@ -2078,22 +2078,24 @@ bool airmini_history_prepare_str(
         error = "edf_statistics_pending";
         return false;
     }
-    if (local_statistics.status().state != EdfDayStatisticsState::Complete &&
-        local_statistics.status().state != EdfDayStatisticsState::Finalize) {
+
+    const auto *result = local_statistics.result();
+    if (!result || (local_statistics.status().state != EdfDayStatisticsState::Complete &&
+                    local_statistics.status().state != EdfDayStatisticsState::Finalize)) {
         error = "edf_statistics_unavailable";
         return false;
     }
 
     AirMiniHistoryProjectionInput effective = input;
     if (local_statistics.status().state == EdfDayStatisticsState::Complete) {
-        effective.local_statistics = &local_statistics.result();
+        effective.local_statistics = result;
     }
 
     AirMiniHistorySession statistics_sessions[
         AC_EDF_DAY_STATISTICS_SESSION_MAX] = {};
     if (effective.local_session_count == 0 &&
         local_statistics.status().state == EdfDayStatisticsState::Complete) {
-        const EdfDayStatisticsResult &statistics = local_statistics.result();
+        const EdfDayStatisticsResult &statistics = *result;
         for (size_t i = 0;
              i < statistics.provenance_session_count &&
                  i < AC_EDF_DAY_STATISTICS_SESSION_MAX;
@@ -2139,7 +2141,9 @@ bool airmini_history_apply_str(const AirMiniHistoryData &history,
         error = "edf_statistics_pending";
         return false;
     }
-    if (local_statistics.status().state != EdfDayStatisticsState::Complete) {
+
+    const auto *result = local_statistics.result();
+    if (!result || local_statistics.status().state != EdfDayStatisticsState::Complete) {
         error = "edf_statistics_unavailable";
         return false;
     }
@@ -2211,7 +2215,7 @@ bool airmini_history_apply_str(const AirMiniHistoryData &history,
         return false;
     }
 
-    const EdfDayStatisticsResult &statistics = local_statistics.result();
+    const EdfDayStatisticsResult &statistics = *result;
     for (size_t i = 0; i < statistics.signal_count; ++i) {
         const EdfDaySignalStatistics &signal = statistics.signals[i];
         if (!signal.valid) continue;

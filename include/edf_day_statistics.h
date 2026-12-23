@@ -164,7 +164,7 @@ public:
     bool finish_statistics();
 
     const EdfDayStatisticsStatus &status() const { return status_; }
-    const EdfDayStatisticsResult &result() const;
+    const EdfDayStatisticsResult *result() const;
 
 private:
     struct Runtime;

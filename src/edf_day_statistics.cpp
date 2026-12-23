@@ -439,9 +439,8 @@ OperationAdmission EdfDayStatisticsReader::start(
     return OperationAdmission::Accepted;
 }
 
-const EdfDayStatisticsResult &EdfDayStatisticsReader::result() const {
-    static const EdfDayStatisticsResult empty;
-    return runtime_ ? runtime_->result : empty;
+const EdfDayStatisticsResult *EdfDayStatisticsReader::result() const {
+    return runtime_ ? &runtime_->result : nullptr;
 }
 
 bool EdfDayStatisticsReader::submit_scan() {
