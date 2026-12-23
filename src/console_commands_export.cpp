@@ -134,6 +134,12 @@ void handle_sleephq(Print &out,
         out.print(status.failed_oximetry_files);
         out.print(" first_failed_oximetry_day=");
         out.print(status.first_failed_oximetry_day);
+        out.print(" invalid_journals=");
+        out.print(status.invalid_journals);
+        out.print(" first_invalid_day=");
+        out.print(status.first_invalid_day);
+        out.print(" undated_journals=");
+        out.print(status.undated_journals);
         out.print(" import=");
         if (status.import_id) {
             out.print(static_cast<unsigned long>(status.import_id));

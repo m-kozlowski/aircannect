@@ -108,6 +108,9 @@ void append_sleephq_sync_json(LargeTextBuffer &json,
     json_add_int(json, "first_rejected_day", status.first_rejected_day);
     json_add_int(json, "failed_oximetry_files", status.failed_oximetry_files);
     json_add_int(json, "first_failed_oximetry_day", status.first_failed_oximetry_day);
+    json_add_int(json, "invalid_journals", status.invalid_journals);
+    json_add_int(json, "first_invalid_day", status.first_invalid_day);
+    json_add_int(json, "undated_journals", status.undated_journals);
     json_add_int(json, "files_seen", static_cast<long>(status.files_seen));
     json_add_int(json, "files_uploaded",
                  static_cast<long>(status.files_uploaded));

@@ -532,16 +532,23 @@
       const failed = Number(data.last_sync_files_failed) || 0;
       const bytes = Number(data.last_sync_bytes_uploaded) || 0;
       const when = AirCANnect.format.modified(data.last_sync_epoch);
-      const warnings = data.rejected_days || data.failed_oximetry_files;
+      const warnings = data.rejected_days || data.failed_oximetry_files || data.invalid_journals;
       if (!when && !seen && !warnings) return "--";
       const parts = [when || i18n.message("storage.completed")];
-      if (data.rejected_days) {
-        const day = String(data.first_rejected_day).replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3");
-        parts.push(i18n.message("storage.rejected_days", {count: data.rejected_days, day}));
+      function datedWarning(key, count, date) {
+        if (!count) return;
+        const day = String(date).replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3");
+        parts.push(i18n.message(key, {count, day}));
       }
-      if (data.failed_oximetry_files) {
-        const day = String(data.first_failed_oximetry_day).replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3");
-        parts.push(i18n.message("storage.rejected_oximetry", {count: data.failed_oximetry_files, day}));
+
+      datedWarning("storage.rejected_days", data.rejected_days, data.first_rejected_day);
+      datedWarning("storage.rejected_oximetry", data.failed_oximetry_files, data.first_failed_oximetry_day);
+      if (data.first_invalid_day) {
+        const count = data.invalid_journals - (data.undated_journals || 0);
+        datedWarning("storage.damaged_imports", count, data.first_invalid_day);
+      }
+      if (data.undated_journals) {
+        parts.push(i18n.message("storage.undated_imports", {count: data.undated_journals}));
       }
       if (failed) {
         parts.push(i18n.message("storage.failed_files", {count: failed}));

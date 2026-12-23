@@ -341,6 +341,7 @@ void SleepHqSyncEngine::apply_config_locked(const SleepHqExportConfig &config) {
     oximetry_deadline_.store(0);
     rejected_days_.clear();
     rejected_recordings_.clear();
+    invalid_journals_.clear();
     status_.config_generation++;
     status_.configured = snapshot_configured(config_);
     status_.team_id = 0;
@@ -670,6 +671,16 @@ ExportStep SleepHqSyncEngine::step_load_inventory_locked() {
             }
             if (!followup_active_) replan_after_import_ = false;
         }
+
+        // A repaired primary can coexist with an interrupted alternate.
+        // Consume both before planning a new import for this endpoint.
+        if (check_alternate_on_resume_ && !followup_active_) {
+            check_alternate_on_resume_ = false;
+            alternate_inflight_ = true;
+            reset_inflight_reader_locked();
+            phase_ = WorkPhase::LoadInflight;
+            return ExportStep::Working;
+        }
         phase_ = WorkPhase::NextFile;
         return ExportStep::Working;
     }
@@ -955,6 +966,8 @@ void SleepHqSyncEngine::reset_run_locked(bool keep_status) {
     state_io_.reset();
     rebuild_marker_file_.reset();
     reset_inflight_reader_locked();
+    primary_damaged_ = alternate_inflight_ = check_alternate_on_resume_ = false;
+    skipped_journal_day_[0] = 0;
     phase_ = WorkPhase::Idle;
     import_batch_active_ = false;
     resuming_import_ = false;
@@ -1289,13 +1302,20 @@ bool SleepHqSyncEngine::set_submission_key_locked(uint64_t digest, const char *f
     return n > 0 && size_t(n) < sizeof(submission_key_);
 }
 
-bool SleepHqSyncEngine::note_rejected_file_locked(const char *path, const char *day) try {
+bool SleepHqSyncEngine::update_file_warning(
+    FileWarnings &warnings, const char *path, const char *day) try {
     const uint64_t digest = night_file_digest(path, "");
-    for (const auto &record : rejected_recordings_) {
-        if (record.path_digest == digest) return true;
-    }
+    const auto found = std::find_if(warnings.begin(), warnings.end(),
+        [digest](const FileWarning &warning) { return warning.path_digest == digest; });
 
-    rejected_recordings_.push_back({digest, static_cast<uint32_t>(strtoul(day, nullptr, 10))});
+    // A missing date on a damaged journal is distinct from a resolved warning.
+    if (!day) {
+        if (found != warnings.end()) warnings.erase(found);
+    } else {
+        const auto date = static_cast<uint32_t>(strtoul(day, nullptr, 10));
+        if (found != warnings.end()) found->day = date;
+        else warnings.push_back({digest, date});
+    }
     return true;
 } catch (const std::bad_alloc &) {
     return false;
@@ -1308,7 +1328,7 @@ bool SleepHqSyncEngine::remember_rejected_day_locked() try {
         if (!staged_count_ || !*submission_key_) return false;
         // SleepHQ reports the outcome of the whole import. Only a single
         // recording can be blamed unambiguously. Replan this source/day.
-        if (staged_count_ == 1 && !note_rejected_file_locked(staged_[0].path, submission_day_))
+        if (staged_count_ == 1 && !update_file_warning(rejected_recordings_, staged_[0].path, submission_day_))
             return false;
 
         replan_after_import_ = true;
@@ -1418,6 +1438,10 @@ bool SleepHqSyncEngine::next_file_locked() {
     switch (result) {
         case StorageExportPlannerResult::Item:
             if (oximetry_source_) {
+                if (*skipped_journal_day_ && !strcmp(item.datalog_day, skipped_journal_day_)) {
+                    export_planner_.skip_active_datalog_day();
+                    return true;
+                }
                 if (item.kind == StorageExportPlannerItemKind::DatalogDayComplete) {
                     if (status_.import_id && staged_count_ && !replan_after_import_)
                         phase_ = WorkPhase::ProcessImport;
@@ -1809,7 +1833,7 @@ bool SleepHqSyncEngine::build_inflight_path_locked(char *out,
                                                 size_t out_size) const {
     if (!state_dir_[0] || !out || out_size == 0) return false;
     const int written = snprintf(out, out_size, "%s/%s",
-                                 state_dir_, SLEEPHQ_INFLIGHT_FILE);
+                                 state_dir_, alternate_inflight_ ? "inflight.next" : SLEEPHQ_INFLIGHT_FILE);
     return written > 0 && static_cast<size_t>(written) < out_size;
 }
 
@@ -2217,7 +2241,7 @@ void SleepHqSyncEngine::reset_inflight_reader_locked() {
     inflight_line_length_ = 0;
     inflight_header_seen_ = false;
     legacy_oximetry_journal_ = false;
-    inflight_parse_failed_ = false;
+    inflight_parse_failed_ = inflight_alloc_failed_ = false;
     inflight_line_[0] = '\0';
 }
 
@@ -2236,9 +2260,9 @@ bool SleepHqSyncEngine::parse_inflight_line_locked(char *line) {
         if (has_submission) {
             const char *day = strtok_r(nullptr, "\t", &save);
             const char *key = strtok_r(nullptr, "\t", &save);
-            if (!storage_export_is_datalog_day_name(day) || !StorageDayReceipt::valid_submission_key(key))
-                return false;
+            if (!storage_export_is_datalog_day_name(day)) return false;
             copy_cstr(submission_day_, sizeof(submission_day_), day);
+            if (!StorageDayReceipt::valid_submission_key(key)) return false;
             copy_cstr(submission_key_, sizeof(submission_key_), key);
         }
         if (!version || !team_text || !import_text || !phase_text ||
@@ -2310,8 +2334,11 @@ bool SleepHqSyncEngine::parse_inflight_line_locked(char *line) {
         (strcmp(hash, "-") != 0 &&
          strlen(hash) >= AC_SLEEPHQ_CONTENT_HASH_MAX) ||
         !storage_user_path_valid(local_path) ||
-        !storage_user_path_valid(state_path) ||
-        !reserve_staged_locked(staged_count_ + 1)) {
+        !storage_user_path_valid(state_path)) {
+        return false;
+    }
+    if (!reserve_staged_locked(staged_count_ + 1)) {
+        inflight_alloc_failed_ = true;
         return false;
     }
 
@@ -2366,6 +2393,55 @@ void SleepHqSyncEngine::complete_inflight_load_locked() {
     phase_ = WorkPhase::FetchImport;
 }
 
+ExportStep SleepHqSyncEngine::skip_inflight_locked(bool damaged) {
+    // Keep an unreadable journal in place. Its import ID or upload names
+    // may be the only link to files already accepted by SleepHQ.
+    if (damaged) {
+        if (!identify_submission_day_locked() && *pending_rebuild_day_)
+            copy_cstr(submission_day_, sizeof(submission_day_), pending_rebuild_day_);
+
+        const auto count = invalid_journals_.size();
+        if (!update_file_warning(invalid_journals_, pending_state_path_, submission_day_)) {
+            fail_locked("journal_warning_alloc");
+            return ExportStep::Idle;
+        }
+        if (count != invalid_journals_.size()) {
+            Log::logf(CAT_EXPORT, LOG_WARN,
+                      "[SLEEPHQ] damaged journal %s=%s path=%s\n",
+                      *submission_day_ ? "skipping_day" : "possible_reimport",
+                      *submission_day_ ? submission_day_ : "yes", pending_state_path_);
+        }
+
+        copy_cstr(skipped_journal_day_, sizeof(skipped_journal_day_), submission_day_);
+        clear_staged_locked();
+        submission_day_[0] = submission_key_[0] = 0;
+        status_.import_id = 0;
+        pending_rebuild_day_[0] = pending_done_day_[0] = 0;
+        inflight_phase_ = InflightPhase::None;
+    } else {
+        update_file_warning(invalid_journals_, pending_state_path_, nullptr);
+    }
+
+    reset_inflight_reader_locked();
+    state_io_.reset();
+    if (!alternate_inflight_) {
+        // Check the alternate even if the primary was removed during repair.
+        primary_damaged_ = damaged;
+        alternate_inflight_ = true;
+        return ExportStep::Working;
+    }
+
+    if (damaged && primary_damaged_) {
+        // Neither location can safely record a new ID for this scope.
+        if (oximetry_source_) next_oximetry_source_locked();
+        else phase_ = WorkPhase::Finish;
+    } else {
+        alternate_inflight_ = primary_damaged_;
+        phase_ = WorkPhase::NextFile;
+    }
+    return ExportStep::Working;
+}
+
 ExportStep SleepHqSyncEngine::step_load_inflight_locked() {
     if (inflight_file_.exists()) {
         uint8_t bytes[SLEEPHQ_INFLIGHT_READ_STEP_BYTES] = {};
@@ -2390,7 +2466,7 @@ ExportStep SleepHqSyncEngine::step_load_inflight_locked() {
                 inflight_parse_failed_ =
                     !parse_inflight_line_locked(inflight_line_);
                 inflight_line_length_ = 0;
-            } else if (ch != '\r' &&
+            } else if (ch && ch != '\r' &&
                        inflight_line_length_ + 1 < sizeof(inflight_line_)) {
                 inflight_line_[inflight_line_length_++] = ch;
             } else if (ch != '\r') {
@@ -2409,31 +2485,20 @@ ExportStep SleepHqSyncEngine::step_load_inflight_locked() {
         }
 
         inflight_file_.reset();
+        if (inflight_alloc_failed_) {
+            fail_locked("staged_alloc");
+            return ExportStep::Idle;
+        }
         if (!inflight_parse_failed_ && inflight_header_seen_) {
+            update_file_warning(invalid_journals_, pending_state_path_, nullptr);
+            check_alternate_on_resume_ = !alternate_inflight_;
             complete_inflight_load_locked();
             if (phase_ == WorkPhase::Idle) return ExportStep::Idle;
             return phase_ == WorkPhase::WaitImport ? ExportStep::Waiting
                                                    : ExportStep::Working;
         }
 
-        if (oximetry_source_) {
-            fail_locked("invalid_oximetry_journal");
-            return ExportStep::Idle;
-        }
-
-        Log::logf(CAT_EXPORT, LOG_WARN,
-                  "[SLEEPHQ] discarded incompatible inflight state\n");
-        clear_staged_locked();
-        submission_day_[0] = submission_key_[0] = 0;
-        status_.import_id = 0;
-        pending_rebuild_day_[0] = '\0';
-        pending_done_day_[0] = '\0';
-        if (!begin_inflight_remove_locked(
-                InflightRemoveAction::ResumeExport)) {
-            fail_locked("inflight_remove_prepare_failed");
-            return ExportStep::Idle;
-        }
-        return ExportStep::Waiting;
+        return skip_inflight_locked(true);
     }
 
     const StorageFileClientResult io_result = state_io_.poll();
@@ -2441,20 +2506,16 @@ ExportStep SleepHqSyncEngine::step_load_inflight_locked() {
         return ExportStep::Waiting;
     }
     if (io_result == StorageFileClientResult::Error) {
+        if (!strcmp(state_io_.error(), "storage_file_too_large"))
+            return skip_inflight_locked(true);
         fail_locked(state_io_.error()[0] ? state_io_.error()
                                          : "inflight_read_failed");
         return ExportStep::Idle;
     }
     if (io_result == StorageFileClientResult::Ready) {
         inflight_file_ = state_io_.take_file();
-        if (!inflight_file_.exists()) {
-            reset_inflight_reader_locked();
-            phase_ = WorkPhase::NextFile;
-            return ExportStep::Working;
-        }
-        if (inflight_file_.size() == 0) {
-            inflight_parse_failed_ = true;
-        }
+        if (!inflight_file_.exists()) return skip_inflight_locked(false);
+        if (inflight_file_.size() == 0) return skip_inflight_locked(true);
         return ExportStep::Working;
     }
 
@@ -2605,11 +2666,7 @@ void SleepHqSyncEngine::continue_after_state_flush_locked() {
         for (size_t i = 0; i < staged_count_; ++i) {
             if (!staged_[i].confirmed) continue;
 
-            const uint64_t digest = night_file_digest(staged_[i].path, "");
-            auto &records = rejected_recordings_;
-            const auto found = std::find_if(records.begin(), records.end(),
-                [digest](const RejectedRecording &file) { return file.path_digest == digest; });
-            if (found != records.end()) records.erase(found);
+            update_file_warning(rejected_recordings_, staged_[i].path, nullptr);
         }
     }
 
@@ -3025,6 +3082,14 @@ bool SleepHqSyncEngine::resolve_pending_datalog_day_locked(
         return false;
     }
 
+    if (!strcmp(pending_remote_day_, skipped_journal_day_)) {
+        export_planner_.skip_pending_datalog_day();
+        pending_remote_day_[0] = 0;
+        pending_remote_day_local_complete_ = false;
+        phase_ = WorkPhase::NextFile;
+        return true;
+    }
+
     const auto &inventory = inventory_session_.datalog_day();
     if (!oximetry_source_ && inventory && !strcmp(inventory->loaded_datalog_day(), pending_remote_day_) &&
         *inventory->rejected_submission()) {
@@ -3053,6 +3118,8 @@ bool SleepHqSyncEngine::resolve_pending_datalog_day_locked(
 }
 
 ExportStep SleepHqSyncEngine::begin_export_work_locked() {
+    primary_damaged_ = alternate_inflight_ = check_alternate_on_resume_ = false;
+    skipped_journal_day_[0] = 0;
     char planner_error[AC_SLEEPHQ_ERROR_MAX] = {};
     if (!begin_export_planner_locked(planner_error, sizeof(planner_error))) {
         fail_locked(planner_error[0] ? planner_error : "planner_failed");
@@ -3168,7 +3235,7 @@ ExportStep SleepHqSyncEngine::step_resolve_remote_file_locked() {
         }
 
         if (rejected && !strcmp(submission_key_, rejected)) {
-            if (!note_rejected_file_locked(file.path, day->loaded_datalog_day())) {
+            if (!update_file_warning(rejected_recordings_, file.path, day->loaded_datalog_day())) {
                 fail_locked("rejection_alloc");
                 return ExportStep::Idle;
             }
@@ -4276,6 +4343,11 @@ SleepHqSyncStatus SleepHqSyncEngine::status() const {
         out.first_rejected_day = rejected_days_.empty() ? 0 : rejected_days_.front();
         out.failed_oximetry_files = rejected_recordings_.size();
         out.first_failed_oximetry_day = rejected_recordings_.empty() ? 0 : rejected_recordings_.front().day;
+        out.invalid_journals = invalid_journals_.size();
+        for (const auto &journal : invalid_journals_) {
+            if (!journal.day) ++out.undated_journals;
+            else if (!out.first_invalid_day) out.first_invalid_day = journal.day;
+        }
         out.retry_due_ms = retry_due_ms_;
         out.retry_attempt = retry_attempt_;
         out.network_available = network_available_.load();

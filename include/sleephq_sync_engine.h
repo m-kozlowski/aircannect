@@ -66,6 +66,9 @@ struct SleepHqSyncStatus {
     uint32_t first_rejected_day = 0;
     uint32_t failed_oximetry_files = 0;
     uint32_t first_failed_oximetry_day = 0;
+    uint32_t invalid_journals = 0;
+    uint32_t first_invalid_day = 0;
+    uint32_t undated_journals = 0;
     uint64_t last_failure_epoch = 0;
     uint32_t retry_due_ms = 0;
     uint8_t retry_attempt = 0;
@@ -204,6 +207,12 @@ private:
         }
     };
 
+    struct FileWarning {
+        uint64_t path_digest;
+        uint32_t day;
+    };
+    using FileWarnings = std::vector<FileWarning, LargeAllocator<FileWarning>>;
+
     struct MachineListContext {
         const char *serial = nullptr;
         uint32_t machine_id = 0;
@@ -269,7 +278,7 @@ private:
                                        WorkPhase resume_phase);
     bool identify_submission_day_locked();
     bool set_submission_key_locked(uint64_t digest, const char *firmware);
-    bool note_rejected_file_locked(const char *path, const char *day);
+    static bool update_file_warning(FileWarnings &warnings, const char *path, const char *day);
     std::shared_ptr<const LargeByteBuffer> build_oximetry_receipt_locked(
         const StorageExportInventory &day, const char *failure);
     bool remember_rejected_day_locked();
@@ -290,6 +299,7 @@ private:
                                        WorkPhase next_phase);
     bool build_inflight_bytes_locked(InflightPhase phase);
     ExportStep step_load_inflight_locked();
+    ExportStep skip_inflight_locked(bool damaged);
     ExportStep step_write_inflight_locked();
     ExportStep step_remove_inflight_locked();
     ExportStep step_validate_staged_locked();
@@ -453,12 +463,9 @@ private:
     char remote_serial_[AC_SLEEPHQ_SERIAL_MAX] = {};
 
     // Rejections remain visible across unrelated partial runs.
-    struct RejectedRecording {
-        uint64_t path_digest;
-        uint32_t day;
-    };
     std::vector<uint32_t, LargeAllocator<uint32_t>> rejected_days_;
-    std::vector<RejectedRecording, LargeAllocator<RejectedRecording>> rejected_recordings_;
+    FileWarnings rejected_recordings_;
+    FileWarnings invalid_journals_;
 
     // day/state tracking
     char pending_rebuild_day_[9] = {};
@@ -498,6 +505,11 @@ private:
     bool inflight_header_seen_ = false;
     bool legacy_oximetry_journal_ = false;
     bool inflight_parse_failed_ = false;
+    bool inflight_alloc_failed_ = false;
+    bool alternate_inflight_ = false;
+    bool primary_damaged_ = false;
+    bool check_alternate_on_resume_ = false;
+    char skipped_journal_day_[9]{};
     char inflight_line_[AC_STORAGE_PATH_MAX * 2 + 160] = {};
 
     // storage generations
