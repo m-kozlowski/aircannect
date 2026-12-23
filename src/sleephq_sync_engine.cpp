@@ -974,7 +974,6 @@ void SleepHqSyncEngine::reset_run_locked(bool keep_status) {
     rebuild_marker_file_.reset();
     reset_inflight_reader_locked();
     primary_damaged_ = alternate_inflight_ = check_alternate_on_resume_ = false;
-    skipped_journal_day_[0] = 0;
     phase_ = WorkPhase::Idle;
     import_batch_active_ = false;
     resuming_import_ = false;
@@ -1447,10 +1446,6 @@ bool SleepHqSyncEngine::next_file_locked() {
     switch (result) {
         case StorageExportPlannerResult::Item:
             if (oximetry_source_) {
-                if (*skipped_journal_day_ && !strcmp(item.datalog_day, skipped_journal_day_)) {
-                    export_planner_.skip_active_datalog_day();
-                    return true;
-                }
                 if (item.kind == StorageExportPlannerItemKind::DatalogDayComplete) {
                     if (status_.import_id && staged_count_ && !replan_after_import_)
                         phase_ = WorkPhase::ProcessImport;
@@ -2404,8 +2399,8 @@ void SleepHqSyncEngine::complete_inflight_load_locked() {
 }
 
 ExportStep SleepHqSyncEngine::skip_inflight_locked(bool damaged) {
-    // Keep an unreadable journal in place. Its import ID or upload names
-    // may be the only link to files already accepted by SleepHQ.
+    // Preserve the damaged journal. Its date is useful for diagnostics,
+    // but only the usual reconciliation can tell which files are missing.
     if (damaged) {
         if (!identify_submission_day_locked() && *pending_rebuild_day_)
             copy_cstr(submission_day_, sizeof(submission_day_), pending_rebuild_day_);
@@ -2417,12 +2412,10 @@ ExportStep SleepHqSyncEngine::skip_inflight_locked(bool damaged) {
         }
         if (count != invalid_journals_.size()) {
             Log::logf(CAT_EXPORT, LOG_WARN,
-                      "[SLEEPHQ] damaged journal %s=%s path=%s\n",
-                      *submission_day_ ? "skipping_day" : "possible_reimport",
-                      *submission_day_ ? submission_day_ : "yes", pending_state_path_);
+                      "[SLEEPHQ] damaged journal day=%s possible_reimport=yes path=%s\n",
+                      *submission_day_ ? submission_day_ : "--", pending_state_path_);
         }
 
-        copy_cstr(skipped_journal_day_, sizeof(skipped_journal_day_), submission_day_);
         clear_staged_locked();
         submission_day_[0] = submission_key_[0] = 0;
         status_.import_id = 0;
@@ -3140,14 +3133,6 @@ bool SleepHqSyncEngine::resolve_pending_datalog_day_locked(
         return false;
     }
 
-    if (!strcmp(pending_remote_day_, skipped_journal_day_)) {
-        export_planner_.skip_pending_datalog_day();
-        pending_remote_day_[0] = 0;
-        pending_remote_day_local_complete_ = false;
-        phase_ = WorkPhase::NextFile;
-        return true;
-    }
-
     const auto &inventory = inventory_session_.datalog_day();
     if (!oximetry_source_ && inventory && !strcmp(inventory->loaded_datalog_day(), pending_remote_day_) &&
         *inventory->rejected_submission()) {
@@ -3177,7 +3162,6 @@ bool SleepHqSyncEngine::resolve_pending_datalog_day_locked(
 
 ExportStep SleepHqSyncEngine::begin_export_work_locked() {
     primary_damaged_ = alternate_inflight_ = check_alternate_on_resume_ = false;
-    skipped_journal_day_[0] = 0;
     char planner_error[AC_SLEEPHQ_ERROR_MAX] = {};
     if (!begin_export_planner_locked(planner_error, sizeof(planner_error))) {
         fail_locked(planner_error[0] ? planner_error : "planner_failed");

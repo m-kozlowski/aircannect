@@ -514,7 +514,6 @@ private:
     bool alternate_inflight_ = false;
     bool primary_damaged_ = false;
     bool check_alternate_on_resume_ = false;
-    char skipped_journal_day_[9]{};
     char inflight_line_[AC_STORAGE_PATH_MAX * 2 + 160] = {};
 
     // storage generations

@@ -550,6 +550,9 @@
       if (data.undated_journals) {
         parts.push(i18n.message("storage.undated_imports", {count: data.undated_journals}));
       }
+      if (data.invalid_journals) {
+        parts.push(i18n.message("storage.reimport_warning"));
+      }
       if (failed) {
         parts.push(i18n.message("storage.failed_files", {count: failed}));
       } else if (uploaded) {
