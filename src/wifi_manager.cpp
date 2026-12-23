@@ -1,6 +1,7 @@
 #include "wifi_manager.h"
 
 #include <atomic>
+#include <ESPmDNS.h>
 #include <Preferences.h>
 #include <WiFi.h>
 #include <esp_mac.h>
@@ -10,6 +11,13 @@
 
 #include "board.h"
 #include "debug_log.h"
+#include "memory_manager.h"
+
+// ESP-IDF frees this stack with heap_caps_free. Keep the task control block
+// internal and let startup retry if PSRAM is unavailable.
+extern "C" void *__wrap_mdns_mem_task_malloc(size_t size) {
+    return aircannect::Memory::alloc_large(size, false);
+}
 
 namespace aircannect {
 
@@ -24,6 +32,7 @@ static constexpr const char *WIFI_PREF_COUNT = "count";
 static constexpr const char *WIFI_PREF_LAST_GOOD = "last_good";
 static constexpr uint16_t WIFI_COEX_SCAN_ACTIVE_MAX_MS = 120;
 static constexpr uint8_t WIFI_COEX_SCAN_HOME_DWELL_MS = 30;
+static constexpr uint32_t MDNS_RETRY_INTERVAL_MS = 30000;
 
 struct StaLinkEvent {
     uint8_t event = ARDUINO_EVENT_WIFI_STA_STOP;
@@ -125,6 +134,10 @@ bool WifiManager::begin() {
     load_config();
     stop_wifi();
 
+    if (!Memory::psram_bss_ready()) {
+        Log::logf(CAT_WIFI, LOG_WARN, "mDNS disabled, PSRAM buffers unavailable\n");
+    }
+
 #if AC_WIFI_DISABLE_POWER_SAVE >= 0
     // STA_START reapplies Arduino's saved policy, not just the IDF setting.
     if (!WiFi.setSleep(false)) {
@@ -157,6 +170,7 @@ bool WifiManager::begin() {
 
 void WifiManager::poll() {
     cleanup_manual_scan();
+    poll_mdns();
 
     if (mode_state_ == WifiModeState::SoftAp) {
         maybe_retry_softap_sta();
@@ -429,7 +443,7 @@ bool WifiManager::start_softap(bool with_sta) {
             apply_country_code();
             apply_sta_phy_config();
         } else if (!with_sta && mode == WIFI_MODE_APSTA) {
-            WiFi.disconnect(true);
+            stop_sta();
             WiFi.mode(WIFI_AP);
             apply_country_code();
             sta_ipv4_online_ = false;
@@ -468,9 +482,19 @@ bool WifiManager::start_softap(bool with_sta) {
     return true;
 }
 
+// Disabling the last interface destroys both Arduino netifs. ESPmDNS
+// still needs them to leave the multicast group during MDNS.end().
+void WifiManager::stop_sta() {
+    const wifi_mode_t mode = WiFi.getMode();
+    if (!(mode & WIFI_MODE_STA)) return;
+    if (mode == WIFI_MODE_STA) stop_mdns();
+    WiFi.disconnect(true);
+}
+
 void WifiManager::stop_softap(const char *reason) {
     if (!softap_running_) return;
     const uint8_t clients = WiFi.softAPgetStationNum();
+    if (WiFi.getMode() == WIFI_MODE_AP) stop_mdns();
     WiFi.softAPdisconnect(true);
     softap_running_ = false;
     softap_auto_close_deferred_ = false;
@@ -490,14 +514,12 @@ void WifiManager::stop_wifi() {
         manual_scan_active_ = false;
         manual_scan_completed_ms_ = 0;
     }
-    const wifi_mode_t mode = WiFi.getMode();
-    if (mode == WIFI_MODE_STA || mode == WIFI_MODE_APSTA) {
-        WiFi.disconnect(true);
-    }
-    if (mode == WIFI_MODE_AP || mode == WIFI_MODE_APSTA) {
-        stop_softap("wifi_stop");
-    }
+
+    stop_mdns();
+    stop_sta();
+    stop_softap("wifi_stop");
     WiFi.mode(WIFI_OFF);
+
     management_reachable_ = false;
     sta_ipv4_online_ = false;
     softap_running_ = false;
@@ -522,10 +544,7 @@ void WifiManager::prepare_sta_radio(bool keep_softap,
 
     if (reset_existing_sta) {
         if (with_softap) {
-            const wifi_mode_t mode = WiFi.getMode();
-            if (mode == WIFI_MODE_STA || mode == WIFI_MODE_APSTA) {
-                WiFi.disconnect(true);
-            }
+            stop_sta();
             if (!softap_running_) start_softap(true);
         } else {
             stop_wifi();
@@ -559,8 +578,44 @@ bool WifiManager::configure_sta(const String &ssid, const String &password) {
 
 void WifiManager::set_hostname(const String &hostname) {
     if (!hostname.length()) return;
+    if (hostname != hostname_) stop_mdns();
     hostname_ = hostname;
     WiFi.setHostname(hostname_.c_str());
+}
+
+void WifiManager::stop_mdns() {
+    if (mdns_started_) MDNS.end();
+    mdns_started_ = false;
+    mdns_attempted_ = false;
+}
+
+void WifiManager::poll_mdns() {
+    // The responder follows STA and AP events while the radio stays on.
+    if (mdns_started_ || !Memory::psram_bss_ready()) return;
+
+    const bool ready = sta_ipv4_online_ ||
+                       (softap_running_ && WiFi.softAPIP() != IPAddress());
+    if (!ready) return;
+
+    const uint32_t now = millis();
+    if (mdns_attempted_ && now - mdns_last_attempt_ms_ < MDNS_RETRY_INTERVAL_MS) return;
+    mdns_attempted_ = true;
+    mdns_last_attempt_ms_ = now;
+
+    if (!MDNS.begin(hostname_)) {
+        // begin() can fail after allocating the responder.
+        MDNS.end();
+
+        Log::logf(CAT_WIFI, LOG_WARN,
+                  "mDNS start failed for '%s', retry in %u s\n",
+                  hostname_.c_str(),
+                  static_cast<unsigned>(MDNS_RETRY_INTERVAL_MS / 1000));
+
+        return;
+    }
+
+    mdns_started_ = true;
+    Log::logf(CAT_WIFI, LOG_INFO, "mDNS: %s.local\n", hostname_.c_str());
 }
 
 void WifiManager::set_softap_mode(SoftApMode mode) {
@@ -1016,7 +1071,7 @@ void WifiManager::handle_associated_without_ip() {
 
     stats_.ipv4_timeouts++;
     mark_ip_failed_for_current();
-    WiFi.disconnect(true);
+    stop_sta();
     roam_connect_pending_ = false;
     consecutive_profile_failures_++;
     management_reachable_ = softap_running_;
@@ -1524,7 +1579,7 @@ void WifiManager::handle_connect_timeout() {
     Log::logf(CAT_WIFI, LOG_WARN,
               "STA failed for SSID=%s reason=%u\n",
               sta_ssid_.c_str(), static_cast<unsigned>(last_disconnect_reason_));
-    WiFi.disconnect(true);
+    stop_sta();
     management_reachable_ = softap_running_;
     sta_ipv4_online_ = false;
     if (profile_count_ > 1 &&

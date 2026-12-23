@@ -43,6 +43,7 @@ MemoryStatus status(bool include_largest_free_block = true);
 MemoryDetailStatus detail_status();
 #ifdef ARDUINO
 MemoryRegionStatus region_status(uint32_t caps);
+bool psram_bss_ready();
 #endif
 bool psram_available();
 

@@ -157,6 +157,7 @@ private:
                             bool reset_existing_sta = false);
     bool connect_profiles(size_t start_index, bool preserve_softap);
     bool start_softap(bool with_sta);
+    void stop_sta();
     void stop_softap(const char *reason);
     void stop_wifi();
     void prepare_sta_radio(bool keep_softap, bool reset_existing_sta);
@@ -167,6 +168,10 @@ private:
     void handle_connect_timeout();
     void enter_softap_fallback();
     void maybe_retry_softap_sta();
+
+    // local hostname
+    void poll_mdns();
+    void stop_mdns();
 
     // scanning and roaming
     bool start_automatic_scan();
@@ -219,6 +224,11 @@ private:
     uint32_t softap_retry_deadline_ms_ = 0;
     uint32_t last_roam_check_ms_ = 0;
     uint32_t manual_scan_completed_ms_ = 0;
+
+    // local hostname
+    bool mdns_started_ = false;
+    bool mdns_attempted_ = false;
+    uint32_t mdns_last_attempt_ms_ = 0;
 
     // configured identity/profile
     String hostname_ = AC_HOSTNAME;
