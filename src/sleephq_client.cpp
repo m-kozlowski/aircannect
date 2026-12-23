@@ -9,7 +9,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 
+#include "calendar_utils.h"
 #include "debug_log.h"
 #include "hex_util.h"
 #include "json_util.h"
@@ -85,6 +87,36 @@ UrlEncodeResult append_url_encoded_component(LargeTextBuffer &out,
         }
     }
     return UrlEncodeResult::Invalid;
+}
+
+uint32_t parse_retry_after(const char *header) {
+    header += strspn(header, " \t");
+    size_t size = strlen(header);
+    while (size && (header[size - 1] == ' ' || header[size - 1] == '\t')) --size;
+    char value[32];
+    if (!size || size >= sizeof(value)) return 0;
+    memcpy(value, header, size);
+    value[size] = 0;
+
+    uint32_t delay;
+    int64_t seconds;
+    if (parse_uint32_decimal(value, delay)) {
+        seconds = delay;
+    } else {
+        struct tm date{};
+        const char *end = strptime(value, "%a, %d %b %Y %H:%M:%S GMT", &date);
+        if (!end || *end) return 0;
+
+        const int year = date.tm_year + 1900, month = date.tm_mon + 1;
+        if (date.tm_mday > calendar_days_in_month(year, month)) return 0;
+        const int64_t due = calendar_days_from_civil(year, month, date.tm_mday) * 86400 +
+                            date.tm_hour * 3600 + date.tm_min * 60 + date.tm_sec;
+        seconds = due - time(nullptr);
+    }
+
+    // Signed millis() comparisons require a delay below half the counter range.
+    if (seconds > INT32_MAX / 1000) return 0;
+    return seconds > 0 ? uint32_t(seconds) * 1000 : 1000;
 }
 
 }  // namespace
@@ -171,6 +203,11 @@ esp_err_t SleepHqClient::http_event(esp_http_client_event_t *event) {
     auto *self = static_cast<SleepHqClient *>(event->user_data);
     if (!self) return ESP_OK;
 
+    if (event->event_id == HTTP_EVENT_ON_HEADER && event->header_key && event->header_value &&
+        !strcasecmp(event->header_key, "Retry-After")) {
+        self->retry_after_ms_ = parse_retry_after(event->header_value);
+    }
+
 #if AC_STACK_PROFILE_ENABLED
     switch (event->event_id) {
         case HTTP_EVENT_ON_CONNECTED: self->trace_http("connected"); break;
@@ -213,6 +250,7 @@ bool SleepHqClient::open_request(
     bool authorize,
     uint64_t content_length,
     const BackgroundOperationControl *operation) {
+    retry_after_ms_ = 0;
     if (!operation_allows(operation, "prepare")) {
         disconnect();
         return false;
@@ -469,6 +507,12 @@ bool SleepHqClient::read_response(SleepHqHttpResponse &out,
     }
 
     out.status = esp_http_client_get_status_code(client_);
+    if (out.status == 429) {
+        set_error("http_429");
+        disconnect();
+        return false;
+    }
+    retry_after_ms_ = 0;
     out.unauthorized = out.status == 401;
     const bool successful_status = out.status >= 200 && out.status < 300;
     const bool buffer_body = body_callback == nullptr;

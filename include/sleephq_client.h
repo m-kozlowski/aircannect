@@ -78,6 +78,7 @@ public:
 
     void disconnect();
     const char *last_error() const { return last_error_; }
+    uint32_t retry_after_ms() const { return retry_after_ms_; }
 
     bool authenticate(const BackgroundOperationControl *operation = nullptr);
     bool resolve_team_id(
@@ -219,6 +220,7 @@ private:
     bool data_seen_ = false;
 #endif
     const BackgroundOperationControl *operation_ = nullptr;
+    uint32_t retry_after_ms_ = 0;
     LargeTextBuffer access_token_;
     char last_error_[AC_SLEEPHQ_ERROR_MAX] = {};
 };

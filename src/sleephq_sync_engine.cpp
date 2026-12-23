@@ -592,7 +592,7 @@ bool SleepHqSyncEngine::begin_run_locked(uint32_t now_ms) {
 
     reset_run_locked(false);
     current_run_kind_ = kind;
-    if (kind == RunKind::Sync || kind == RunKind::PostTherapySync) rejected_days_.clear();
+    if (kind == RunKind::Sync && !*datalog_day) rejected_days_.clear();
 
     copy_cstr(current_datalog_day_filter_,
               sizeof(current_datalog_day_filter_),
@@ -1122,6 +1122,8 @@ void SleepHqSyncEngine::fail_locked(const char *error) {
     char retry_datalog_day[9] = {};
     copy_cstr(retry_datalog_day, sizeof(retry_datalog_day),
               current_datalog_day_filter_);
+    const uint32_t server_delay = !strcmp(status_.last_error, "http_429")
+        ? client_.retry_after_ms() : 0;
     const bool retryable =
         status_.configured && sleep_hq_error_retryable(status_.last_error);
     if (retryable && waiting_for_heap) {
@@ -1136,7 +1138,8 @@ void SleepHqSyncEngine::fail_locked(const char *error) {
             ? 0
             : (retry_attempt_ < backoff_count ? retry_attempt_
                                               : backoff_count - 1);
-        retry_due_ms_ = status_.updated_ms + SLEEPHQ_RETRY_BACKOFF_MS[index];
+        const uint32_t delay = server_delay ? server_delay : SLEEPHQ_RETRY_BACKOFF_MS[index];
+        retry_due_ms_ = nonzero_millis(status_.updated_ms + delay);
         if (!preserve_attempt && retry_attempt_ < 255) retry_attempt_++;
     } else {
         retry_due_ms_ = 0;
@@ -1146,20 +1149,20 @@ void SleepHqSyncEngine::fail_locked(const char *error) {
         retry_due_ms_ ? static_cast<uint32_t>(retry_due_ms_ -
                                               status_.updated_ms) : 0;
     Log::logf(CAT_EXPORT, LOG_WARN,
-              "[SLEEPHQ] %s phase=%s error=%s current=%s seen=%u uploaded=%u "
-              "skipped=%u bytes=%llu retry_ms=%lu attempt=%u\n",
+              "[SLEEPHQ] %s phase=%s error=%s retry_ms=%lu attempt=%u delay=%s\n",
               waiting_for_heap ? "deferred" : "failed",
               work_phase_name(phase_),
               status_.last_error,
-              current_file_.state().path[0]
-                  ? current_file_.state().path
-                  : "--",
+              static_cast<unsigned long>(retry_in_ms),
+              static_cast<unsigned>(retry_attempt_),
+              server_delay ? "Retry-After" : waiting_for_heap ? "heap" : retryable ? "backoff" : "none");
+    Log::logf(CAT_EXPORT, LOG_WARN,
+              "[SLEEPHQ] seen=%u uploaded=%u skipped=%u bytes=%llu current=%s\n",
               static_cast<unsigned>(status_.files_seen),
               static_cast<unsigned>(status_.files_uploaded),
               static_cast<unsigned>(status_.files_skipped),
               static_cast<unsigned long long>(status_.bytes_uploaded),
-              static_cast<unsigned long>(retry_in_ms),
-              static_cast<unsigned>(retry_attempt_));
+              current_file_.state().path[0] ? current_file_.state().path : "--");
     reset_run_locked(true);
     if (!retryable) session_days_.reset();
     if (retryable && retry_datalog_day[0]) {
@@ -2516,6 +2519,14 @@ ExportStep SleepHqSyncEngine::step_validate_staged_locked() {
 }
 
 void SleepHqSyncEngine::continue_after_state_flush_locked() {
+    // A partial run can resolve a previous rejection only for the day it confirmed.
+    const char *day = *pending_remote_day_ ? pending_remote_day_ : submission_day_;
+    if (*day && deferred_files_.empty() && !oximetry_source_) {
+        const auto rejected = std::find(rejected_days_.begin(), rejected_days_.end(),
+                                        strtoul(day, nullptr, 10));
+        if (rejected != rejected_days_.end()) rejected_days_.erase(rejected);
+    }
+
     if (*pending_remote_day_) {
         // A verified, previously rebuilt day needs no new import or marker.
         pending_rebuild_day_[0] = 0;
@@ -2533,6 +2544,10 @@ void SleepHqSyncEngine::continue_after_state_flush_locked() {
         complete_import_batch_reset_locked();
         return;
     }
+
+    // Receipts for this import are durable. A later night's failures start fresh.
+    retry_attempt_ = 0;
+
     if (pending_rebuild_day_[0]) {
         phase_ = WorkPhase::WriteRebuildMarker;
         return;
@@ -3188,6 +3203,11 @@ void SleepHqSyncEngine::execute_blocking_phase(WorkPhase phase,
                     auto masks = std::make_shared<SleepHqMasks>();
                     if (!client_.list_masks(result.team_id, masks->entries,
                                              &operation)) {
+                        if (client_.retry_after_ms() && !strcmp(client_.last_error(), "http_429")) {
+                            result.ok = false;
+                            copy_cstr(result.error, sizeof(result.error), client_.last_error());
+                            return;
+                        }
                         SleepHqMaskList().swap(masks->entries);
                         copy_cstr(masks->error, sizeof(masks->error),
                                   client_.last_error());
@@ -3403,6 +3423,9 @@ void SleepHqSyncEngine::execute_blocking_phase(WorkPhase phase,
                 attach.content_hash = file.content_hash;
                 if (client_.attach_file(attach, result.upload, &operation)) {
                     attached = true;
+                } else if (client_.retry_after_ms() && !strcmp(client_.last_error(), "http_429")) {
+                    copy_cstr(result.error, sizeof(result.error), client_.last_error());
+                    return;
                 }
             }
 
@@ -3509,6 +3532,13 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
         fail_locked("preempted");
         apply_pending_config_locked();
         return status_.pending ? ExportStep::Waiting : ExportStep::Idle;
+    }
+
+    // Rate limiting also applies to the requests used for optional remote checks.
+    if (!result.ok && client_.retry_after_ms() && !strcmp(result.error, "http_429")) {
+        current_file_.close(false);
+        fail_locked(result.error);
+        return ExportStep::Idle;
     }
 
     if (phase == WorkPhase::FetchRemoteFiles &&
