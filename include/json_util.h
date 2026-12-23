@@ -30,6 +30,7 @@ bool json_variant_to_string(JsonVariantConst value, String &out);
 void json_add_string(String &out, const char *key, const char *value, bool comma = true);
 void json_add_bool(String &out, const char *key, bool value, bool comma = true);
 void json_add_int(String &out, const char *key, long value, bool comma = true);
+void json_add_uint64(String &out, const char *key, uint64_t value, bool comma = true);
 #endif
 
 void append_json_escaped(LargeTextBuffer &out, const char *value, size_t len);

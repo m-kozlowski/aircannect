@@ -169,6 +169,7 @@ static CrashDiagnostics crash_diagnostics;
 static CrashHttpController crash_http_controller(crash_diagnostics);
 static WebUI web_ui;
 static TimeSyncService time_sync_service;
+static uint32_t boot_id = 0;
 static FirmwareInstaller firmware_installer;
 static FirmwareUrlSource firmware_url_source(firmware_installer);
 static UpdateChecker update_checker;
@@ -558,7 +559,6 @@ static SummaryClockObservation observe_summary_clock() {
 static void observe_summary_transfer(void *, const ReportSpoolFetchCommand &command,
                                      const ReportSpoolResult *result) {
     static SummaryObservation observation;
-    static const uint32_t boot_id = esp_random();
     if (!result) {
         observation = {};
         observation.device_serial = as11_device_service.state().serial_number();
@@ -1329,6 +1329,7 @@ void setup() {
     // Core services
     Memory::begin();
     Log::init();
+    do { boot_id = esp_random(); } while (!boot_id);
     const bool crash_diagnostics_ready = crash_diagnostics.begin();
 
     if (!FactoryReset::run_pending_on_boot(crash_diagnostics)) {
@@ -1727,7 +1728,7 @@ void setup() {
                             as11_device_service);
     time_sync_service.set_history_transfer_activity_callback(
         history_transfer_active, &edf_recorder_manager);
-    firmware_installer.begin();
+    firmware_installer.begin(boot_id);
     firmware_url_source.begin();
     update_checker.begin(config_service.data(), export_task, [](const String &url) {
         ConfigTransactionResult result;

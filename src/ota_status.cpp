@@ -15,6 +15,8 @@ OtaStatusSnapshot collect_ota_status(
     const UpdateCheckerStatus update = update_checker.status();
 
     OtaStatusSnapshot status;
+    status.boot_id = install.boot_id;
+    status.upload_id = install.upload_id;
     status.http_prepare_pending = install.prepare_pending;
     status.http_prepared = install.prepared;
     status.http_active = install.writing;

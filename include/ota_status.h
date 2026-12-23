@@ -10,6 +10,8 @@ class FirmwareUrlSource;
 class UpdateChecker;
 
 struct OtaStatusSnapshot {
+    uint32_t boot_id = 0;
+    uint32_t upload_id = 0;
     bool http_prepare_pending = false;
     bool http_prepared = false;
     bool http_active = false;

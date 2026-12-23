@@ -68,9 +68,11 @@ const char *firmware_install_source_name(FirmwareInstallSource source) {
     }
 }
 
-void FirmwareInstaller::begin() {
+void FirmwareInstaller::begin(uint32_t boot_id) {
     if (!mutex_) mutex_ = xSemaphoreCreateRecursiveMutex();
 
+    status_.boot_id = boot_id;
+    last_upload_id_ = boot_id;
     const auto *running = esp_ota_get_running_partition();
     if (running) status_.running_partition = running->label;
     esp_ota_mark_app_valid_cancel_rollback();
@@ -164,6 +166,7 @@ bool FirmwareInstaller::request_coredump_partition(bool &already_exists,
     }
 
     clear_install_state_locked();
+    status_.upload_id = 0;
     status_.last_error = "";
     // This uses the SDK's already-loaded table; direct flash reads wait for
     // preparation too, since they also disable cache and enter IPC.
@@ -289,6 +292,7 @@ bool FirmwareInstaller::reserve_source(FirmwareInstallSource source,
     }
 
     clear_install_state_locked();
+    status_.upload_id = 0;
     status_.source = source;
     status_.encoding = encoding;
     status_.source_reserved = true;
@@ -310,6 +314,11 @@ bool FirmwareInstaller::owned_by(FirmwareInstallSource source) const {
     return owned;
 }
 
+uint32_t FirmwareInstaller::next_upload_id_locked() {
+    if (!++last_upload_id_) ++last_upload_id_;
+    return last_upload_id_;
+}
+
 bool FirmwareInstaller::request_prepare(size_t image_size,
                                         OtaUploadEncoding encoding,
                                         size_t wire_size,
@@ -328,6 +337,11 @@ bool FirmwareInstaller::request_prepare(size_t image_size,
         status_.source == source && force_install_ == force && prepared_image_size_ == image_size &&
         prepared_encoding_ == encoding && prepared_wire_size_ == wire_size;
     if (same_request && (status_.prepare_pending || status_.prepared)) {
+        // The erase can be reused. A previous client cannot claim this upload.
+        if (source == FirmwareInstallSource::HttpUpload) {
+            status_.upload_id = next_upload_id_locked();
+            status_.last_error = "";
+        }
         unlock();
         return true;
     }
@@ -351,6 +365,8 @@ bool FirmwareInstaller::request_prepare(size_t image_size,
 
     clear_install_state_locked();
     force_install_ = force;
+    status_.upload_id = source == FirmwareInstallSource::HttpUpload
+        ? next_upload_id_locked() : 0;
     status_.source = source;
     status_.encoding = encoding;
     status_.prepare_pending = true;
@@ -501,10 +517,16 @@ bool FirmwareInstaller::begin_write(const String &filename,
                                     size_t image_size,
                                     OtaUploadEncoding encoding,
                                     size_t wire_size,
-                                    FirmwareInstallSource source) {
+                                    FirmwareInstallSource source,
+                                    uint32_t *upload_id) {
     if (wire_size == 0) wire_size = image_size;
 
     if (!lock()) return false;
+    if (upload_id && *upload_id && *upload_id != status_.upload_id) {
+        unlock();
+        return false;
+    }
+
     if (!status_.prepared || status_.source != source ||
         prepared_image_size_ != image_size ||
         prepared_encoding_ != encoding ||
@@ -514,6 +536,7 @@ bool FirmwareInstaller::begin_write(const String &filename,
         return false;
     }
 
+    if (upload_id) *upload_id = status_.upload_id;
     status_.prepared = false;
     status_.writing = true;
     status_.ready = false;
@@ -563,18 +586,27 @@ bool FirmwareInstaller::begin_write(const String &filename,
     return true;
 }
 
-bool FirmwareInstaller::write(size_t index, const uint8_t *data, size_t len) {
+bool FirmwareInstaller::write(size_t index, const uint8_t *data, size_t len,
+                              uint32_t upload_id) {
     if (!lock()) return false;
-    const OtaUploadEncoding encoding = write_encoding_;
-    unlock();
+    if (upload_id && upload_id != status_.upload_id) {
+        unlock();
+        return false;
+    }
 
-    if (encoding == OtaUploadEncoding::Auto) {
-        return write_auto(index, data, len);
+    // Hold the recursive lock across dispatch so an expired writer cannot
+    // touch its successor between the ID check and the flash write.
+    bool ok;
+    if (write_encoding_ == OtaUploadEncoding::Auto) {
+        ok = write_auto(index, data, len);
+    } else if (write_encoding_ == OtaUploadEncoding::Zlib) {
+        ok = write_zlib(index, data, len);
+    } else {
+        ok = write_plain(index, data, len);
     }
-    if (encoding == OtaUploadEncoding::Zlib) {
-        return write_zlib(index, data, len);
-    }
-    return write_plain(index, data, len);
+
+    unlock();
+    return ok;
 }
 
 bool FirmwareInstaller::write_auto(size_t index,
@@ -876,8 +908,13 @@ bool FirmwareInstaller::write_zlib(size_t index,
     return complete;
 }
 
-bool FirmwareInstaller::finish() {
+bool FirmwareInstaller::finish(uint32_t upload_id) {
     if (!lock()) return false;
+    if (upload_id && upload_id != status_.upload_id) {
+        unlock();
+        return false;
+    }
+
     if (!status_.writing || !partition_ || !ota_handle_) {
         if (!status_.last_error.length()) {
             set_error_locked("upload_not_active");
@@ -891,10 +928,9 @@ bool FirmwareInstaller::finish() {
         return false;
     }
 
-    if (write_encoding_ == OtaUploadEncoding::Zlib) {
+    if (write_encoding_ == OtaUploadEncoding::Zlib && !finish_zlib()) {
         unlock();
-        if (!finish_zlib()) return false;
-        if (!lock()) return false;
+        return false;
     }
     if (status_.bytes == 0 ||
         (status_.total_size && status_.bytes != status_.total_size)) {
@@ -1217,6 +1253,7 @@ void FirmwareInstaller::clear_install_state_locked() {
     probe_size_ = 0;
     memset(probe_bytes_, 0, sizeof(probe_bytes_));
     image_magic_checked_ = false;
+    // Keep the upload ID with its final result, including after an abort.
     status_.source = FirmwareInstallSource::None;
     force_install_ = false;
     status_.encoding = OtaUploadEncoding::Auto;

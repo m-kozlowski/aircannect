@@ -215,6 +215,10 @@ void json_add_int(String &out, const char *key, long value, bool comma) {
     json_add_int_impl(out, key, value, comma);
 }
 
+void json_add_uint64(String &out, const char *key, uint64_t value, bool comma) {
+    json_add_uint64_impl(out, key, value, comma);
+}
+
 #endif
 
 void append_json_escaped(LargeTextBuffer &out, const char *value, size_t len) {

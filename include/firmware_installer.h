@@ -28,6 +28,8 @@ bool parse_ota_upload_encoding(const char *value, OtaUploadEncoding &out);
 const char *firmware_install_source_name(FirmwareInstallSource source);
 
 struct FirmwareInstallStatus {
+    uint32_t boot_id = 0;
+    uint32_t upload_id = 0;
     FirmwareInstallSource source = FirmwareInstallSource::None;
     OtaUploadEncoding encoding = OtaUploadEncoding::Auto;
     bool source_reserved = false;
@@ -60,7 +62,7 @@ public:
     using RebootPreparation = bool (*)(void *context);
     static constexpr uint32_t WriteIdleTimeoutSeconds = 60;
 
-    void begin();
+    void begin(uint32_t boot_id);
     void poll(bool reboot_allowed = true, bool therapy_active = false);
 
     // Explicit maintenance of the known AirCANnect flash layout.
@@ -82,13 +84,17 @@ public:
                          FirmwareInstallSource source, bool force = false);
     void poll_prepare(bool as11_quiesced, bool as11_quiesce_timed_out,
                       bool oximetry_suspended);
+    // HTTP passes the expected ID (zero for older clients) and receives
+    // the ID to use for all subsequent callbacks of this request.
     bool begin_write(const String &filename,
                      size_t image_size,
                      OtaUploadEncoding encoding,
                      size_t wire_size,
-                     FirmwareInstallSource source);
-    bool write(size_t index, const uint8_t *data, size_t len);
-    bool finish();
+                     FirmwareInstallSource source,
+                     uint32_t *upload_id = nullptr);
+    bool write(size_t index, const uint8_t *data, size_t len,
+               uint32_t upload_id = 0);
+    bool finish(uint32_t upload_id = 0);
     void abort(const char *reason, bool log_error = true);
 
     // Lifecycle and query
@@ -102,6 +108,7 @@ public:
 
 private:
     // Partition writer
+    uint32_t next_upload_id_locked();
     bool erase_partition_step();
     bool begin_zlib_decoder();
     void reset_zlib_decoder();
@@ -133,6 +140,7 @@ private:
     void *reboot_preparation_context_ = nullptr;
     uint32_t last_progress_log_percent_ = 255;
 
+    uint32_t last_upload_id_ = 0;
     esp_ota_handle_t ota_handle_ = 0;
     uint8_t *write_buffer_ = nullptr;
     const esp_partition_t *partition_ = nullptr;

@@ -67,6 +67,45 @@ class UploadPayload:
     encoding: str
 
 
+@dataclass(frozen=True)
+class PreparedUpload:
+    partition: str
+    boot_id: int | None = None
+    upload_id: int | None = None
+
+    def check_attempt(self, status: dict[str, Any]) -> None:
+        if self.upload_id and (status.get("boot_id") != self.boot_id or
+                               status.get("upload_id") != self.upload_id):
+            die("OTA status belongs to a different upload")
+        if status.get("last_error"):
+            die(f"OTA failed: {status['last_error']}")
+        if self.partition and status.get("partition") != self.partition:
+            die("OTA target partition changed during upload")
+
+    def check_image(self, status: dict[str, Any], payload: UploadPayload) -> None:
+        self.check_attempt(status)
+        if status.get("http_ready") is not True:
+            die("device did not confirm the uploaded image")
+        if (status.get("bytes") != payload.raw_size or
+                status.get("wire_bytes") != payload.wire_size or
+                status.get("encoding") != payload.encoding):
+            die("uploaded size or encoding differs from the prepared image")
+
+    def has_restarted(self, status: dict[str, Any]) -> bool:
+        boot_id = status.get("boot_id")
+        if type(boot_id) is not int or boot_id <= 0:
+            die("cannot confirm ESP restart without a boot ID", code=2)
+        return boot_id != self.boot_id
+
+    def check_running(self, running: str | None) -> None:
+        if not self.partition:
+            return
+        if not running:
+            die("cannot confirm the running partition after reboot", code=2)
+        if running != self.partition:
+            die(f"restarted on {running}, expected {self.partition}", code=2)
+
+
 class MultiTargetOutput:
     def __init__(self, labels: list[str]) -> None:
         self.labels = labels
@@ -365,6 +404,19 @@ def api_path(target: Target, path: str, query: dict[str, Any] | None = None) -> 
     return result
 
 
+def response_json(response: http.client.HTTPResponse) -> dict[str, Any]:
+    raw = response.read()
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        body = None
+    if isinstance(body, dict):
+        return body
+    if 200 <= response.status < 300:
+        raise http.client.HTTPException("invalid JSON response")
+    return {"raw": raw.decode("utf-8", errors="replace")}
+
+
 def request_json(
     target: Target,
     method: str,
@@ -381,12 +433,7 @@ def request_json(
     try:
         conn.request(method, api_path(target, path, query), headers=headers)
         response = conn.getresponse()
-        raw = response.read()
-        try:
-            body = json.loads(raw.decode("utf-8") if raw else "{}")
-        except json.JSONDecodeError:
-            body = {"raw": raw.decode("utf-8", errors="replace")}
-        return response.status, body
+        return response.status, response_json(response)
     finally:
         conn.close()
 
@@ -533,7 +580,7 @@ def prepare_upload(
     timeout: float,
     prepare_timeout: float,
     force: bool = False,
-) -> None:
+) -> PreparedUpload:
     query = {"size": str(payload.raw_size)}
     if force:
         status, capabilities = request_json(target, "GET", "/api/ota", auth=auth, timeout=timeout)
@@ -557,22 +604,38 @@ def prepare_upload(
     if status not in (200, 202):
         die("prepare failed: " + describe_ota_error(status, body))
 
+    prepared = PreparedUpload(body.get("partition", ""), body.get("boot_id"),
+                              body.get("upload_id"))
+    if "boot_id" in body or "upload_id" in body:
+        identifiers = (prepared.boot_id, prepared.upload_id)
+        if (not prepared.partition or
+                any(type(value) is not int or value <= 0 for value in identifiers)):
+            die("prepare failed: missing upload or boot identity")
+
     deadline = time.monotonic() + prepare_timeout
     while True:
+        prepared.check_attempt(body)
         if body.get("http_prepared"):
-            partition = body.get("partition") or "--"
-            emit(f"prepared: partition={partition}")
-            return
-        if body.get("last_error"):
-            die(f"prepare failed: {body['last_error']}")
+            if not prepared.partition:
+                prepared = PreparedUpload(body.get("partition", ""))
+            emit(f"prepared: partition={prepared.partition or '--'}")
+            return prepared
         if not body.get("http_prepare_pending"):
             die("prepare did not enter pending/prepared state")
-        if time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             die("prepare timed out")
-        time.sleep(0.25)
-        status, body = request_json(
-            target, "GET", "/api/ota", auth=auth, timeout=timeout
-        )
+        time.sleep(min(0.25, remaining))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            die("prepare timed out")
+        try:
+            status, body = request_json(
+                target, "GET", "/api/ota", auth=auth, timeout=min(timeout, remaining)
+            )
+        except (OSError, http.client.HTTPException):
+            # Only repeat the status read. The ESP already accepted preparation.
+            continue
         if status >= 400:
             die("status poll failed: " + describe_ota_error(status, body))
 
@@ -613,10 +676,11 @@ def upload_multipart(
     target: Target,
     *,
     payload: UploadPayload,
+    prepared: PreparedUpload,
     auth: str | None,
     timeout: float,
     chunk_size: int,
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
     boundary = "----aircannect-" + uuid.uuid4().hex
     filename = payload.filename
     prefix = (
@@ -640,6 +704,8 @@ def upload_multipart(
     conn = make_connection(target, timeout)
     try:
         query = {"size": str(payload.raw_size)}
+        if prepared.upload_id:
+            query["upload_id"] = str(prepared.upload_id)
         if payload.encoding != "plain":
             query["encoding"] = payload.encoding
             query["wire_size"] = str(payload.wire_size)
@@ -666,14 +732,28 @@ def upload_multipart(
         print_progress(payload.wire_size, payload.wire_size, force=True)
         finish_status()
 
-        response = conn.getresponse()
-        raw = response.read()
+        # A disconnect before the closing boundary is an incomplete send.
+        # Only a missing reply after that point can be resolved by status.
+        response = None
         try:
-            body = json.loads(raw.decode("utf-8") if raw else "{}")
-        except json.JSONDecodeError:
-            body = {"raw": raw.decode("utf-8", errors="replace")}
-        if response.status >= 300:
-            die("upload failed: " + describe_ota_error(response.status, body))
+            response = conn.getresponse()
+            body = response_json(response)
+            if response.status >= 500:
+                raise http.client.HTTPException(describe_ota_error(response.status, body))
+            if response.status >= 300:
+                die("upload failed: " + describe_ota_error(response.status, body))
+        except (OSError, http.client.HTTPException) as error:
+            if response and 400 <= response.status < 500:
+                die(f"upload rejected: HTTP {response.status}")
+            if not prepared.upload_id:
+                die(f"upload reply lost ({error}), installation unconfirmed")
+            emit(f"upload reply lost ({error}), checking device status")
+            return None
+
+        if prepared.upload_id:
+            prepared.check_image(body, payload)
+        else:
+            prepared.check_attempt(body)
         return body
     finally:
         conn.close()
@@ -699,6 +779,8 @@ def wait_for_reboot(
     auth: str | None,
     timeout: float,
     reboot_timeout: float,
+    prepared: PreparedUpload | None = None,
+    unconfirmed: UploadPayload | None = None,
 ) -> None:
     emit("waiting for reboot/API...")
     deadline = time.monotonic() + reboot_timeout
@@ -713,25 +795,41 @@ def wait_for_reboot(
                 target, "GET", "/api/ota", auth=auth,
                 timeout=min(timeout, 1.0, remaining),
             )
-            if status != 200 or body.get("reboot_pending") or body.get("http_ready"):
+            if status != 200:
                 continue
+            running = body.get("running_partition")
+            if prepared and prepared.boot_id:
+                if not prepared.has_restarted(body):
+                    if body.get("http_ready") and unconfirmed:
+                        prepared.check_image(body, unconfirmed)
+                        unconfirmed = None
+                    else:
+                        prepared.check_attempt(body)
+                    continue
+            else:
+                # Older firmware and URL updates may only expose uptime.
+                if body.get("reboot_pending") or body.get("http_ready"):
+                    continue
 
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            status, body = request_json(
-                target, "GET", "/api/status", auth=auth,
-                timeout=min(timeout, 1.0, remaining),
-            )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                status, body = request_json(
+                    target, "GET", "/api/status", auth=auth,
+                    timeout=min(timeout, 1.0, remaining),
+                )
+                uptime = body.get("uptime")
+                expected_uptime = baseline[0] + time.monotonic() - baseline[1]
+                if (status != 200 or type(uptime) is not int or uptime < 0
+                        or uptime >= expected_uptime - 2):
+                    continue
         except (OSError, http.client.HTTPException, socket.timeout):
             continue
 
-        uptime = body.get("uptime")
-        expected_uptime = baseline[0] + time.monotonic() - baseline[1]
-        if (status == 200 and type(uptime) is int and uptime >= 0
-                and uptime < expected_uptime - 2):
-            emit(f"reboot confirmed, version={body.get('version', 'unknown')}")
-            return
+        if prepared:
+            prepared.check_running(running)
+        emit(f"reboot confirmed, version={body.get('version', 'unknown')}")
+        return
     die("timed out waiting for confirmed device restart", code=2)
 
 
@@ -1001,7 +1099,7 @@ def main() -> int:
         baseline = None if args.no_wait else read_reboot_baseline(
             target, auth=authorization, timeout=args.timeout
         )
-        prepare_upload(
+        prepared = prepare_upload(
             target,
             payload=payload,
             auth=authorization,
@@ -1012,20 +1110,36 @@ def main() -> int:
         body = upload_multipart(
             target,
             payload=payload,
+            prepared=prepared,
             auth=authorization,
             timeout=max(args.timeout, 60.0),
             chunk_size=args.chunk_size,
         )
-        partition = body.get("partition") or "--"
-        emit(
-            f"upload complete: bytes={body.get('bytes', size)} "
-            f"wire_bytes={body.get('wire_bytes', payload.wire_size)} "
-            f"partition={partition}"
-        )
+        if body is None and baseline is None:
+            # --no-wait permits one status read, never a reboot wait.
+            status, body = request_json(
+                target, "GET", "/api/ota", auth=authorization, timeout=args.timeout
+            )
+            if status != 200:
+                die("upload unconfirmed: " + describe_ota_error(status, body))
+            if prepared.has_restarted(body):
+                prepared.check_running(body.get("running_partition"))
+                emit(f"reboot confirmed, version={body.get('version', 'unknown')}")
+                return
+            prepared.check_image(body, payload)
+
+        if body is not None:
+            emit(
+                f"upload complete: bytes={body.get('bytes', size)} "
+                f"wire_bytes={body.get('wire_bytes', payload.wire_size)} "
+                f"partition={prepared.partition or '--'}"
+            )
         if baseline is not None:
             wait_for_reboot(
                 target,
                 baseline=baseline,
+                prepared=prepared,
+                unconfirmed=payload if body is None else None,
                 auth=authorization,
                 timeout=args.timeout,
                 reboot_timeout=args.reboot_timeout,

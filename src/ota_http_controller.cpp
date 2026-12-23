@@ -5,6 +5,7 @@
 #include "http_route_registry.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <new>
 #include <string.h>
 #include <utility>
@@ -84,7 +85,8 @@ bool ota_status_active(const OtaStatusSnapshot &status) {
 
 bool same_ota_status(const OtaStatusSnapshot &lhs,
                      const OtaStatusSnapshot &rhs) {
-    return lhs.http_prepare_pending == rhs.http_prepare_pending &&
+    return lhs.boot_id == rhs.boot_id && lhs.upload_id == rhs.upload_id &&
+           lhs.http_prepare_pending == rhs.http_prepare_pending &&
            lhs.http_prepared == rhs.http_prepared &&
            lhs.http_active == rhs.http_active &&
            lhs.http_ready == rhs.http_ready &&
@@ -116,6 +118,8 @@ template <typename JsonOut>
 void build_ota_json(JsonOut &json, const OtaStatusSnapshot &ota) {
     json = "{";
     json_add_string(json, "version", aircannect_version(), false);
+    json_add_uint64(json, "boot_id", ota.boot_id);
+    json_add_uint64(json, "upload_id", ota.upload_id);
     json_add_string(json, "release_target", AC_OTA_RELEASE_TARGET);
     json += ",\"upload_encodings\":[\"auto\",\"plain\",\"zlib\"]";
     json_add_bool(json, "url_update", true);
@@ -476,15 +480,16 @@ void OtaHttpController::register_routes(HttpRouteRegistry &server) {
     server.on(
         AsyncURIMatcher::exact("/api/ota/upload"), HTTP_POST,
         [this](AsyncWebServerRequest *request) {
-            if (request->isSent()) return;
+            if (request->isSent() || request->getResponse()) return;
 
-            if (url_source_->active()) {
+            const auto *id = static_cast<const uint32_t *>(request->_tempObject);
+            if (!id || !*id) {
                 request->send(409, "application/json",
-                              "{\"error\":\"ota_busy\"}");
+                              "{\"error\":\"ota_prepare_required\"}");
                 return;
             }
 
-            const bool ok = installer_->finish();
+            const bool ok = installer_->finish(*id);
             request_snapshot();
             send_esp_status(
                 request,
@@ -495,10 +500,11 @@ void OtaHttpController::register_routes(HttpRouteRegistry &server) {
         [this](AsyncWebServerRequest *request, const String &filename,
                size_t index, uint8_t *data, size_t length, bool final) {
             // The parser may deliver more callbacks after aborting this request.
-            if (request->isSent()) return;
+            if (request->isSent() || request->getResponse()) return;
 
+            auto *id = static_cast<uint32_t *>(request->_tempObject);
             if (index == 0) {
-                if (url_source_->active()) {
+                if (id || url_source_->active()) {
                     request->abort();
                     return;
                 }
@@ -506,10 +512,25 @@ void OtaHttpController::register_routes(HttpRouteRegistry &server) {
                 size_t image_size = 0;
                 size_t wire_size = 0;
                 OtaUploadEncoding encoding = OtaUploadEncoding::Auto;
+                size_t expected = 0;
+                if (!http_size_arg(request, "upload_id", 0, UINT32_MAX, expected) ||
+                    (!expected && request->hasArg("upload_id"))) {
+                    reject_ota_args(request, "invalid_upload_id");
+                    return;
+                }
                 if (parse_ota_args(request, image_size, encoding, wire_size)) {
                     request->abort();
                     return;
                 }
+
+                // ESPAsyncWebServer frees _tempObject with the request.
+                id = static_cast<uint32_t *>(std::malloc(sizeof(uint32_t)));
+                if (!id) {
+                    request->abort();
+                    return;
+                }
+                request->_tempObject = id;
+                *id = expected;
 
                 // Use the upload's idle limit instead of the short-request timeout.
                 request->client()->setRxTimeout(
@@ -517,13 +538,14 @@ void OtaHttpController::register_routes(HttpRouteRegistry &server) {
 
                 if (!installer_->begin_write(
                         filename, image_size, encoding, wire_size,
-                        FirmwareInstallSource::HttpUpload)) {
-                    request->abort();
+                        FirmwareInstallSource::HttpUpload, id)) {
+                    send_esp_status(request, collect_ota_status(
+                        *installer_, *url_source_, *update_checker_), 409);
                     return;
                 }
             }
 
-            if (!installer_->write(index, data, length)) {
+            if (!id || !installer_->write(index, data, length, *id)) {
                 request->abort();
                 return;
             }
