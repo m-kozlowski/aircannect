@@ -223,6 +223,7 @@ private:
 
         uint32_t operation_generation = 0;
         bool ok = false;
+        bool reply_lost = false;
         bool performed = false;
         bool has_more = false;
         bool retryable = false;
@@ -331,6 +332,8 @@ private:
     bool reserve_staged_locked(size_t needed);
     bool add_staged_locked(const char *hash);
     void clear_staged_locked();
+    ExportStep finish_upload_locked(const SleepHqUploadResult &upload);
+    ExportStep verify_upload_locked(const BlockingResult &page);
 
     // remote file cache
     bool remote_file_cache_contains_locked() const;
@@ -445,6 +448,8 @@ private:
     bool resuming_import_ = false;
     bool resumed_import_accepts_files_ = false;
     bool resumed_import_complete_ = false;
+    bool resumed_import_idle_ = false;
+    bool process_reply_lost_ = false;
     uint32_t import_file_next_page_ = 1;
     bool validating_staged_hash_ = false;
     bool followup_active_ = false;

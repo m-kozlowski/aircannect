@@ -5,6 +5,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <esp_rom_md5.h>
+#include <esp_transport.h>
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
@@ -21,6 +22,10 @@
 
 namespace aircannect {
 namespace {
+
+// ON_HEADER comes too late to detect a partial HTTP status line. Observe
+// only synchronous header reads on the calling task, across EAGAINs.
+thread_local int *first_read = nullptr;
 
 static constexpr const char *SLEEPHQ_HOST = "sleephq.com";
 static constexpr uint32_t SLEEPHQ_CONNECT_TIMEOUT_MS = 10000;
@@ -121,11 +126,20 @@ uint32_t parse_retry_after(const char *header) {
 
 }  // namespace
 
+extern "C" int __real_esp_transport_read(esp_transport_handle_t, char *, int, int);
+extern "C" int __wrap_esp_transport_read(esp_transport_handle_t transport,
+                                         char *buffer, int length, int timeout_ms) {
+    const int n = __real_esp_transport_read(transport, buffer, length, timeout_ms);
+    if (first_read && !*first_read) *first_read = n;
+    return n;
+}
+
 SleepHqClient::~SleepHqClient() {
     disconnect();
 }
 
 void SleepHqClient::set_error(const char *error) {
+    drop_ = Drop::None;
     copy_cstr(last_error_, sizeof(last_error_), error ? error : "");
 }
 
@@ -202,6 +216,9 @@ void SleepHqClient::trace_http(const char *stage) const {
 esp_err_t SleepHqClient::http_event(esp_http_client_event_t *event) {
     auto *self = static_cast<SleepHqClient *>(event->user_data);
     if (!self) return ESP_OK;
+
+    // IDF can establish a new connection on an existing handle.
+    if (event->event_id == HTTP_EVENT_ON_CONNECTED) self->reused_transport_ = false;
 
     if (event->event_id == HTTP_EVENT_ON_HEADER && event->header_key && event->header_value &&
         !strcasecmp(event->header_key, "Retry-After")) {
@@ -284,6 +301,7 @@ bool SleepHqClient::open_request(
         512, authorize ? access_token_.length() + 32 : 0);
     if (client_ && header_capacity > header_capacity_) disconnect();
 
+    reused_transport_ = client_ != nullptr;
     if (!client_) {
         if (!tls_heap_available()) return false;
 
@@ -364,6 +382,18 @@ bool SleepHqClient::open_request(
             const esp_err_t tls_result =
                 esp_http_client_get_and_clear_last_tls_error(
                     client_, &tls_error, &tls_flags);
+
+            // open() sends headers only. A bodyless POST may already
+            // have reached the server when a header write fails.
+            if (reused_transport_ && !strcmp(last_error_, "connect_failed")) {
+                if (opened == ESP_ERR_HTTP_WRITE_DATA) {
+                    drop_ = content_length ? Drop::BeforeBody : Drop::BeforeReply;
+                } else if (http_method == HTTP_METHOD_GET && opened == ESP_ERR_HTTP_CONNECT &&
+                           socket_error == ECONNRESET && !tls_error && !tls_flags) {
+                    drop_ = Drop::BeforeReply;
+                }
+            }
+
             Log::logf(CAT_EXPORT, LOG_WARN,
                       "[SLEEPHQ] HTTP open failed method=%.4s path=%.120s error=%.48s\n",
                       method, path, last_error_);
@@ -444,6 +474,17 @@ bool SleepHqClient::consume_body(
     return append_body(out, reinterpret_cast<const char *>(data), len);
 }
 
+template <typename Attempt>
+bool SleepHqClient::with_reconnect(bool read_only, Attempt attempt) {
+    if (attempt()) return true;
+    if (drop_ == Drop::None || (!read_only && reply_lost())) return false;
+
+    // The failed transport was closed. A new open checks both the operation
+    // deadline and TLS memory admission again. Never replay a submitted POST.
+    Log::logf(CAT_EXPORT, LOG_DEBUG, "[SLEEPHQ] reconnecting after %s\n", last_error_);
+    return attempt();
+}
+
 bool SleepHqClient::raw_request(const char *method,
                                 const char *path,
                                 const char *body,
@@ -456,24 +497,22 @@ bool SleepHqClient::raw_request(const char *method,
     out.status = 0;
     out.unauthorized = false;
     out.body.clear();
-    set_error("");
-
     const size_t body_len = body ? strlen(body) : 0;
-    if (!open_request(method, path, content_type, authorize, body_len,
-                      operation)) {
-        return false;
-    }
-
-    if (body_len && !write_all(body, body_len, operation)) {
-        disconnect();
-        return false;
-    }
+    return with_reconnect(method && !strcmp(method, "GET"), [&] {
+        set_error("");
+        if (!open_request(method, path, content_type, authorize, body_len, operation))
+            return false;
+        if (body_len && !write_all(body, body_len, operation)) {
+            disconnect();
+            return false;
+        }
 
 #if AC_STACK_PROFILE_ENABLED
-    trace_http("request_sent");
+        trace_http("request_sent");
 #endif
 
-    return read_response(out, body_callback, body_ctx, operation);
+        return read_response(out, body_callback, body_ctx, operation);
+    });
 }
 
 bool SleepHqClient::read_response(SleepHqHttpResponse &out,
@@ -483,13 +522,16 @@ bool SleepHqClient::read_response(SleepHqHttpResponse &out,
     esp_http_client_set_timeout_ms(client_, SLEEPHQ_READ_WAIT_MS);
     uint32_t progress_ms = millis();
     int64_t content_length = -1;
+    int first = 0;
     while (true) {
         if (!operation_allows(operation, "headers")) {
             disconnect();
             return false;
         }
 
+        first_read = &first;
         content_length = esp_http_client_fetch_headers(client_);
+        first_read = nullptr;
         if (!operation_allows(operation, "headers") || last_error_[0]) {
             disconnect();
             return false;
@@ -499,6 +541,9 @@ bool SleepHqClient::read_response(SleepHqHttpResponse &out,
             static_cast<uint32_t>(millis() - progress_ms) >=
                 SLEEPHQ_HTTP_TIMEOUT_MS) {
             set_error("response_header_failed");
+            if (reused_transport_ && (first == ERR_TCP_TRANSPORT_CONNECTION_CLOSED_BY_FIN ||
+                                      first == ERR_TCP_TRANSPORT_CONNECTION_FAILED))
+                drop_ = Drop::BeforeReply;
             disconnect();
             return false;
         }
@@ -652,6 +697,8 @@ bool SleepHqClient::authenticate(
     if (!raw_request("POST", "/oauth/token", body.c_str(),
                      "application/x-www-form-urlencoded", false, response,
                      nullptr, nullptr, operation)) {
+        // The authorized request has not been submitted.
+        drop_ = Drop::None;
         return false;
     }
     return parse_token(response);
@@ -1120,7 +1167,8 @@ bool SleepHqClient::upload_file(const SleepHqUploadRequest &request,
     }
 
     SleepHqHttpResponse response;
-    if (upload_file_once(request, out, response)) return true;
+    auto upload = [&] { return upload_file_once(request, out, response); };
+    if (with_reconnect(false, upload)) return true;
     if (!response.unauthorized) return false;
 
     access_token_.clear();
@@ -1129,7 +1177,7 @@ bool SleepHqClient::upload_file(const SleepHqUploadRequest &request,
         !authenticate(request.operation)) {
         return false;
     }
-    return upload_file_once(request, out, response);
+    return with_reconnect(false, upload);
 }
 
 bool SleepHqClient::list_processed_day_files(uint32_t team_id,
@@ -1352,7 +1400,10 @@ bool SleepHqClient::get_import(
                  nullptr, nullptr, operation)) {
         return false;
     }
-    return parse_import(response, out);
+    if (!parse_import(response, out)) return false;
+    if (out.id == import_id) return true;
+    set_error("import_id_mismatch");
+    return false;
 }
 
 bool SleepHqClient::parse_machine_list(const SleepHqHttpResponse &response,
@@ -1412,9 +1463,11 @@ bool SleepHqClient::parse_import(const SleepHqHttpResponse &response,
     JsonObjectConst attributes =
         doc["data"]["attributes"].as<JsonObjectConst>();
     JsonVariantConst processed_at = attributes["processed_at"];
-    out.accepts_files = strcasecmp(out.status, "uploading") == 0 &&
-                        processed_at.is<JsonVariantConst>() &&
-                        processed_at.isNull();
+    const bool unprocessed = processed_at.is<JsonVariantConst>() && processed_at.isNull();
+    out.accepts_files = unprocessed && !strcasecmp(out.status, "uploading");
+    out.idle = out.accepts_files || (unprocessed &&
+        (!strcasecmp(out.status, "created") || !strcasecmp(out.status, "new") ||
+         !strcasecmp(out.status, "ready") || !strcasecmp(out.status, "uploaded")));
 
     set_error("");
     return true;

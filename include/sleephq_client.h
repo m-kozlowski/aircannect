@@ -35,6 +35,7 @@ struct SleepHqImportInfo {
     uint32_t id = 0;
     char status[AC_SLEEPHQ_STATUS_MAX] = {};
     Text failed_reason;
+    bool idle = false;
     bool accepts_files = false;
 };
 
@@ -79,6 +80,7 @@ public:
     void disconnect();
     const char *last_error() const { return last_error_; }
     uint32_t retry_after_ms() const { return retry_after_ms_; }
+    bool reply_lost() const { return drop_ == Drop::BeforeReply; }
 
     bool authenticate(const BackgroundOperationControl *operation = nullptr);
     bool resolve_team_id(
@@ -136,6 +138,10 @@ public:
         const BackgroundOperationControl *operation = nullptr);
 
 private:
+    enum class Drop : uint8_t { None, BeforeBody, BeforeReply };
+
+    template <typename Attempt>
+    bool with_reconnect(bool read_only, Attempt attempt);
     bool request(const char *method,
                  const char *path,
                  const char *body,
@@ -213,6 +219,8 @@ private:
     uint32_t oximetry_device_id_ = 0;
     esp_http_client_handle_t client_ = nullptr;
     size_t header_capacity_ = 0;
+    Drop drop_ = Drop::None;
+    bool reused_transport_ = false;
 #if AC_STACK_PROFILE_ENABLED
     TlsMemory::Measurement tls_measurement_;
     uint32_t request_started_ms_ = 0;

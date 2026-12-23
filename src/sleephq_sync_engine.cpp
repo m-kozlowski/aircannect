@@ -36,6 +36,7 @@ uint64_t night_file_digest(const char *path, const char *content_hash) {
 }
 
 static constexpr uint32_t SLEEPHQ_IMPORT_POLL_INTERVAL_MS = 2000;
+static constexpr uint32_t SLEEPHQ_IDLE_RECHECK_MS = 5000;
 // SleepHQ import processing is asynchronous server-side work. Per-day EDF
 // imports can stay in "unpacking" briefly after upload completes, but a long
 // wait hides a stuck server-side import.
@@ -81,6 +82,11 @@ uint32_t sleep_hq_upload_timeout_ms(uint64_t size) {
         timeout_ms = SLEEPHQ_UPLOAD_MAX_TIMEOUT_MS;
     }
     return static_cast<uint32_t>(timeout_ms);
+}
+
+const char *relative_directory(const char *path) {
+    if (*path == '.' && (!path[1] || path[1] == '/')) ++path;
+    return *path == '/' ? path + 1 : path;
 }
 
 bool upload_location(bool oximetry, const char *path, const char *alias,
@@ -188,6 +194,7 @@ const char *sleephq_sync_state_name(SleepHqSyncState state) {
 void SleepHqSyncEngine::BlockingResult::reset() {
     operation_generation = 0;
     ok = false;
+    reply_lost = false;
     performed = false;
     has_more = false;
     retryable = false;
@@ -973,6 +980,7 @@ void SleepHqSyncEngine::reset_run_locked(bool keep_status) {
     resuming_import_ = false;
     resumed_import_accepts_files_ = false;
     resumed_import_complete_ = false;
+    resumed_import_idle_ = process_reply_lost_ = false;
     import_file_next_page_ = 1;
     validating_staged_hash_ = false;
     followup_active_ = false;
@@ -1360,6 +1368,7 @@ void SleepHqSyncEngine::reset_import_batch_locked() {
 }
 
 void SleepHqSyncEngine::complete_import_batch_reset_locked() {
+    resumed_import_idle_ = process_reply_lost_ = false;
     if (deferred_files_.empty()) submission_day_[0] = 0;
     else if (!oximetry_source_) identify_submission_day_locked();
     submission_key_[0] = 0;
@@ -2387,6 +2396,7 @@ void SleepHqSyncEngine::complete_inflight_load_locked() {
               static_cast<unsigned>(staged_count_));
     import_batch_active_ = true;
     resuming_import_ = true;
+    status_.import_status[0] = 0;
     replan_after_import_ = true;
     import_file_next_page_ = 1;
     import_process_started_ms_ = nonzero_millis(millis());
@@ -2971,6 +2981,54 @@ bool SleepHqSyncEngine::add_staged_locked(const char *hash) {
     entry.mtime = file.mtime;
     entry.import_id = status_.import_id;
     return true;
+}
+
+ExportStep SleepHqSyncEngine::finish_upload_locked(const SleepHqUploadResult &upload) {
+    if (!oximetry_source_ && !add_staged_locked(upload.content_hash)) {
+        fail_locked("staged_alloc");
+        return ExportStep::Idle;
+    }
+    status_.bytes_uploaded += upload.bytes;
+    status_.files_uploaded++;
+    clear_current_file_locked();
+    if (oximetry_source_) {
+        const auto &day = inventory_session_.datalog_day();
+        if (day && day->separate_imports()) {
+            replan_after_import_ = true;
+            phase_ = WorkPhase::ProcessImport;
+        } else {
+            phase_ = WorkPhase::NextFile;
+        }
+        return ExportStep::Working;
+    }
+    if (!prepare_inflight_write_locked(InflightPhase::Uploading,
+                                       WorkPhase::NextFile)) {
+        fail_locked("inflight_write_failed");
+        return ExportStep::Idle;
+    }
+    return ExportStep::Working;
+}
+
+ExportStep SleepHqSyncEngine::verify_upload_locked(const BlockingResult &page) {
+    const auto &file = current_file_.state();
+    SleepHqRemoteFile remote;
+    for (size_t i = 0; page.remote_files.get(i, remote); ++i) {
+        if (remote.size != file.size || strcmp(remote.name, file.name) ||
+            strcmp(remote.content_hash, file.content_hash) ||
+            strcasecmp(relative_directory(remote.path), relative_directory(file.sleep_path))) continue;
+
+        SleepHqUploadResult confirmed;
+        confirmed.bytes = file.attach_by_hash ? 0 : file.size;
+        copy_cstr(confirmed.content_hash, sizeof(confirmed.content_hash), file.content_hash);
+        return finish_upload_locked(confirmed);
+    }
+
+    if (page.has_more) {
+        ++import_file_next_page_;
+        return ExportStep::Working;
+    }
+    fail_locked("upload_not_confirmed");
+    return ExportStep::Idle;
 }
 
 bool SleepHqSyncEngine::remote_file_cache_contains_locked() const {
@@ -3565,10 +3623,7 @@ void SleepHqSyncEngine::execute_blocking_phase(WorkPhase phase,
 
             auto collect = [](void *ctx, const SleepHqRemoteFile &file) {
                 auto &page = *static_cast<DayPage *>(ctx);
-                const char *path = file.path;
-                if (!strncmp(path, "./", 2)) ++path;
-                if (*path == '/') ++path;
-                if (strcasecmp(path, page.directory + 2)) return true;
+                if (strcasecmp(relative_directory(file.path), page.directory + 2)) return true;
 
                 SleepHqRemoteFile matched = file;
                 copy_cstr(matched.path, sizeof(matched.path), page.directory);
@@ -3623,9 +3678,18 @@ void SleepHqSyncEngine::execute_blocking_phase(WorkPhase phase,
                 attach.content_hash = file.content_hash;
                 if (client_.attach_file(attach, result.upload, &operation)) {
                     attached = true;
-                } else if (client_.retry_after_ms() && !strcmp(client_.last_error(), "http_429")) {
-                    copy_cstr(result.error, sizeof(result.error), client_.last_error());
-                    return;
+                } else {
+                    // Send the payload only after SleepHQ declined the hash.
+                    // A missing response does not mean the attach failed.
+                    const char *reason = client_.last_error();
+                    if (strcmp(reason, "http_400") && strcmp(reason, "http_406") &&
+                        strcmp(reason, "http_422")) {
+                        result.reply_lost = client_.reply_lost();
+                        copy_cstr(result.upload.content_hash, sizeof(result.upload.content_hash),
+                                  file.content_hash);
+                        copy_cstr(result.error, sizeof(result.error), reason);
+                        return;
+                    }
                 }
             }
 
@@ -3651,6 +3715,7 @@ void SleepHqSyncEngine::execute_blocking_phase(WorkPhase phase,
                 request.ctx = &upload_reader;
                 request.operation = &operation;
                 if (!client_.upload_file(request, result.upload)) {
+                    result.reply_lost = client_.reply_lost();
                     copy_cstr(result.error,
                               sizeof(result.error),
                               client_.last_error());
@@ -3669,6 +3734,7 @@ void SleepHqSyncEngine::execute_blocking_phase(WorkPhase phase,
                                                nullptr,
                                                &operation);
             if (!result.ok) {
+                result.reply_lost = client_.reply_lost();
                 copy_cstr(result.error,
                           sizeof(result.error),
                           client_.last_error());
@@ -3734,6 +3800,20 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
         return status_.pending ? ExportStep::Waiting : ExportStep::Idle;
     }
 
+    if (result.reply_lost && phase == WorkPhase::UploadFile && result.upload.content_hash[0]) {
+        const auto *prior = find_staged_locked(current_file_.state().path);
+        // A pre-existing association cannot confirm a second write. Oximetry
+        // stages the local mapping before sending, without remote_present.
+        if (!prior || (oximetry_source_ && !prior->remote_present)) {
+            current_file_.close(result.upload.bytes != 0);
+            current_file_.set_content_hash(result.upload.content_hash);
+            current_file_.set_attach_by_hash(result.upload.bytes == 0);
+            import_file_next_page_ = 1;
+            phase_ = WorkPhase::FetchImportFiles;
+            return ExportStep::Working;
+        }
+    }
+
     // Rate limiting also applies to the requests used for optional remote checks.
     if (!result.ok && client_.retry_after_ms() && !strcmp(result.error, "http_429")) {
         current_file_.close(false);
@@ -3766,7 +3846,7 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
         return ExportStep::Working;
     }
 
-    if (!result.ok) {
+    if (!result.ok && !(phase == WorkPhase::ProcessImport && result.reply_lost && !process_reply_lost_)) {
         current_file_.close(false);
         if (phase == WorkPhase::ReadIdentification) {
             Log::logf(CAT_EXPORT,
@@ -4029,6 +4109,7 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
             return ExportStep::Working;
 
         case WorkPhase::FetchImportFiles:
+            if (!resuming_import_) return verify_upload_locked(result);
             if (!merge_import_files_locked(result.remote_files)) {
                 fail_locked("import_file_reconcile_failed");
                 return ExportStep::Idle;
@@ -4059,6 +4140,10 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
                 complete_import_batch_reset_locked();
                 return ExportStep::Working;
             }
+            if (resumed_import_idle_ && !resumed_import_accepts_files_ && staged_count_) {
+                phase_ = WorkPhase::ProcessImport;
+                return ExportStep::Working;
+            }
             if (!prepare_inflight_write_locked(
                     resumed_import_accepts_files_ ? InflightPhase::Uploading
                                                   : InflightPhase::Processing,
@@ -4071,31 +4156,10 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
             return ExportStep::Working;
 
         case WorkPhase::UploadFile:
-            if (!oximetry_source_ && !add_staged_locked(result.upload.content_hash)) {
-                fail_locked("staged_alloc");
-                return ExportStep::Idle;
-            }
-            status_.bytes_uploaded += result.upload.bytes;
-            status_.files_uploaded++;
-            clear_current_file_locked();
-            if (oximetry_source_) {
-                const auto &day = inventory_session_.datalog_day();
-                if (day && day->separate_imports()) {
-                    replan_after_import_ = true;
-                    phase_ = WorkPhase::ProcessImport;
-                } else {
-                    phase_ = WorkPhase::NextFile;
-                }
-                return ExportStep::Working;
-            }
-            if (!prepare_inflight_write_locked(InflightPhase::Uploading,
-                                               WorkPhase::NextFile)) {
-                fail_locked("inflight_write_failed");
-                return ExportStep::Idle;
-            }
-            return ExportStep::Working;
+            return finish_upload_locked(result.upload);
 
         case WorkPhase::ProcessImport:
+            process_reply_lost_ = result.reply_lost;
             import_process_started_ms_ = nonzero_millis(millis());
             import_poll_due_ms_ = import_process_started_ms_;
             status_.import_status[0] = '\0';
@@ -4115,12 +4179,28 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
             copy_cstr(status_.import_status,
                       sizeof(status_.import_status),
                       result.import.status);
-            if (result.import.id) status_.import_id = result.import.id;
             status_.updated_ms = now;
+
+            // A just-accepted process_files can still appear idle. Require
+            // a second reading of this ID before submitting anything else.
+            if (result.import.idle && (resuming_import_ || process_reply_lost_)) {
+                if (!*previous_status) {
+                    import_poll_due_ms_ = now + SLEEPHQ_IDLE_RECHECK_MS;
+                    phase_ = WorkPhase::WaitImport;
+                    return ExportStep::Waiting;
+                }
+                if (!resuming_import_) {
+                    phase_ = WorkPhase::ProcessImport;
+                    return ExportStep::Working;
+                }
+            } else {
+                process_reply_lost_ = false;
+            }
 
             const auto kind = sleephq_classify_import_status(result.import.status);
             if (resuming_import_ && kind != SleepHqImportStatusKind::Failure) {
                 resumed_import_accepts_files_ = result.import.accepts_files;
+                resumed_import_idle_ = result.import.idle;
                 resumed_import_complete_ = kind == SleepHqImportStatusKind::Success;
                 phase_ = WorkPhase::FetchImportFiles;
                 return ExportStep::Working;
