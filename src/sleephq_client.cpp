@@ -641,7 +641,26 @@ bool SleepHqClient::parse_uint32_field(const char *text, uint32_t &out) {
 bool SleepHqClient::resolve_team_id(
     uint32_t &team_id,
     const BackgroundOperationControl *operation) {
-    if (parse_uint32_field(config_.team_id, team_id)) return true;
+    if (config_.team_id[0]) {
+        uint32_t selected = 0;
+        if (!parse_uint32_field(config_.team_id, selected) || !selected) {
+            set_error("team_id_invalid");
+            return false;
+        }
+
+        // A configured ID says nothing about account access. A successful
+        // team-scoped request is sufficient even for an empty account.
+        size_t count = 0;
+        bool more = false;
+        if (!list_team_machines(selected, 1, 1,
+                                [](void *, const SleepHqMachine &) { return true; },
+                                nullptr, count, more, operation)) {
+            return false;
+        }
+
+        team_id = selected;
+        return true;
+    }
 
     SleepHqHttpResponse response;
     if (!request("GET", "/api/v1/me", nullptr, nullptr, true, response,

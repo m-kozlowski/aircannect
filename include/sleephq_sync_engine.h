@@ -107,6 +107,7 @@ public:
 
     // export task
     ExportStep step();
+    ExportStep test_connection(ExportConnectionTest &test);
     bool release_media();
 
     // configuration/gates

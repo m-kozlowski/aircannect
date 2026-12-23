@@ -1,6 +1,7 @@
 #include "storage_smb_client.h"
 
 #include <Arduino.h>
+#include <esp_random.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -22,6 +23,7 @@
 extern "C" {
 #include "smb2/smb2.h"
 #include "smb2/libsmb2.h"
+#include "smb2/libsmb2-raw.h"
 }
 
 namespace aircannect {
@@ -35,6 +37,7 @@ struct StorageSmbAsyncResult {
 
 struct StorageSmbPendingOperation {
     StorageSmbAsyncResult callback;
+    uint32_t create_status = 0;
     smb2_stat_64 stat = {};
     uint32_t started_ms = 0;
 };
@@ -677,8 +680,14 @@ StorageSmbOperationResult StorageSmbClient::step_connect(
 
     clear_operation();
     if (status != 0) {
+        // The verbose libsmb2 message can truncate the actual NT status.
         char error[AC_STORAGE_ERROR_MAX] = {};
-        set_smb_error(error, sizeof(error), "connect", status);
+        const uint32_t nt_status = smb2_get_nterror(ctx_);
+        if (nt_status) {
+            snprintf(error, sizeof(error), "connect:%s", nterror_to_str(nt_status));
+        } else {
+            set_smb_error(error, sizeof(error), "connect", status);
+        }
         set_error(error_out, error_out_size, error);
         Log::logf(CAT_EXPORT, LOG_WARN,
                   "[SMB] connect failed error=%s\n", error);
@@ -1008,6 +1017,72 @@ StorageSmbOperationResult StorageSmbClient::step_ensure_directory(
     return StorageSmbOperationResult::Waiting;
 }
 
+StorageSmbOperationResult StorageSmbClient::step_test_write(char *error, size_t error_size) {
+    using Result = StorageSmbOperationResult;
+    if (!connected_) {
+        if (!operation_) {
+            const auto resolved = resolve_host(error, error_size);
+            if (resolved != Result::Ready) return resolved;
+        }
+
+        const auto connected = step_connect(error, error_size);
+        if (connected != Result::Ready) return connected;
+    }
+
+    if (!operation_) {
+        char name[48];
+        char path[AC_STORAGE_SMB_REMOTE_PATH_MAX];
+        snprintf(name, sizeof(name), "/.aircannect-test-%08lx.tmp",
+                 static_cast<unsigned long>(esp_random()));
+        if (!make_remote_path(name, path, sizeof(path))) {
+            set_error(error, error_size, "remote_path_failed");
+            return Result::Error;
+        }
+        if (!begin_operation(OperationKind::TestWrite, error, error_size)) return Result::Error;
+
+        // Never open an existing file. The server deletes the empty probe
+        // when its handle closes, even if the client loses the connection.
+        smb2_create_request create = {};
+        create.impersonation_level = SMB2_IMPERSONATION_IMPERSONATION;
+        create.desired_access = SMB2_FILE_WRITE_DATA | SMB2_DELETE;
+        create.file_attributes = SMB2_FILE_ATTRIBUTE_NORMAL;
+        create.create_disposition = SMB2_FILE_CREATE;
+        create.create_options = SMB2_FILE_NON_DIRECTORY_FILE | SMB2_FILE_DELETE_ON_CLOSE;
+        create.name = path;
+        auto *open = smb2_cmd_create_async(ctx_, &create,
+            [](smb2_context *, int status, void *, void *data) {
+                static_cast<StorageSmbPendingOperation *>(data)->create_status = status;
+            }, operation_);
+
+        smb2_close_request close = {};
+        memcpy(close.file_id, compound_file_id, SMB2_FD_SIZE);
+        auto *end = open ? smb2_cmd_close_async(ctx_, &close, smb_generic_cb,
+                                                &operation_->callback) : nullptr;
+        if (!end) {
+            if (open) smb2_free_pdu(ctx_, open);
+            set_error(error, error_size, "request_alloc_failed");
+            return Result::Error;
+        }
+        smb2_add_compound_pdu(ctx_, open, end);
+        smb2_queue_pdu(ctx_, open);
+    }
+
+    int status = 0;
+    const auto result = poll_operation(OperationKind::TestWrite, status, nullptr,
+                                       error, error_size);
+    if (result != Result::Ready) return result;
+
+    const uint32_t failure = operation_->create_status ? operation_->create_status : status;
+    clear_operation();
+    if (!failure) return Result::Ready;
+
+    const char *reason = nterror_to_str(failure);
+    if (is_path_not_found_status(failure)) reason = "path_not_found";
+    if (failure == SMB2_STATUS_ACCESS_DENIED) reason = "write_denied";
+    set_error(error, error_size, reason);
+    return Result::Error;
+}
+
 StorageSmbOperationResult StorageSmbClient::step_open_writer(
     const char *remote_path,
     char *error_out,
@@ -1199,6 +1274,10 @@ StorageSmbOperationResult StorageSmbClient::step_close_writer(
 }
 
 void StorageSmbClient::abort_connection() {
+    // The client outlives wizard requests. Each run supplies its own credentials.
+    memset(user_, 0, sizeof(user_));
+    memset(password_, 0, sizeof(password_));
+
     if (!ctx_) {
         clear_operation();
         reset_ensure_directory();

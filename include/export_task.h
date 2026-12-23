@@ -71,6 +71,7 @@ struct ExportSleepHqStatusSnapshot {
 struct ExportStatusSnapshot {
     ExportSmbStatusSnapshot smb;
     ExportSleepHqStatusSnapshot sleephq;
+    ExportConnectionResult test;
 };
 
 // Sole task owner for the SMB and SleepHQ protocol engines. Public methods
@@ -151,6 +152,7 @@ private:
     static void task_entry(void *context);
     void run();
     ExportStep step_endpoint();
+    ExportStep step_connection_test(const Command &command, bool admitted);
     bool try_begin_endpoint_step();
 
     // published inputs

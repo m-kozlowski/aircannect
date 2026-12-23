@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ArduinoJson.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <stddef.h>
@@ -18,12 +19,13 @@ class AsyncWebServerRequest;
 namespace aircannect {
 
 class ConfigService;
+class ExportCoordinator;
 
 // Owns config HTTP serialization and submits complete updates to the sole
 // ConfigService transaction owner from the main loop.
 class ConfigHttpController final : public HttpRouteModule {
 public:
-    bool begin(ConfigService &config);
+    bool begin(ConfigService &config, ExportCoordinator &exports);
     void register_routes(HttpRouteRegistry &server) override;
     void poll();
 
@@ -40,7 +42,8 @@ private:
     struct Command {
         CommandKind kind = CommandKind::Update;
         uint32_t update_revision = 0;
-        std::string body;
+        JsonDocument fields{};
+        AppConfigGroup test_group = AppConfigGroup::Count;
         std::string onboarding_user;
         std::string onboarding_password;
         bool onboarding_user_set = false;
@@ -65,10 +68,12 @@ private:
     void send_snapshot(AsyncWebServerRequest *request,
                        const LargeTextBuffer &json) const;
     void send_schema(AsyncWebServerRequest *request) const;
-    void send_update(AsyncWebServerRequest *request);
+    void send_update(AsyncWebServerRequest *request,
+                     AppConfigGroup test_group = AppConfigGroup::Count);
     void send_onboarding_complete(AsyncWebServerRequest *request);
 
     ConfigService *config_ = nullptr;
+    ExportCoordinator *exports_ = nullptr;
     MainLoopInbox<Command, CommandQueueDepth, InboxStorage::Psram> commands_;
 
     StaticSemaphore_t cache_mutex_storage_ = {};

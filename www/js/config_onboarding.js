@@ -937,7 +937,7 @@
       }
     }
 
-    function collectConfigChanges(root) {
+    function collectConfigChanges(root, includeUnchanged = false) {
       const changes = {};
       if (!root) return changes;
       root.querySelectorAll("[data-key]").forEach((input) => {
@@ -951,7 +951,7 @@
           rawValue = String(rawValue || "").trim();
           originalValue = String(originalValue || "").trim();
         }
-        if (String(rawValue) === String(originalValue)) return;
+        if (!includeUnchanged && String(rawValue) === String(originalValue)) return;
         if (input.dataset.type === "bool") {
           changes[input.dataset.key] = rawValue === "true";
         } else if (input.dataset.type === "number") {
@@ -1057,14 +1057,9 @@
       return true;
     }
 
-    async function postConfigChanges(changes) {
+    async function postConfigChanges(changes, url = "/api/config") {
       const afterSerial = AirCANnect.snapshots.read("config").serial;
-      const response = await AirCANnect.http.requestOk("/api/config", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify(changes),
-      });
-      const data = await response.json();
+      const data = await AirCANnect.http.postJson(url, changes);
       return {revision: Number(data.revision || 0), afterSerial};
     }
 
@@ -1344,6 +1339,70 @@
       }
     }
 
+    function onboardingTestError(error) {
+      const code = error.message || String(error);
+      if (/http_40[01]|logon|authentication/i.test(code))
+        return AirCANnect.i18n.message("storage.authentication_failed");
+      if (/http_40[34]|team_id/.test(code))
+        return AirCANnect.i18n.message("onboarding.team_denied");
+      if (/STATUS_ACCESS_DENIED/.test(code)) return AirCANnect.i18n.message("onboarding.share_denied");
+      if (/dns_lookup|bad_smb_host/.test(code)) return AirCANnect.i18n.message("storage.host_not_found");
+      if (/path_not_found|bad_network_name/i.test(code)) return AirCANnect.i18n.message("storage.path_not_found");
+      if (/timeout/.test(code)) return AirCANnect.i18n.message("storage.connection_timeout");
+      if (code === "tls_heap_guard") return AirCANnect.i18n.message("storage.tls_heap");
+      return AirCANnect.i18n.error(error);
+    }
+
+    function onboardingConnectionTest(root, section) {
+      const button = document.createElement("button");
+      button.className = "btn";
+      button.id = "onboardingTest";
+      AirCANnect.i18n.text(button, AirCANnect.i18n.message("onboarding.test"));
+      root.appendChild(button);
+
+      let edit = 0;
+      root.querySelectorAll("[data-key]").forEach((input) =>
+        input.addEventListener("input", () => {
+          edit++;
+          AirCANnect.ui.clearMessage("onboardingMsg");
+        }));
+
+      button.onclick = async () => {
+        if (onboardingBusy || button.disabled) return;
+        const draft = collectConfigChanges(root, true);
+        const smb = section === "smb";
+        const msg = "onboardingMsg";
+        if (smb ? !draft.smb_ep : !draft.shq_id?.trim() || !draft.shq_secret?.trim()) {
+          AirCANnect.ui.message(msg, AirCANnect.i18n.message(
+            smb ? "storage.configure_smb" : "storage.configure_shq"), false);
+          return;
+        }
+        if (!validateConfigChanges(draft, msg)) return;
+
+        const testedEdit = edit;
+        const serial = AirCANnect.snapshots.read("exports").serial;
+        button.disabled = true;
+        AirCANnect.ui.message(msg, AirCANnect.i18n.message("onboarding.testing"), null, true);
+        try {
+          const update = await postConfigChanges(draft, "/api/onboarding/test/" + section);
+          await waitForConfigUpdate(update.revision, update.afterSerial);
+          const result = await AirCANnect.snapshots.wait(
+            "exports", data => data.test?.id === update.revision, serial, 35000,
+            AirCANnect.i18n.message("storage.connection_timeout"));
+          if (result.test.error) throw new Error(result.test.error);
+          if (!button.isConnected || edit !== testedEdit) return;
+
+          AirCANnect.ui.message(msg, smb ? AirCANnect.i18n.message("onboarding.smb_ok") :
+            AirCANnect.i18n.message("onboarding.shq_ok", {team: String(result.test.team_id)}), true, true);
+        } catch (error) {
+          if (button.isConnected && edit === testedEdit)
+            AirCANnect.ui.message(msg, onboardingTestError(error), false, true);
+        } finally {
+          button.disabled = false;
+        }
+      };
+    }
+
     async function renderOnboardingStep() {
       const step = onboardingSteps[onboardingStep];
       const root = document.getElementById("onboardingBody");
@@ -1364,11 +1423,13 @@
         onboardingNote(root,
           AirCANnect.i18n.message("onboarding.smb_hint"));
         onboardingSectionFields(root, "smb");
+        onboardingConnectionTest(root, step.id);
       }
       if (step.id === "sleephq") {
         onboardingNote(root,
           AirCANnect.i18n.message("onboarding.shq_hint"));
         onboardingRenderConfigFields(root, ["shq_id", "shq_secret"]);
+        onboardingConnectionTest(root, step.id);
       }
 
       sessionStorage.setItem(ONBOARDING_STEP_KEY, String(onboardingStep));

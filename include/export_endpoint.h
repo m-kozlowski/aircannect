@@ -8,6 +8,8 @@
 
 namespace aircannect {
 
+struct ExportConnectionTest;
+
 enum class ExportEndpoint : uint8_t { Smb, SleepHq };
 // Runtime capacity only; endpoint slots are never persisted.
 constexpr size_t AC_EXPORT_ENDPOINT_CAPACITY = 8;
@@ -22,7 +24,7 @@ struct ExportEndpointOrder {
 
 enum class ExportOperation : uint8_t { Check, Sync, Reconcile };
 enum class ExportReason : uint8_t {
-    Manual, Startup, IdleBackfill, PostTherapy, Maintenance, Oximetry,
+    Manual, Startup, IdleBackfill, PostTherapy, Maintenance, Oximetry, ConnectionTest,
 };
 enum class ExportState : uint8_t { Disabled, Idle, Pending, Working, Error };
 
@@ -70,8 +72,10 @@ struct ExportRequest {
     char day[9] = {};
     char oximetry_source[33] = {};
     std::shared_ptr<const StorageScanChildren> session_days = {};
+    std::shared_ptr<ExportConnectionTest> test = {};
 
     bool supported(const ExportBackendDefinition &definition) const {
+        if ((reason == ExportReason::ConnectionTest) != bool(test)) return false;
         if (endpoint == ExportEndpoint::Smb && reason == ExportReason::Oximetry &&
             (!oximetry_source[0] || !day[0])) return false;
 

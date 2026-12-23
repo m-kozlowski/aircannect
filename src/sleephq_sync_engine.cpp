@@ -453,6 +453,28 @@ bool SleepHqSyncEngine::request_locked(RunKind kind,
     return true;
 }
 
+ExportStep SleepHqSyncEngine::test_connection(ExportConnectionTest &test) {
+    auto &error = test.result.error;
+    if (error[0]) return ExportStep::Idle;
+
+    // Do not replace the exporter's token, team, masks or pending retry.
+    SleepHqClient client;
+    if (!client.configure(client_config_from_snapshot(test.config.sleephq))) {
+        copy_cstr(error, sizeof(error), "not_configured");
+        return ExportStep::Idle;
+    }
+
+    auto operation = operation_control(SLEEPHQ_API_OPERATION_TIMEOUT_MS);
+    operation.should_abort = [](void *ctx) {
+        return static_cast<SleepHqSyncEngine *>(ctx)->runtime_blocked_.load();
+    };
+    if (!client.resolve_team_id(test.result.team_id, &operation) || !test.result.team_id) {
+        const char *reason = client.last_error();
+        copy_cstr(error, sizeof(error), reason[0] ? reason : "team_id_missing");
+    }
+    return ExportStep::Idle;
+}
+
 bool SleepHqSyncEngine::request_check(const char *reason) {
     if (!lock(0)) return false;
     const bool queued = request_locked(RunKind::Check, reason);

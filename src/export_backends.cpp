@@ -9,6 +9,7 @@ namespace aircannect {
 namespace {
 
 constexpr ExportOperationRule SMB_RULES[] = {
+    {ExportOperation::Check, ExportReason::ConnectionTest},
     {ExportOperation::Sync, ExportReason::Oximetry, true},
     {ExportOperation::Check, ExportReason::Startup},
     {ExportOperation::Sync, ExportReason::Manual},
@@ -20,6 +21,7 @@ constexpr ExportOperationRule SMB_RULES[] = {
 };
 
 constexpr ExportOperationRule SLEEPHQ_RULES[] = {
+    {ExportOperation::Check, ExportReason::ConnectionTest},
     {ExportOperation::Sync, ExportReason::Oximetry, true},
     {ExportOperation::Check, ExportReason::Startup},
     {ExportOperation::Check, ExportReason::Manual},
@@ -138,6 +140,9 @@ const ExportBackend::Operations &operations() {
         },
         [](void *e, uint32_t until_ms) {
             defer_engine(*static_cast<Engine *>(e), until_ms);
+        },
+        [](void *e, ExportConnectionTest &test) {
+            return static_cast<Engine *>(e)->test_connection(test);
         },
     };
     return ops;
