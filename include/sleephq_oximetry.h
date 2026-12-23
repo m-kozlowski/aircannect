@@ -23,6 +23,7 @@ public:
     void start_uploads();
     void resume_source_on_upload() { files_[cursor_ - 1].resume_import = true; }
     bool inspect(const char *path, bool confirmed);
+    void skip_rejected(const char *path);
     const ReportOximetryRecording *ring_csv(const char *path);
     void upload_name(const char *path, char (&name)[UploadNameSize], SavedSensor saved = nullptr);
     bool eligible(const char *path, int64_t now, SavedSensor saved);
@@ -34,6 +35,7 @@ private:
         std::shared_ptr<const ReportOximetryRecording> record;
         OximetryArchiveFile upload = OximetryArchiveFile::Other;
         bool confirmed = false;
+        bool rejected = false;
         bool resume_import = false;
     };
     File *find(const char *path, OximetryArchiveFile &kind);

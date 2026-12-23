@@ -68,6 +68,12 @@ bool SleepHqOximetryPlan::inspect(const char *path, bool confirmed) {
     return true;
 }
 
+void SleepHqOximetryPlan::skip_rejected(const char *path) {
+    OximetryArchiveFile kind;
+    auto *file = find(path, kind);
+    if (file && file->upload == kind) file->rejected = true;
+}
+
 const ReportOximetryRecording *SleepHqOximetryPlan::ring_csv(const char *path) {
     OximetryArchiveFile kind;
     auto *file = find(path, kind);
@@ -107,7 +113,7 @@ void SleepHqOximetryPlan::upload_name(const char *path, char (&name)[UploadNameS
 bool SleepHqOximetryPlan::eligible(const char *path, int64_t now, SavedSensor saved) {
     OximetryArchiveFile kind;
     auto *file = find(path, kind);
-    if (!file || file->upload != kind || file->confirmed) return false;
+    if (!file || file->upload != kind || file->confirmed || file->rejected) return false;
     const auto &r = *file->record;
     // On a whole-archive pass each original is decided in its own day,
     // with all of its own overlaps present (overlap is not transitive).

@@ -64,6 +64,8 @@ struct SleepHqSyncStatus {
     uint64_t last_sync_bytes_uploaded = 0;
     uint32_t rejected_days = 0;
     uint32_t first_rejected_day = 0;
+    uint32_t failed_oximetry_files = 0;
+    uint32_t first_failed_oximetry_day = 0;
     uint64_t last_failure_epoch = 0;
     uint32_t retry_due_ms = 0;
     uint8_t retry_attempt = 0;
@@ -266,6 +268,10 @@ private:
     bool queue_datalog_day_load_locked(const char *day,
                                        WorkPhase resume_phase);
     bool identify_submission_day_locked();
+    bool set_submission_key_locked(uint64_t digest, const char *firmware);
+    bool note_rejected_file_locked(const char *path, const char *day);
+    std::shared_ptr<const LargeByteBuffer> build_oximetry_receipt_locked(
+        const StorageExportInventory &day, const char *failure);
     bool remember_rejected_day_locked();
     ExportStep step_fingerprint_day_locked();
     ExportStep step_write_rejection_locked();
@@ -446,8 +452,13 @@ private:
     bool remote_reconcile_all_missing_ = false;
     char remote_serial_[AC_SLEEPHQ_SERIAL_MAX] = {};
 
-    // Rejected CPAP dates in the current or last pass.
+    // Rejections remain visible across unrelated partial runs.
+    struct RejectedRecording {
+        uint64_t path_digest;
+        uint32_t day;
+    };
     std::vector<uint32_t, LargeAllocator<uint32_t>> rejected_days_;
+    std::vector<RejectedRecording, LargeAllocator<RejectedRecording>> rejected_recordings_;
 
     // day/state tracking
     char pending_rebuild_day_[9] = {};

@@ -340,6 +340,7 @@ void SleepHqSyncEngine::apply_config_locked(const SleepHqExportConfig &config) {
     ++oximetry_generation_;
     oximetry_deadline_.store(0);
     rejected_days_.clear();
+    rejected_recordings_.clear();
     status_.config_generation++;
     status_.configured = snapshot_configured(config_);
     status_.team_id = 0;
@@ -593,6 +594,7 @@ bool SleepHqSyncEngine::begin_run_locked(uint32_t now_ms) {
     reset_run_locked(false);
     current_run_kind_ = kind;
     if (kind == RunKind::Sync && !*datalog_day) rejected_days_.clear();
+    if (kind == RunKind::Oximetry && !*datalog_day) rejected_recordings_.clear();
 
     copy_cstr(current_datalog_day_filter_,
               sizeof(current_datalog_day_filter_),
@@ -1264,8 +1266,15 @@ bool SleepHqSyncEngine::identify_submission_day_locked() {
 
     for (size_t i = 0; i < staged_count_; ++i) {
         char file_day[9]{};
-        if (!storage_export_datalog_day_from_descendant(staged_[i].path, file_day, sizeof(file_day)))
+        if (oximetry_source_) {
+            std::string_view source, suffix;
+            if (!oximetry_archive_path(staged_[i].path, source, suffix) ||
+                source != oximetry_source_ || suffix.size() < 9 || suffix[8] != '/') return false;
+            suffix.copy(file_day, 8);
+            if (!storage_export_is_datalog_day_name(file_day)) return false;
+        } else if (!storage_export_datalog_day_from_descendant(staged_[i].path, file_day, sizeof(file_day))) {
             continue;
+        }
         if (*day && strcmp(day, file_day)) return false;
         copy_cstr(day, sizeof(day), file_day);
     }
@@ -1274,17 +1283,42 @@ bool SleepHqSyncEngine::identify_submission_day_locked() {
     return *submission_day_;
 }
 
-bool SleepHqSyncEngine::remember_rejected_day_locked() {
-    if (current_run_kind_ != RunKind::Sync && current_run_kind_ != RunKind::PostTherapySync)
-        return false;
+bool SleepHqSyncEngine::set_submission_key_locked(uint64_t digest, const char *firmware) {
+    const int n = snprintf(submission_key_, sizeof(submission_key_), "%016llx/%s",
+                           static_cast<unsigned long long>(digest), firmware);
+    return n > 0 && size_t(n) < sizeof(submission_key_);
+}
+
+bool SleepHqSyncEngine::note_rejected_file_locked(const char *path, const char *day) try {
+    const uint64_t digest = night_file_digest(path, "");
+    for (const auto &record : rejected_recordings_) {
+        if (record.path_digest == digest) return true;
+    }
+
+    rejected_recordings_.push_back({digest, static_cast<uint32_t>(strtoul(day, nullptr, 10))});
+    return true;
+} catch (const std::bad_alloc &) {
+    return false;
+}
+
+bool SleepHqSyncEngine::remember_rejected_day_locked() try {
     if (!identify_submission_day_locked()) return false;
 
-    try {
+    if (oximetry_source_) {
+        if (!staged_count_ || !*submission_key_) return false;
+        // SleepHQ reports the outcome of the whole import. Only a single
+        // recording can be blamed unambiguously. Replan this source/day.
+        if (staged_count_ == 1 && !note_rejected_file_locked(staged_[0].path, submission_day_))
+            return false;
+
+        replan_after_import_ = true;
+    } else {
+        if (current_run_kind_ != RunKind::Sync && current_run_kind_ != RunKind::PostTherapySync)
+            return false;
+
         const uint32_t date = strtoul(submission_day_, nullptr, 10);
         if (std::find(rejected_days_.begin(), rejected_days_.end(), date) == rejected_days_.end())
             rejected_days_.push_back(date);
-    } catch (const std::bad_alloc &) {
-        return false;
     }
 
     if (status_.import_id) {
@@ -1295,6 +1329,8 @@ bool SleepHqSyncEngine::remember_rejected_day_locked() {
     resuming_import_ = false;
     deferred_files_.clear();
     return true;
+} catch (const std::bad_alloc &) {
+    return false;
 }
 
 void SleepHqSyncEngine::reset_import_batch_locked() {
@@ -1562,8 +1598,9 @@ bool SleepHqSyncEngine::plan_file_locked(const StorageExportPlannerItem &item) {
         current_file_.set_content_hash(probed_hashes_[original.source_index].data());
     }
 
-    phase_ = status_.import_id == 0 ? WorkPhase::CreateImport
-                                    : WorkPhase::OpenLocal;
+    const auto &day = inventory_session_.datalog_day();
+    const bool check_recording = oximetry_source_ && day && day->rejected_file_key(path);
+    phase_ = !status_.import_id && !check_recording ? WorkPhase::CreateImport : WorkPhase::OpenLocal;
     import_batch_active_ = true;
     return true;
 }
@@ -1600,10 +1637,7 @@ ExportStep SleepHqSyncEngine::step_fingerprint_day_locked() {
         return ExportStep::Working;
     }
 
-    const int n = snprintf(submission_key_, sizeof(submission_key_), "%016llx/%s",
-                           static_cast<unsigned long long>(fingerprint_ ^ export_planner_.sleep_hq_root_file_mask()),
-                           aircannect_version());
-    if (n <= 0 || size_t(n) >= sizeof(submission_key_)) {
+    if (!set_submission_key_locked(fingerprint_ ^ export_planner_.sleep_hq_root_file_mask(), aircannect_version())) {
         fail_locked("submission_key_invalid");
         return ExportStep::Idle;
     }
@@ -1628,6 +1662,40 @@ ExportStep SleepHqSyncEngine::step_fingerprint_day_locked() {
         return ExportStep::Working;
     }
     return plan_file_locked(first) ? ExportStep::Working : ExportStep::Idle;
+}
+
+std::shared_ptr<const LargeByteBuffer> SleepHqSyncEngine::build_oximetry_receipt_locked(
+    const StorageExportInventory &day, const char *failure) try {
+    SleepHqImportInfo::Text header;
+    if (failure) header = failure;
+
+    // Keep the other recordings' negative receipts across both successful
+    // imports and subsequent rejections. Never count them as confirmations.
+    for (const auto &rejected : day.rejected_files()) {
+        StorageExportInventoryEntryView entry;
+        if (!day.entry(rejected.source_index, entry)) return {};
+        const auto *file = find_staged_locked(entry.path);
+        if (file && (file->confirmed || (failure && staged_count_ == 1))) continue;
+        header += rejected.record;
+    }
+
+    if (header.empty() && day.separate_imports()) {
+        for (size_t i = 0; i < day.source_size(); ++i) {
+            StorageExportInventoryEntryView entry;
+            if (!day.entry(i, entry)) return {};
+            if (entry.local_state_complete) continue;
+
+            const auto *file = find_staged_locked(entry.path);
+            if (!file || !file->confirmed) {
+                header = "split\n";
+                break;
+            }
+        }
+    }
+
+    return state_batch_.build_file(day, pending_state_path_, header.c_str());
+} catch (const std::bad_alloc &) {
+    return {};
 }
 
 ExportStep SleepHqSyncEngine::step_write_rejection_locked() {
@@ -1690,8 +1758,18 @@ ExportStep SleepHqSyncEngine::step_write_rejection_locked() {
     details["fingerprint"] = JsonString(submission_key_, size_t(separator - submission_key_));
     details["firmware"] = separator + 1;
 
+    char prefix[AC_STORAGE_PATH_MAX + StorageDayReceipt::SubmissionKeySize + 16];
+    if (!oximetry_source_) {
+        snprintf(prefix, sizeof(prefix), "failed\t%s\n", submission_key_);
+    } else if (staged_count_ == 1) {
+        snprintf(prefix, sizeof(prefix), "failed_file\t%s\t%s\n", submission_key_, staged_[0].path);
+        details["file"] = staged_[0].remote_name();
+    } else {
+        copy_cstr(prefix, sizeof(prefix), "split\n");
+    }
+
     const size_t json_size = measureJson(details);
-    const size_t prefix_size = strlen("failed\t") + strlen(submission_key_) + 1;
+    const size_t prefix_size = strlen(prefix);
     auto header = LargeByteBuffer::allocate(prefix_size + json_size + 2);
     if (!header || details.overflowed()) {
         fail_locked("rejection_alloc");
@@ -1699,7 +1777,7 @@ ExportStep SleepHqSyncEngine::step_write_rejection_locked() {
     }
 
     auto *text = reinterpret_cast<char *>(header->data());
-    snprintf(text, prefix_size + 1, "failed\t%s\n", submission_key_);
+    memcpy(text, prefix, prefix_size);
     if (serializeJson(details, text + prefix_size, json_size) != json_size) {
         fail_locked("rejection_encode_failed");
         return ExportStep::Idle;
@@ -1707,8 +1785,12 @@ ExportStep SleepHqSyncEngine::step_write_rejection_locked() {
     text[prefix_size + json_size] = '\n';
     text[prefix_size + json_size + 1] = 0;
 
-    StorageExportStateBatch confirmed;
-    pending_state_bytes_ = confirmed.build_file(*day, pending_state_path_, text);
+    if (oximetry_source_) {
+        pending_state_bytes_ = build_oximetry_receipt_locked(*day, text);
+    } else {
+        StorageExportStateBatch confirmed;
+        pending_state_bytes_ = confirmed.build_file(*day, pending_state_path_, text);
+    }
     if (!pending_state_bytes_) {
         fail_locked("rejection_alloc");
         return ExportStep::Idle;
@@ -1936,14 +2018,14 @@ bool SleepHqSyncEngine::build_inflight_bytes_locked(InflightPhase phase) {
         ? pending_rebuild_day_
         : "-";
     const char *done_day = pending_done_day_[0] ? pending_done_day_ : "-";
-    const bool with_submission = !oximetry_source_ && *submission_key_;
+    const bool with_submission = *submission_day_ && *submission_key_;
     char submission[sizeof(submission_day_) + sizeof(submission_key_) + 2]{};
     if (with_submission) snprintf(submission, sizeof(submission), "\t%s\t%s", submission_day_, submission_key_);
 
     char header[256] = {};
     const int header_length = snprintf(
         header, sizeof(header), "%s\t%lu\t%lu\t%s\t%s\t%s%s\n",
-        oximetry_source_ ? "v3" : with_submission ? "v4" : "v2",
+        oximetry_source_ ? (with_submission ? "v5" : "v3") : (with_submission ? "v4" : "v2"),
         static_cast<unsigned long>(status_.team_id),
         static_cast<unsigned long>(status_.import_id),
         inflight_phase_name(phase), rebuild_day, done_day, submission);
@@ -2150,7 +2232,7 @@ bool SleepHqSyncEngine::parse_inflight_line_locked(char *line) {
         char *phase_text = strtok_r(nullptr, "\t", &save);
         char *rebuild_day = strtok_r(nullptr, "\t", &save);
         char *done_day = strtok_r(nullptr, "\t", &save);
-        const bool has_submission = version && !strcmp(version, "v4") && !oximetry_source_;
+        const bool has_submission = version && !strcmp(version, oximetry_source_ ? "v5" : "v4");
         if (has_submission) {
             const char *day = strtok_r(nullptr, "\t", &save);
             const char *key = strtok_r(nullptr, "\t", &save);
@@ -2451,7 +2533,7 @@ ExportStep SleepHqSyncEngine::step_validate_staged_locked() {
             fail_locked("state_batch_failed");
             return ExportStep::Idle;
         }
-        check_rejected_receipt_ = *submission_day_;
+        check_rejected_receipt_ = !oximetry_source_ && *submission_day_;
         phase_ = WorkPhase::FlushState;
         return ExportStep::Working;
     }
@@ -2519,6 +2601,18 @@ ExportStep SleepHqSyncEngine::step_validate_staged_locked() {
 }
 
 void SleepHqSyncEngine::continue_after_state_flush_locked() {
+    if (oximetry_source_ && !rejected_recordings_.empty()) {
+        for (size_t i = 0; i < staged_count_; ++i) {
+            if (!staged_[i].confirmed) continue;
+
+            const uint64_t digest = night_file_digest(staged_[i].path, "");
+            auto &records = rejected_recordings_;
+            const auto found = std::find_if(records.begin(), records.end(),
+                [digest](const RejectedRecording &file) { return file.path_digest == digest; });
+            if (found != records.end()) records.erase(found);
+        }
+    }
+
     // A partial run can resolve a previous rejection only for the day it confirmed.
     const char *day = *pending_remote_day_ ? pending_remote_day_ : submission_day_;
     if (*day && deferred_files_.empty() && !oximetry_source_) {
@@ -2627,7 +2721,12 @@ ExportStep SleepHqSyncEngine::step_flush_state_locked() {
     copy_cstr(pending_state_path_, sizeof(pending_state_path_), state_path);
     // A changed night can now be empty. Clear the old rejection even when the
     // successful import has only root files and contributed no detail receipts.
-    pending_state_bytes_ = state_batch_.build_file(*inventory, state_path, clear_result_only ? "# complete\n" : "");
+    if (oximetry_source_) {
+        const auto &day = inventory_session_.datalog_day();
+        pending_state_bytes_ = day ? build_oximetry_receipt_locked(*day, nullptr) : nullptr;
+    } else {
+        pending_state_bytes_ = state_batch_.build_file(*inventory, state_path, clear_result_only ? "# complete\n" : "");
+    }
     if (!pending_state_bytes_) {
         fail_locked("state_file_build_failed");
         return ExportStep::Idle;
@@ -3060,7 +3159,41 @@ ExportStep SleepHqSyncEngine::step_resolve_remote_file_locked() {
     }
 
     if (oximetry_source_) {
-        if (!add_staged_locked(file.content_hash) ||
+        const auto &day = inventory_session_.datalog_day();
+        const char *rejected = day ? day->rejected_file_key(file.path) : nullptr;
+        const uint64_t digest = night_file_digest(file.path, file.content_hash);
+        if (rejected && !set_submission_key_locked(digest, aircannect_version())) {
+            fail_locked("submission_key_invalid");
+            return ExportStep::Idle;
+        }
+
+        if (rejected && !strcmp(submission_key_, rejected)) {
+            if (!note_rejected_file_locked(file.path, day->loaded_datalog_day())) {
+                fail_locked("rejection_alloc");
+                return ExportStep::Idle;
+            }
+
+            oximetry_plan_.skip_rejected(file.path);
+            status_.files_skipped++;
+            clear_current_file_locked();
+            submission_key_[0] = 0;
+            phase_ = WorkPhase::NextFile;
+            return ExportStep::Working;
+        }
+
+        if (!status_.import_id) {
+            phase_ = WorkPhase::CreateImport;
+            return ExportStep::Working;
+        }
+
+        if (!add_staged_locked(file.content_hash) || !identify_submission_day_locked()) {
+            fail_locked("inflight_prepare_failed");
+            return ExportStep::Idle;
+        }
+
+        if (staged_count_ == 1) fingerprint_ = 0;
+        fingerprint_ += digest;
+        if (!set_submission_key_locked(fingerprint_, aircannect_version()) ||
             !prepare_inflight_write_locked(InflightPhase::Uploading, WorkPhase::UploadFile)) {
             fail_locked("inflight_prepare_failed");
             return ExportStep::Idle;
@@ -3739,7 +3872,8 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
             }
             status_.import_id = result.import.id;
             if (!prepare_inflight_write_locked(InflightPhase::Uploading,
-                                               WorkPhase::OpenLocal)) {
+                    oximetry_source_ && current_file_.has_content_hash()
+                        ? WorkPhase::ResolveRemoteFile : WorkPhase::OpenLocal)) {
                 fail_locked("inflight_write_failed");
                 return ExportStep::Idle;
             }
@@ -3878,7 +4012,13 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
             status_.files_uploaded++;
             clear_current_file_locked();
             if (oximetry_source_) {
-                phase_ = WorkPhase::NextFile;
+                const auto &day = inventory_session_.datalog_day();
+                if (day && day->separate_imports()) {
+                    replan_after_import_ = true;
+                    phase_ = WorkPhase::ProcessImport;
+                } else {
+                    phase_ = WorkPhase::NextFile;
+                }
                 return ExportStep::Working;
             }
             if (!prepare_inflight_write_locked(InflightPhase::Uploading,
@@ -3925,16 +4065,16 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
                     phase_ = WorkPhase::ValidateStaged;
                     return ExportStep::Working;
                 case SleepHqImportStatusKind::Failure:
-                    if (!oximetry_source_ && !*submission_key_ && identify_submission_day_locked()) {
-                        // A v2 journal identifies submitted files but did not record firmware.
+                    if (!*submission_key_ && identify_submission_day_locked()) {
+                        // v2 and v3 identified files but did not record firmware.
                         uint64_t digest = 0;
                         for (size_t i = 0; i < staged_count_; ++i) {
                             char day[9]{};
-                            if (storage_export_datalog_day_from_descendant(staged_[i].path, day, sizeof(day)))
+                            if (oximetry_source_ ||
+                                storage_export_datalog_day_from_descendant(staged_[i].path, day, sizeof(day)))
                                 digest += night_file_digest(staged_[i].path, staged_[i].content_hash);
                         }
-                        snprintf(submission_key_, sizeof(submission_key_), "%016llx/unknown-v2",
-                                 static_cast<unsigned long long>(digest));
+                        set_submission_key_locked(digest, oximetry_source_ ? "unknown-v3" : "unknown-v2");
                     }
 
                     if (*submission_key_) {
@@ -4134,6 +4274,8 @@ SleepHqSyncStatus SleepHqSyncEngine::status() const {
         out = status_;
         out.rejected_days = rejected_days_.size();
         out.first_rejected_day = rejected_days_.empty() ? 0 : rejected_days_.front();
+        out.failed_oximetry_files = rejected_recordings_.size();
+        out.first_failed_oximetry_day = rejected_recordings_.empty() ? 0 : rejected_recordings_.front().day;
         out.retry_due_ms = retry_due_ms_;
         out.retry_attempt = retry_attempt_;
         out.network_available = network_available_.load();

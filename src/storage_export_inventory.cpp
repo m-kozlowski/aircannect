@@ -76,6 +76,15 @@ size_t StorageExportInventory::source_size() const {
     return source_count_;
 }
 
+const char *StorageExportInventory::rejected_file_key(const char *path) const {
+    size_t index = 0;
+    if (rejected_files_.empty() || !find_source_index(path, index)) return nullptr;
+    for (const auto &file : rejected_files_) {
+        if (file.source_index == index) return file.key;
+    }
+    return nullptr;
+}
+
 bool StorageExportInventory::entry(
     size_t source_index,
     StorageExportInventoryEntryView &out) const {
@@ -700,6 +709,7 @@ bool StorageExportInventoryLoader::finish_state_read() {
     prepared_offset_ = 0;
     state_line_length_ = 0;
     state_line_overflow_ = false;
+    reading_file_details_ = false;
     phase_ = Phase::ParseStateFile;
     return true;
 }
@@ -721,6 +731,25 @@ void StorageExportInventoryLoader::parse_state_line() {
             state_line_length_ = 0;
             return;
         }
+        if (oximetry_ && !strcmp(state_line_, "split")) {
+            inventory_->split_import_ = true;
+        } else if (oximetry_ && !strncmp(state_line_, "failed_file\t", 12)) {
+            char *key = state_line_ + 12;
+            char *path = strchr(key, '\t');
+            size_t index = 0;
+            if (path) *path++ = 0;
+            if (path && StorageDayReceipt::valid_submission_key(key) &&
+                inventory_->find_source_index(path, index)) {
+                auto &file = inventory_->rejected_files_.emplace_back();
+                file.source_index = index;
+                copy_cstr(file.key, sizeof(file.key), key);
+                path[-1] = '\t';
+                file.record = state_line_;
+                file.record += '\n';
+                reading_file_details_ = true;
+            }
+        }
+
         // A rejection header identifies the submitted firmware and night contents.
         // The following JSON line contains the import details for inspection.
         if (request_kind_ == RequestKind::DatalogDay && !oximetry_ &&
@@ -760,6 +789,8 @@ bool StorageExportInventoryLoader::parse_state_bytes() {
         if (read.state != PreparedByteReadState::Data || !read.bytes || read.bytes > wanted) {
             // A partial receipt cannot suppress a new submission.
             inventory_->rejected_submission_[0] = 0;
+            inventory_->rejected_files_.clear();
+            inventory_->split_import_ = false;
             read_port_->release_prepared(prepared_);
             prepared_ = {};
             phase_ = Phase::SelectStateFile;
@@ -770,6 +801,21 @@ bool StorageExportInventoryLoader::parse_state_bytes() {
 
         for (size_t i = 0; i < read.bytes; ++i) {
             const char ch = static_cast<char>(bytes[i]);
+            if (reading_file_details_) {
+                // Preserve the server's JSON explanation when another file is
+                // confirmed. It can span chunks and isn't a receipt itself.
+                auto &record = inventory_->rejected_files_.back().record;
+                if ((record.back() == '\n' && ch != '{') || !ch ||
+                    (ch == '\n' && record.back() != '}')) {
+                    inventory_->rejected_files_.pop_back();
+                    reading_file_details_ = false;
+                } else {
+                    record += ch;
+                    if (ch == '\n') reading_file_details_ = false;
+                    continue;
+                }
+            }
+
             if (ch == '\n') {
                 parse_state_line();
             } else if (state_line_overflow_) {
@@ -785,6 +831,7 @@ bool StorageExportInventoryLoader::parse_state_bytes() {
 
     if (prepared_offset_ < prepared_.length) return false;
     if (state_line_length_ != 0) parse_state_line();
+    if (reading_file_details_) inventory_->rejected_files_.pop_back();
     read_port_->release_prepared(prepared_);
     prepared_ = {};
     phase_ = Phase::SelectStateFile;

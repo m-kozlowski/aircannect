@@ -532,11 +532,16 @@
       const failed = Number(data.last_sync_files_failed) || 0;
       const bytes = Number(data.last_sync_bytes_uploaded) || 0;
       const when = AirCANnect.format.modified(data.last_sync_epoch);
-      if (!when && !seen) return "--";
+      const warnings = data.rejected_days || data.failed_oximetry_files;
+      if (!when && !seen && !warnings) return "--";
       const parts = [when || i18n.message("storage.completed")];
       if (data.rejected_days) {
         const day = String(data.first_rejected_day).replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3");
         parts.push(i18n.message("storage.rejected_days", {count: data.rejected_days, day}));
+      }
+      if (data.failed_oximetry_files) {
+        const day = String(data.first_failed_oximetry_day).replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3");
+        parts.push(i18n.message("storage.rejected_oximetry", {count: data.failed_oximetry_files, day}));
       }
       if (failed) {
         parts.push(i18n.message("storage.failed_files", {count: failed}));
@@ -544,7 +549,7 @@
         parts.push(i18n.message("storage.uploaded_size", {
           count: uploaded, size: AirCANnect.i18n.bytes(bytes),
         }));
-      } else if (seen) {
+      } else if (seen && !warnings) {
         parts.push(i18n.message("storage.up_to_date"));
       }
       return i18n.join(parts, ", ");

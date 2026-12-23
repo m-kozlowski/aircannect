@@ -49,6 +49,12 @@ public:
 
 class StorageExportInventory final : public StorageExportInventoryView {
 public:
+    struct RejectedFile {
+        size_t source_index = 0;
+        char key[StorageDayReceipt::SubmissionKeySize]{};
+        std::basic_string<char, std::char_traits<char>, LargeAllocator<char>> record;
+    };
+
     ~StorageExportInventory();
 
     StorageExportInventoryKind kind() const override { return kind_; }
@@ -71,6 +77,9 @@ public:
     const char *next_oximetry_source(size_t &cursor) const;
     uint64_t day_revision(const char *day) const;
     const char *rejected_submission() const { return rejected_submission_; }
+    const auto &rejected_files() const { return rejected_files_; }
+    const char *rejected_file_key(const char *path) const;
+    bool separate_imports() const { return split_import_ || !rejected_files_.empty(); }
     bool receipt_path(const char *logical, char *out, size_t capacity) const;
 
 private:
@@ -129,6 +138,8 @@ private:
     StorageExportInventoryKind kind_ = StorageExportInventoryKind::Catalog;
     bool oximetry_ = false;
     char rejected_submission_[StorageDayReceipt::SubmissionKeySize] = {};
+    std::vector<RejectedFile, LargeAllocator<RejectedFile>> rejected_files_;
+    bool split_import_ = false;
     char loaded_datalog_day_[9] = {};
     char state_dir_[AC_STORAGE_PATH_MAX] = {};
 };
@@ -209,6 +220,7 @@ private:
     size_t prepared_offset_ = 0;
     size_t state_line_length_ = 0;
     bool state_line_overflow_ = false;
+    bool reading_file_details_ = false;
     uint32_t generation_ = 0;
     uint64_t now_epoch_ = 0;
     RequestKind request_kind_ = RequestKind::None;

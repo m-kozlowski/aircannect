@@ -130,6 +130,10 @@ void handle_sleephq(Print &out,
         out.print(status.rejected_days);
         out.print(" first_rejected_day=");
         out.print(status.first_rejected_day);
+        out.print(" failed_oximetry_files=");
+        out.print(status.failed_oximetry_files);
+        out.print(" first_failed_oximetry_day=");
+        out.print(status.first_failed_oximetry_day);
         out.print(" import=");
         if (status.import_id) {
             out.print(static_cast<unsigned long>(status.import_id));

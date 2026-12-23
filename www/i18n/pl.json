@@ -1347,6 +1347,7 @@
     "other": "{count} pliku"
   },
   "storage.rejected_days": "Odrzucone noce CPAP: {count} (pierwsza: {day})",
+  "storage.rejected_oximetry": "Odrzucone pliki oksymetrii: {count} (pierwszy: {day})",
   "storage.finished_failed": "Ostatnia synchronizacja zakończona{when}; pliki z błędami: {count}",
   "storage.host_not_found": "Nie znaleziono hosta",
   "storage.import_status": "Przetwarzanie importu: {status}",
