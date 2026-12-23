@@ -2171,6 +2171,33 @@ ExportStep StorageSyncEngine::step_connect_locked() {
     return ExportStep::Working;
 }
 
+ExportStep StorageSyncEngine::test_connection(ExportConnectionTest &test) {
+    // The export worker owns this client exclusively. Keep the long-lived
+    // client for lwIP DNS callbacks that can arrive after a timeout.
+    auto &error = test.result.error;
+    if (!error[0] && !test.started_ms) {
+        test.started_ms = nonzero_millis(millis());
+        const auto &draft = test.config.smb;
+        if (!smb_.configure(draft.endpoint, draft.user, draft.password, error, sizeof(error))) {
+            return ExportStep::Idle;
+        }
+    }
+
+    if (!error[0] && millis() - test.started_ms >= SMB_OPERATION_TIMEOUT_MS) {
+        copy_cstr(error, sizeof(error), "operation_timeout");
+    }
+    if (!error[0]) {
+        const auto result = smb_.step_test_write(error, sizeof(error));
+        if (result == StorageSmbOperationResult::Waiting) return ExportStep::Working;
+        if (result == StorageSmbOperationResult::Error && !error[0]) {
+            copy_cstr(error, sizeof(error), "connection_failed");
+        }
+    }
+
+    smb_.abort_connection();
+    return ExportStep::Idle;
+}
+
 ExportStep StorageSyncEngine::step() {
     if (!lock(20)) return ExportStep::Waiting;
     ExportStep result = ExportStep::Idle;

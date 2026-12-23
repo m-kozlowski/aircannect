@@ -34,6 +34,19 @@ struct ExportEndpointConfig {
     SleepHqExportConfig sleephq;
 };
 
+struct ExportConnectionResult {
+    uint32_t id = 0;
+    uint32_t team_id = 0;
+    char error[AC_SLEEPHQ_ERROR_MAX] = {};
+};
+
+// Owned by one Check command. Only the result can enter a status snapshot.
+struct ExportConnectionTest {
+    ExportEndpointConfig config;
+    uint32_t started_ms = 0;
+    ExportConnectionResult result;
+};
+
 ExportEndpointConfig make_export_endpoint_config(const AppConfigData &config);
 bool export_endpoint_config_equal(const ExportEndpointConfig &left,
                                   const ExportEndpointConfig &right);

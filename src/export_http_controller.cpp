@@ -206,6 +206,12 @@ bool ExportHttpController::build_status_snapshot(
     append_sleephq_sync_json(json, status.sleephq.sync,
                              status.sleephq.sleephq_team_id,
                              status.sleephq.sleephq_device_id);
+    if (status.test.id) {
+        json += "},\"test\":{";
+        json_add_uint64(json, "id", status.test.id, false);
+        json_add_uint64(json, "team_id", status.test.team_id);
+        json_add_string(json, "error", status.test.error);
+    }
     json += "}}";
     return !json.overflowed();
 }

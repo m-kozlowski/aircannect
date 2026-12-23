@@ -117,6 +117,11 @@ bool ExportCoordinator::request(const ExportRequest &work, const char **error) {
     }
     if (!definition || !work.supported(*definition)) return false;
 
+    if (work.test && (!current.network_ready || current.busy || current.runtime_blocked)) {
+        if (error) *error = current.network_ready ? "export_busy" : "network_unavailable";
+        return false;
+    }
+
     const auto *rule = definition->rule(work.operation, work.reason);
     if (!current.accepts(rule->work) || !task_->request(work)) return false;
 

@@ -53,6 +53,7 @@ public:
     StorageSmbOperationResult step_disconnect(
         const BackgroundOperationControl *operation = nullptr);
     bool connected() const { return connected_; }
+    StorageSmbOperationResult step_test_write(char *error, size_t error_size);
 
     bool make_remote_path(const char *absolute_path,
                           char *out,
@@ -103,6 +104,7 @@ private:
         Connect,
         Stat,
         Mkdir,
+        TestWrite,
         Open,
         Write,
         Close,

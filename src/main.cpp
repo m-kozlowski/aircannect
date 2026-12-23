@@ -1743,7 +1743,7 @@ void setup() {
         Log::logf(CAT_GENERAL, LOG_ERROR, "[INIT] backup HTTP controller failed to start\n");
     }
 
-    if (!config_http_controller.begin(config_service)) {
+    if (!config_http_controller.begin(config_service, export_coordinator)) {
         Log::logf(CAT_GENERAL, LOG_ERROR,
                   "[INIT] config HTTP controller failed to start\n");
     }

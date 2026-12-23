@@ -17,6 +17,7 @@ public:
         void (*network)(void *, bool);
         void (*blocked)(void *, bool);
         void (*defer_idle)(void *, uint32_t);
+        ExportStep (*test_connection)(void *, ExportConnectionTest &) = nullptr;
     };
 
     ExportBackend(void *engine, const ExportBackendDefinition &definition,
@@ -30,6 +31,9 @@ public:
         return ops_->request(engine_, request);
     }
     ExportStep step() const { return ops_->step(engine_); }
+    ExportStep test_connection(ExportConnectionTest &test) const {
+        return ops_->test_connection(engine_, test);
+    }
     ExportEndpointStatus status() const {
         auto status = ops_->status(engine_);
         status.definition = definition_;

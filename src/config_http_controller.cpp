@@ -14,9 +14,11 @@
 #include "button_binding_config.h"
 #include "config_service.h"
 #include "debug_log.h"
+#include "export_coordinator.h"
 #include "http_request_utils.h"
 #include "http_response_utils.h"
 #include "json_util.h"
+#include "large_allocator.h"
 
 namespace aircannect {
 namespace {
@@ -443,8 +445,9 @@ void build_schema_json(LargeTextBuffer &json) {
 
 }  // namespace
 
-bool ConfigHttpController::begin(ConfigService &config) {
+bool ConfigHttpController::begin(ConfigService &config, ExportCoordinator &exports) {
     config_ = &config;
+    exports_ = &exports;
     if (!commands_.begin()) return false;
 
     if (!cache_mutex_) {
@@ -485,6 +488,15 @@ void ConfigHttpController::register_routes(HttpRouteRegistry &server) {
 
     for (size_t i = 0; i < SectionCount; ++i) {
         const AppConfigGroup group = static_cast<AppConfigGroup>(i);
+        if (group == AppConfigGroup::Smb || group == AppConfigGroup::SleepHq) {
+            String test = "/api/onboarding/test/";
+            test += app_config_group_id(group);
+            server.on(AsyncURIMatcher::exact(test), HTTP_POST,
+                      [this, group](AsyncWebServerRequest *request) {
+                          send_update(request, group);
+                      }, nullptr, http_request_body_handler);
+        }
+
         String path = "/api/config/";
         path += app_config_group_id(group);
 
@@ -540,19 +552,8 @@ void ConfigHttpController::execute(Command &command) {
         return;
     }
 
-    JsonDocument doc;
-    if (deserializeJson(doc, command.body.c_str())) {
-        publish_update_result(command.update_revision, false,
-                              config_->revision(), "bad_json");
-        return;
-    }
-
-    JsonObjectConst root = doc.as<JsonObjectConst>();
-    if (root.isNull()) {
-        publish_update_result(command.update_revision, false,
-                              config_->revision(), "bad_json");
-        return;
-    }
+    const bool testing = command.test_group != AppConfigGroup::Count;
+    JsonObjectConst root = command.fields.as<JsonObjectConst>();
     if (!config_->begin_transaction()) {
         publish_update_result(command.update_revision, false,
                               config_->revision(), "transaction_busy");
@@ -598,6 +599,35 @@ void ConfigHttpController::execute(Command &command) {
                       "rejected web config key=%s reason=invalid_value\n",
                       field->key);
         }
+    }
+
+    if (testing) {
+        auto draft = config_->prepare_transaction();
+        if (!draft.valid() || draft.result().accepted_fields != root.size()) {
+            publish_update_result(command.update_revision, false, config_->revision(), "invalid_value");
+            return;
+        }
+
+        const bool smb = command.test_group == AppConfigGroup::Smb;
+        ExportRequest work{smb ? ExportEndpoint::Smb : ExportEndpoint::SleepHq,
+                           ExportOperation::Check, ExportReason::ConnectionTest};
+        try {
+            work.test = std::allocate_shared<ExportConnectionTest>(LargeAllocator<ExportConnectionTest>());
+        } catch (const std::bad_alloc &) {
+            publish_update_result(command.update_revision, false, config_->revision(), "request_alloc_failed");
+            return;
+        }
+
+        const auto candidate = make_export_endpoint_config(draft.data());
+        if (smb) work.test->config.smb = candidate.smb;
+        else work.test->config.sleephq = candidate.sleephq;
+        work.test->result.id = command.update_revision;
+
+        const char *error = nullptr;
+        const bool queued = exports_->request(work, &error);
+        publish_update_result(command.update_revision, queued, config_->revision(),
+                              error ? error : "export_busy");
+        return;
     }
 
     const ConfigTransactionResult result = config_->commit_transaction();
@@ -709,19 +739,28 @@ void ConfigHttpController::send_schema(
     request->send(response);
 }
 
-void ConfigHttpController::send_update(AsyncWebServerRequest *request) {
-    JsonDocument doc;
+void ConfigHttpController::send_update(AsyncWebServerRequest *request, AppConfigGroup test_group) {
+    Command command;
     std::string body;
-    if (!http_parse_json_body(request, doc, body) || !doc.is<JsonObject>()) {
+    if (!http_parse_json_body(request, command.fields, body) || !command.fields.is<JsonObject>()) {
         request->send(400, "application/json",
                       "{\"ok\":false,\"error\":\"bad json\"}");
         return;
     }
 
-    Command command;
+    if (test_group != AppConfigGroup::Count) {
+        for (JsonPairConst pair : command.fields.as<JsonObjectConst>()) {
+            const auto *field = app_config_find_field(pair.key().c_str());
+            if (!field || field->group != test_group) {
+                request->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_field\"}");
+                return;
+            }
+        }
+    }
+
+    command.test_group = test_group;
     const uint32_t update_revision = next_update_revision();
     command.update_revision = update_revision;
-    command.body = std::move(body);
     const bool queued = enqueue(std::move(command));
     if (!queued) {
         request->send(503, "application/json",

@@ -28,6 +28,7 @@ struct ExportTask::Runtime {
     ExportTaskControlSnapshot control_status;
     ExportSmbStatusSnapshot smb_status;
     ExportSleepHqStatusSnapshot sleephq_status;
+    ExportConnectionResult test_result;
     bool task_stack_external = false;
 };
 
@@ -196,6 +197,7 @@ bool ExportTask::request(const ExportRequest &request) {
     if (command.sequence != 0) {
         const ExportRequest &queued = command.request;
         const bool already_queued =
+            queued.test == request.test &&
             queued.endpoint == request.endpoint &&
             queued.operation == request.operation &&
             queued.reason == request.reason &&
@@ -220,6 +222,11 @@ bool ExportTask::request(const ExportRequest &request) {
 
     work_reservation_.fetch_or(ExportDemand);
     unlock_inputs();
+    if (request.test) {
+        wake();
+        return true;
+    }
+
     const auto incoming = backend->definition().rule(
         request.operation, request.reason)->work;
     for (const auto &other : runtime_->backends) {
@@ -341,6 +348,29 @@ bool ExportTask::apply_command(const Command &command) {
     return true;
 }
 
+ExportStep ExportTask::step_connection_test(const Command &command, bool admitted) {
+    // Keep the command slot until the network operation finishes. No configured
+    // endpoint is required, and no retry or backfill is scheduled for a draft.
+    auto &test = *command.request.test;
+    const auto *backend = runtime_->backends.find(command.request.endpoint);
+    for (const auto &other : runtime_->backends) {
+        if (other.status().busy()) {
+            copy_cstr(test.result.error, sizeof(test.result.error), "export_busy");
+            finish_command(command, true);
+            return ExportStep::Idle;
+        }
+    }
+
+    if (!admitted || runtime_blocked_ || !network_ready_) {
+        copy_cstr(test.result.error, sizeof(test.result.error),
+                  network_ready_ ? "export_busy" : "network_unavailable");
+    }
+
+    const auto step = backend->test_connection(test);
+    if (step == ExportStep::Idle) finish_command(command, false);
+    return step;
+}
+
 void ExportTask::finish_command(const Command &command, bool failed) {
     if (!runtime_ || !input_lock_ ||
         xSemaphoreTake(input_lock_, portMAX_DELAY) != pdTRUE) {
@@ -352,9 +382,10 @@ void ExportTask::finish_command(const Command &command, bool failed) {
     }
 
     xSemaphoreGive(input_lock_);
-    if (failed && status_lock_ &&
-        xSemaphoreTake(status_lock_, pdMS_TO_TICKS(20)) == pdTRUE) {
-        runtime_->control_status.command_failures++;
+    if ((failed || command.request.test) && status_lock_ &&
+        xSemaphoreTake(status_lock_, portMAX_DELAY) == pdTRUE) {
+        if (failed) runtime_->control_status.command_failures++;
+        if (command.request.test) runtime_->test_result = command.request.test->result;
         xSemaphoreGive(status_lock_);
     }
 }
@@ -376,7 +407,7 @@ ExportStep ExportTask::step_endpoint() {
 bool ExportTask::publish_work_claim() {
     if (!runtime_ || !lock_inputs(0)) return false;
 
-    bool active = false;
+    bool active = runtime_->inputs.command.request.test != nullptr;
     bool pending = runtime_->inputs.command.sequence != 0;
     for (const auto &backend : runtime_->backends) {
         const auto status = backend.status();
@@ -510,6 +541,7 @@ ExportStatusSnapshot ExportTask::status_snapshot() const {
         xSemaphoreTake(status_lock_, pdMS_TO_TICKS(20)) == pdTRUE) {
         out.smb = runtime_->smb_status;
         out.sleephq = runtime_->sleephq_status;
+        out.test = runtime_->test_result;
         xSemaphoreGive(status_lock_);
     }
     return out;
@@ -571,6 +603,10 @@ void ExportTask::run() {
         const uint32_t now_ms = millis();
         apply_inputs(inputs, now_ms);
         if (storage_suspend_requested_.load()) {
+            if (inputs.command.request.test) {
+                auto &result = inputs.command.request.test->result;
+                copy_cstr(result.error, sizeof(result.error), "export_busy");
+            }
             if (!storage_paused_.load()) {
                 bool released = true;
                 for (const auto &backend : runtime_->backends) {
@@ -589,7 +625,8 @@ void ExportTask::run() {
             continue;
         }
         storage_paused_.store(false);
-        (void)apply_command(inputs.command);
+        const bool testing = bool(inputs.command.request.test);
+        if (!testing) (void)apply_command(inputs.command);
 
         // Block run startup, but still let engines publish due retries and
         // process cancellation/configuration while a check is shutting down.
@@ -598,7 +635,9 @@ void ExportTask::run() {
             backend.set_runtime_blocked(runtime_blocked_ || !admitted);
         }
 
-        const ExportStep result = step_endpoint();
+        const ExportStep result = testing
+            ? step_connection_test(inputs.command, admitted)
+            : step_endpoint();
         const bool claim_published = publish_work_claim();
         if (admitted && claim_published) {
             work_reservation_.fetch_and(static_cast<uint8_t>(~EndpointStep));
