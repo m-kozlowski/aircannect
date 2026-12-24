@@ -141,8 +141,8 @@ private:
         uint32_t config_generation = 1;
         uint32_t activity_generation = 0;
         uint32_t network_generation = 0;
-        uint32_t defer_generation = 0;
         std::array<uint32_t, AC_EXPORT_ENDPOINT_CAPACITY> defer_until_ms = {};
+        std::array<bool, AC_EXPORT_ENDPOINT_CAPACITY> defer_changed = {};
         Command command;
     };
 
@@ -152,13 +152,14 @@ private:
     static void task_entry(void *context);
     void run();
     ExportStep step_endpoint();
+    uint32_t next_wait_ms(const PublishedInputs &inputs, ExportStep result) const;
     ExportStep step_connection_test(const Command &command, bool admitted);
     bool try_begin_endpoint_step();
 
     // published inputs
     bool lock_inputs(uint32_t timeout_ms = 20) const;
     void unlock_inputs() const;
-    bool copy_inputs(PublishedInputs &out) const;
+    bool take_inputs(PublishedInputs &out);
     void apply_inputs(const PublishedInputs &inputs, uint32_t now_ms);
     bool apply_command(const Command &command);
     void finish_command(const Command &command, bool failed);
@@ -185,7 +186,6 @@ private:
     uint32_t applied_config_generation_ = 0;
     uint32_t applied_activity_generation_ = 0;
     uint32_t applied_network_generation_ = 0;
-    uint32_t applied_defer_generation_ = 0;
     uint32_t network_ready_since_ms_ = 0;
     bool network_ready_ = false;
     bool runtime_blocked_ = true;

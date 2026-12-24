@@ -84,6 +84,7 @@ struct SleepHqSyncRuntimeStatus {
     bool pending = false;
     bool configured = false;
     bool network_available = false;
+    uint32_t retry_due_ms = 0;
     uint32_t config_generation = 0;
     uint32_t team_id = 0;
     uint32_t completed_check_generation = 0;
@@ -523,7 +524,7 @@ private:
     size_t staged_validation_index_ = 0;
     uint32_t import_process_started_ms_ = 0;
     uint32_t import_poll_due_ms_ = 0;
-    uint32_t retry_due_ms_ = 0;
+    std::atomic<uint32_t> retry_due_ms_{0};
     uint8_t retry_attempt_ = 0;
     InflightPhase inflight_phase_ = InflightPhase::None;
     InflightPhase pending_inflight_phase_ = InflightPhase::None;

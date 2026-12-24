@@ -85,6 +85,7 @@ ExportEndpointStatus common_status(const Status &source) {
     out.configured = source.configured;
     out.network_available = source.network_available;
     out.pending = source.pending;
+    out.retry_due_ms = source.retry_due_ms;
     out.config_generation = source.config_generation;
     return out;
 }

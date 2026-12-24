@@ -92,6 +92,7 @@ struct ExportEndpointStatus {
     bool network_available = false;
     bool pending = false;
     bool durable_state_pending = false;
+    uint32_t retry_due_ms = 0;
     uint32_t oximetry_generation = 0; // Zero while supplemental imports are off.
     bool prefer_oximetry_bin = false;
     uint32_t oximetry_deadline = 0;

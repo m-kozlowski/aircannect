@@ -92,6 +92,7 @@ struct StorageSyncRuntimeStatus {
     bool configured = false;
     bool network_available = false;
     bool scheduled_reconcile = false;
+    uint32_t retry_due_ms = 0;
     uint32_t config_generation = 0;
     uint32_t completed_sequence = 0;
     uint64_t last_reconcile_epoch = 0;
@@ -365,7 +366,7 @@ private:
     // generations/retries
     uint32_t endpoint_hash_ = 0;
     uint32_t next_storage_generation_ = 1;
-    uint32_t retry_due_ms_ = 0;
+    std::atomic<uint32_t> retry_due_ms_{0};
     uint8_t retry_attempt_ = 0;
 };
 

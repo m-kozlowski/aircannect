@@ -1183,7 +1183,7 @@ void SleepHqSyncEngine::fail_locked(const char *error) {
     const bool retryable =
         status_.configured && sleep_hq_error_retryable(status_.last_error);
     if (retryable && waiting_for_heap) {
-        retry_due_ms_ = status_.updated_ms + SLEEPHQ_HEAP_RETRY_MS;
+        retry_due_ms_ = nonzero_millis(status_.updated_ms + SLEEPHQ_HEAP_RETRY_MS);
     } else if (retryable) {
         const bool preserve_attempt =
             sleep_hq_error_preserves_retry_attempt(status_.last_error);
@@ -1225,14 +1225,13 @@ void SleepHqSyncEngine::fail_locked(const char *error) {
 
 void SleepHqSyncEngine::queue_retry_locked(uint32_t now_ms) {
     if (status_.state != SleepHqSyncState::Error ||
-        retry_due_ms_ == 0 ||
-        static_cast<int32_t>(now_ms - retry_due_ms_) < 0) {
+        !millis_deadline_reached(now_ms, retry_due_ms_)) {
         return;
     }
 
     if (strcmp(status_.last_error, "tls_heap_guard") == 0 &&
         !TlsMemory::admission().available) {
-        retry_due_ms_ = now_ms + SLEEPHQ_HEAP_RETRY_MS;
+        retry_due_ms_ = nonzero_millis(now_ms + SLEEPHQ_HEAP_RETRY_MS);
         return;
     }
 
@@ -4620,6 +4619,7 @@ SleepHqSyncStatus SleepHqSyncEngine::status() const {
 SleepHqSyncRuntimeStatus SleepHqSyncEngine::runtime_status() const {
     SleepHqSyncRuntimeStatus out;
     out.state = static_cast<SleepHqSyncState>(runtime_state_.load());
+    if (out.state == SleepHqSyncState::Error) out.retry_due_ms = retry_due_ms_.load();
     out.pending = runtime_pending_.load();
     out.configured = runtime_configured_.load();
     out.network_available = network_available_.load();

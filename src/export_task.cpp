@@ -1,6 +1,7 @@
 #include "export_task.h"
 #include "export_backends.h"
 
+#include <algorithm>
 #include <new>
 #include <stdio.h>
 #include <string.h>
@@ -11,6 +12,7 @@
 #include "board_report.h"
 #include "debug_log.h"
 #include "memory_manager.h"
+#include "runtime_clock.h"
 #include "storage_export_plan.h"
 #include "string_util.h"
 
@@ -172,11 +174,9 @@ void ExportTask::defer_idle_until(ExportEndpoint endpoint, uint32_t until_ms) {
     if (!runtime_->backends.find(endpoint)) return;
     if (!lock_inputs()) return;
 
-    runtime_->inputs.defer_until_ms[static_cast<size_t>(endpoint)] = until_ms;
-    runtime_->inputs.defer_generation++;
-    if (runtime_->inputs.defer_generation == 0) {
-        runtime_->inputs.defer_generation++;
-    }
+    const size_t index = static_cast<size_t>(endpoint);
+    runtime_->inputs.defer_until_ms[index] = until_ms;
+    runtime_->inputs.defer_changed[index] = true;
 
     unlock_inputs();
     wake();
@@ -263,11 +263,13 @@ bool ExportTask::cancel_post_therapy() {
     return true;
 }
 
-bool ExportTask::copy_inputs(PublishedInputs &out) const {
+bool ExportTask::take_inputs(PublishedInputs &out) {
     if (!runtime_) return false;
     if (!lock_inputs()) return false;
 
     out = runtime_->inputs;
+    // Deferring one endpoint must not replay another's expired deadline.
+    runtime_->inputs.defer_changed.fill(false);
     unlock_inputs();
     return true;
 }
@@ -292,9 +294,11 @@ void ExportTask::update_network_ready(const NetworkSnapshot &network,
         return;
     }
 
-    network_ready_ =
-        static_cast<int32_t>(now_ms - network_ready_since_ms_) >=
-        static_cast<int32_t>(AC_EXPORT_NETWORK_SETTLE_MS);
+    // Once settled, only a new network generation starts another wait.
+    if (!network_ready_) {
+        network_ready_ = millis_elapsed_at_least(
+            now_ms, network_ready_since_ms_, AC_EXPORT_NETWORK_SETTLE_MS);
+    }
 }
 
 void ExportTask::apply_inputs(const PublishedInputs &inputs,
@@ -317,15 +321,11 @@ void ExportTask::apply_inputs(const PublishedInputs &inputs,
         applied_activity_generation_ = inputs.activity_generation;
     }
 
-    if (inputs.defer_generation != applied_defer_generation_) {
-        for (const auto &backend : runtime_->backends) {
-            backend.defer_idle_work_until(
-                inputs.defer_until_ms[static_cast<size_t>(backend.definition().id)]);
-        }
-        applied_defer_generation_ = inputs.defer_generation;
-    }
-
     for (const auto &backend : runtime_->backends) {
+        const size_t index = static_cast<size_t>(backend.definition().id);
+        if (inputs.defer_changed[index]) {
+            backend.defer_idle_work_until(inputs.defer_until_ms[index]);
+        }
         backend.set_network_available(network_ready_);
     }
 }
@@ -392,16 +392,53 @@ void ExportTask::finish_command(const Command &command, bool failed) {
 
 ExportStep ExportTask::step_endpoint() {
     // Local completion must drain before another endpoint can use storage.
-    for (const auto &backend : runtime_->backends) {
+    const auto &backends = runtime_->backends;
+    for (const auto &backend : backends) {
         if (backend.status().durable_state_pending) return backend.step();
     }
-    for (const auto &backend : runtime_->backends) {
+    for (const auto &backend : backends) {
         if (backend.status().executing()) return backend.step();
     }
 
-    const ExportStep result = runtime_->backends[next_idle_endpoint_].step();
-    next_idle_endpoint_ = (next_idle_endpoint_ + 1) % runtime_->backends.count;
-    return result;
+    // A deadline wake must reach the due engine on this turn.
+    const uint32_t now_ms = millis();
+    size_t selected = next_idle_endpoint_;
+    for (size_t i = 0; i < backends.count; ++i) {
+        const size_t index = (next_idle_endpoint_ + i) % backends.count;
+        if (millis_deadline_reached(now_ms, backends[index].status().retry_due_ms)) {
+            selected = index;
+            break;
+        }
+    }
+
+    next_idle_endpoint_ = (selected + 1) % backends.count;
+    return backends[selected].step();
+}
+
+uint32_t ExportTask::next_wait_ms(const PublishedInputs &inputs, ExportStep result) const {
+    if (result == ExportStep::Working) return AC_EXPORT_TASK_WORK_TICK_MS;
+
+    bool busy = result == ExportStep::Waiting || inputs.command.sequence != 0 ||
+                (inputs.network.ipv4_ready && !network_ready_);
+
+    // A blocking step can consume part or all of another engine's backoff.
+    const uint32_t now_ms = millis();
+    uint32_t wait_ms = AC_EXPORT_TASK_IDLE_TICK_MS;
+    for (const auto &backend : runtime_->backends) {
+        const auto status = backend.status();
+        if (status.executing()) return AC_EXPORT_TASK_BUSY_RECHECK_MS;
+        busy = busy || status.busy();
+
+        if (!status.retry_due_ms) continue;
+        if (millis_deadline_reached(now_ms, status.retry_due_ms)) {
+            // A step waiting for a lock must not spin on an expired timer.
+            if (result != ExportStep::Waiting) wait_ms = 0;
+        } else {
+            wait_ms = std::min(wait_ms, status.retry_due_ms - now_ms);
+        }
+    }
+
+    return busy ? std::min(wait_ms, AC_EXPORT_TASK_BUSY_RECHECK_MS) : wait_ms;
 }
 
 bool ExportTask::publish_work_claim() {
@@ -594,7 +631,7 @@ void ExportTask::set_storage_suspended(bool suspended) {
 void ExportTask::run() {
     for (;;) {
         PublishedInputs &inputs = runtime_->input_snapshot;
-        if (!copy_inputs(inputs)) {
+        if (!take_inputs(inputs)) {
             ulTaskNotifyTake(pdTRUE,
                              pdMS_TO_TICKS(AC_EXPORT_TASK_BUSY_RECHECK_MS));
             continue;
@@ -644,20 +681,8 @@ void ExportTask::run() {
         }
         publish_status();
 
-        uint32_t delay_ms = AC_EXPORT_TASK_IDLE_TICK_MS;
-        bool busy = inputs.command.sequence != 0;
-        for (const auto &backend : runtime_->backends) {
-            busy = busy || backend.status().busy();
-        }
-
-        if (result == ExportStep::Working) {
-            delay_ms = AC_EXPORT_TASK_WORK_TICK_MS;
-        } else if (result == ExportStep::Waiting || busy ||
-                   (inputs.network.ipv4_ready && !network_ready_)) {
-            delay_ms = AC_EXPORT_TASK_BUSY_RECHECK_MS;
-        }
-
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(delay_ms));
+        const uint32_t delay_ms = next_wait_ms(inputs, result);
+        ulTaskNotifyTake(pdTRUE, std::max<TickType_t>(1, pdMS_TO_TICKS(delay_ms)));
     }
 }
 

@@ -1412,7 +1412,7 @@ void StorageSyncEngine::fail_locked(const char *error) {
             sizeof(SYNC_RETRY_BACKOFF_MS) / sizeof(SYNC_RETRY_BACKOFF_MS[0]);
         const size_t index = retry_attempt_ < backoff_count ?
             retry_attempt_ : backoff_count - 1;
-        retry_due_ms_ = status_.updated_ms + SYNC_RETRY_BACKOFF_MS[index];
+        retry_due_ms_ = nonzero_millis(status_.updated_ms + SYNC_RETRY_BACKOFF_MS[index]);
         if (retry_attempt_ < 255) retry_attempt_++;
     } else {
         retry_due_ms_ = 0;
@@ -1446,8 +1446,8 @@ void StorageSyncEngine::fail_locked(const char *error) {
 }
 
 void StorageSyncEngine::queue_retry_locked(uint32_t now_ms) {
-    if (status_.state != StorageSyncState::Error || retry_due_ms_ == 0 ||
-        static_cast<int32_t>(now_ms - retry_due_ms_) < 0) {
+    if (status_.state != StorageSyncState::Error ||
+        !millis_deadline_reached(now_ms, retry_due_ms_)) {
         return;
     }
     status_.pending = true;
@@ -1536,12 +1536,14 @@ bool StorageSyncEngine::prepare_step_locked(uint32_t now_ms, ExportStep &result)
     if (!service_result_metadata_save_locked(result)) return false;
 
     const uint32_t defer_until = idle_defer_until_ms_.load();
-    if (defer_until != 0 &&
-        static_cast<int32_t>(now_ms - defer_until) < 0 &&
-        status_.state != StorageSyncState::Working) {
+    if (millis_deadline_reached(now_ms, defer_until)) {
+        // An expired deferral must not compete with future retry deadlines.
+        idle_defer_until_ms_.store(0);
+    } else if (defer_until && status_.state != StorageSyncState::Working) {
         result = status_.pending ? ExportStep::Waiting : ExportStep::Idle;
         return false;
     }
+
     queue_retry_locked(now_ms);
 
     if (abort_requested_.load() &&
@@ -2283,6 +2285,17 @@ StorageSyncRuntimeStatus StorageSyncEngine::runtime_status() const {
     out.config_generation = runtime_config_generation_.load();
     out.completed_sequence = runtime_completed_sequence_.load();
     out.last_reconcile_epoch = runtime_last_reconcile_epoch_.load();
+
+    if (out.state == StorageSyncState::Error) {
+        out.retry_due_ms = retry_due_ms_.load();
+
+        // prepare_step_locked cannot queue a retry during an idle deferral.
+        const uint32_t defer_until = idle_defer_until_ms_.load();
+        if (defer_until && millis_deadline_reached(defer_until, out.retry_due_ms)) {
+            out.retry_due_ms = defer_until;
+        }
+    }
+
     return out;
 }
 
