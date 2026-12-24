@@ -714,9 +714,10 @@ bool SleepHqClient::parse_token(const SleepHqHttpResponse &response) {
     JsonDocument doc;
     DeserializationError err = deserializeJson(doc, response.body.c_str());
     if (err) {
-        set_error("token_json_parse");
+        set_error(err == DeserializationError::NoMemory ? "token_alloc_failed" : "token_json_parse");
         return false;
     }
+
     const char *token = doc["access_token"] | "";
     if (!token[0]) {
         set_error("token_missing");

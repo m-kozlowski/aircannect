@@ -145,6 +145,11 @@ bool sleep_hq_error_retryable(const char *error) {
     return true;
 }
 
+bool sleep_hq_error_stops_optional_check(const char *error) {
+    // A cached team ID can defer login until the first optional lookup.
+    return !strcmp(error, "http_429") || !strcmp(error, "token_alloc_failed");
+}
+
 bool sleep_hq_error_preserves_retry_attempt(const char *error) {
     int http_code = 0;
     return parse_http_error_code(error, http_code) && http_code == 502;
@@ -3606,7 +3611,7 @@ void SleepHqSyncEngine::execute_blocking_phase(WorkPhase phase,
                     auto masks = std::make_shared<SleepHqMasks>();
                     if (!client_.list_masks(result.team_id, masks->entries,
                                              &operation)) {
-                        if (!strcmp(client_.last_error(), "http_429")) {
+                        if (sleep_hq_error_stops_optional_check(client_.last_error())) {
                             result.ok = false;
                             copy_cstr(result.error, sizeof(result.error), client_.last_error());
                             return;
@@ -3958,8 +3963,7 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
         }
     }
 
-    // Even optional checks must pause on 429. Retry-After only sets the delay.
-    if (!result.ok && !strcmp(result.error, "http_429")) {
+    if (!result.ok && sleep_hq_error_stops_optional_check(result.error)) {
         current_file_.close(false);
         fail_locked(result.error);
         return ExportStep::Idle;
