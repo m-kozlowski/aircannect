@@ -16,6 +16,7 @@
 #include "debug_log.h"
 #include "hex_util.h"
 #include "json_util.h"
+#include "log_field.h"
 #include "memory_manager.h"
 #include "string_util.h"
 #include "tls_memory.h"
@@ -268,6 +269,12 @@ bool SleepHqClient::open_request(
     uint64_t content_length,
     const BackgroundOperationControl *operation) {
     retry_after_ms_ = 0;
+
+    // The client builds these paths, including the day filter and page number.
+    // Credentials travel only in headers and bodies.
+    if (!path) path = "/";
+    snprintf(last_request_, sizeof(last_request_), "%s %s", method, path);
+
     if (!operation_allows(operation, "prepare")) {
         disconnect();
         return false;
@@ -283,7 +290,7 @@ bool SleepHqClient::open_request(
 
     char url[192];
     const int length = snprintf(url, sizeof(url), "https://%s%s",
-                                SLEEPHQ_HOST, path ? path : "/");
+                                SLEEPHQ_HOST, path);
     if (length < 0 || static_cast<size_t>(length) >= sizeof(url)) {
         set_error("request_url_too_long");
         return false;
@@ -292,8 +299,7 @@ bool SleepHqClient::open_request(
 #if AC_STACK_PROFILE_ENABLED
     request_started_ms_ = millis();
     header_seen_ = data_seen_ = false;
-    Log::logf(CAT_EXPORT, LOG_INFO, "[SLEEPHQ] HTTP begin method=%s path=%s\n",
-              method, path);
+    Log::logf(CAT_EXPORT, LOG_INFO, "[SLEEPHQ] HTTP begin request=%s\n", last_request_);
 #endif
 
     // IDF must fit each complete header in its transmit buffer.
@@ -395,8 +401,8 @@ bool SleepHqClient::open_request(
             }
 
             Log::logf(CAT_EXPORT, LOG_WARN,
-                      "[SLEEPHQ] HTTP open failed method=%.4s path=%.120s error=%.48s\n",
-                      method, path, last_error_);
+                      "[SLEEPHQ] HTTP open failed method=%s path=%.*s error=%s\n",
+                      method, int(strcspn(path, "?")), path, last_error_);
             Log::logf(CAT_EXPORT, LOG_WARN,
                       "[SLEEPHQ] connect failed esp=%s(0x%x) "
                       "errno=%d/%.32s tls=%s(0x%x) code=%d "
@@ -952,6 +958,7 @@ bool SleepHqClient::attach_file(const SleepHqAttachRequest &attach,
     copy_cstr(out.content_hash, sizeof(out.content_hash),
               attach.content_hash);
     out.bytes = 0;
+    out.attached = true;
     return true;
 }
 
@@ -1107,12 +1114,13 @@ bool SleepHqClient::upload_file_once(const SleepHqUploadRequest &request,
         const uint32_t now_ms = millis();
         if (static_cast<int32_t>(now_ms - next_progress_ms) >= 0) {
             Log::logf(CAT_EXPORT, LOG_INFO,
-                      "[SLEEPHQ] upload progress path=%s bytes=%llu/%llu "
+                      "[SLEEPHQ] upload progress import=%lu bytes=%llu/%llu "
                       "elapsed_ms=%lu\n",
-                      request.path,
+                      static_cast<unsigned long>(request.import_id),
                       static_cast<unsigned long long>(sent),
                       static_cast<unsigned long long>(request.size),
                       static_cast<unsigned long>(now_ms - upload_started_ms));
+            Log::field(CAT_EXPORT, LOG_INFO, "[SLEEPHQ] file", request.name);
             next_progress_ms = now_ms + SLEEPHQ_UPLOAD_PROGRESS_INTERVAL_MS;
         }
         taskYIELD();
@@ -1152,10 +1160,11 @@ bool SleepHqClient::upload_file_once(const SleepHqUploadRequest &request,
     if (response_ok &&
         upload_elapsed_ms >= SLEEPHQ_UPLOAD_PROGRESS_INTERVAL_MS) {
         Log::logf(CAT_EXPORT, LOG_INFO,
-                  "[SLEEPHQ] upload complete path=%s bytes=%llu elapsed_ms=%lu\n",
-                  request.path,
+                  "[SLEEPHQ] upload complete import=%lu bytes=%llu elapsed_ms=%lu\n",
+                  static_cast<unsigned long>(request.import_id),
                   static_cast<unsigned long long>(out.bytes),
                   static_cast<unsigned long>(upload_elapsed_ms));
+        Log::field(CAT_EXPORT, LOG_INFO, "[SLEEPHQ] file", request.name);
     }
     return response_ok;
 }

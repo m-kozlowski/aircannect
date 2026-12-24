@@ -12,6 +12,7 @@
 #include "crc32.h"
 #include "version.h"
 #include "debug_log.h"
+#include "log_field.h"
 #include "memory_manager.h"
 #include "runtime_clock.h"
 #include "storage_export_plan.h"
@@ -957,6 +958,14 @@ bool SleepHqSyncEngine::release_media() {
 }
 
 void SleepHqSyncEngine::reset_run_locked(bool keep_status) {
+    if (!keep_status && status_.state == SleepHqSyncState::Working) {
+        status_.updated_ms = nonzero_millis(millis());
+        Log::logf(CAT_EXPORT, LOG_INFO,
+                  "[SLEEPHQ] cancelled phase=%s day=%s import=%lu\n",
+                  work_phase_name(phase_), log_day_locked(), static_cast<unsigned long>(status_.import_id));
+        log_progress_locked(true);
+    }
+
     oximetry_plan_.begin({});
     oximetry_source_ = nullptr;
     ring_header_check_ = nullptr;
@@ -1024,6 +1033,8 @@ void SleepHqSyncEngine::reset_run_locked(bool keep_status) {
         const uint64_t last_failure = status_.last_failure_epoch;
         auto masks = std::move(status_.masks);
         status_ = SleepHqSyncStatus();
+        confirmed_days_ = 0;
+        files_attached_ = 0;
         status_.masks = std::move(masks);
         status_.configured = configured;
         status_.network_available = network_available;
@@ -1054,6 +1065,43 @@ void SleepHqSyncEngine::finish_check_locked(uint32_t team_id) {
     publish_runtime_locked();
 }
 
+const char *SleepHqSyncEngine::log_day_locked() const {
+    if (*inventory_session_.requested_day()) return inventory_session_.requested_day();
+    if (*pending_remote_day_) return pending_remote_day_;
+    if (*submission_day_) return submission_day_;
+    if (*pending_done_day_) return pending_done_day_;
+    if (*pending_rebuild_day_) return pending_rebuild_day_;
+    if (oximetry_source_ && oximetry_plan_.inventory_day()) return oximetry_plan_.inventory_day();
+    return *current_datalog_day_filter_ ? current_datalog_day_filter_ : "--";
+}
+
+const char *SleepHqSyncEngine::retry_source_locked() const {
+    if (!retry_due_ms_) return "none";
+    if (!strcmp(status_.last_error, "tls_heap_guard")) return "heap";
+    if (!strcmp(status_.last_error, "http_429") && client_.retry_after_ms()) return "Retry-After";
+    return "backoff";
+}
+
+void SleepHqSyncEngine::log_progress_locked(bool partial) const {
+    const bool no_supplement = current_run_kind_ == RunKind::Oximetry && !status_.files_seen;
+    const auto level = status_.state == SleepHqSyncState::Error ? LOG_WARN
+                       : !partial && no_supplement ? LOG_DEBUG : LOG_INFO;
+    if (partial) {
+        Log::field(CAT_EXPORT, level, "[SLEEPHQ] request", client_.last_request());
+        Log::field(CAT_EXPORT, level, "[SLEEPHQ] file", current_file_.state().path);
+    }
+
+    // The status API counts uploads and attachments together.
+    Log::logf(CAT_EXPORT, level,
+              "[SLEEPHQ] %s seen=%u uploaded=%u attached=%u skipped=%u failed=%u "
+              "bytes=%llu days=%u elapsed_ms=%lu\n",
+              partial ? "partial" : "done", unsigned(status_.files_seen),
+              unsigned(status_.files_uploaded - files_attached_), unsigned(files_attached_),
+              unsigned(status_.files_skipped), unsigned(status_.files_failed),
+              static_cast<unsigned long long>(status_.bytes_uploaded), unsigned(confirmed_days_),
+              static_cast<unsigned long>(status_.updated_ms - status_.started_ms));
+}
+
 void SleepHqSyncEngine::finish_sync_locked() {
     session_days_.reset();
     status_.last_sync_epoch = storage_export_current_epoch_seconds_or_zero();
@@ -1071,14 +1119,7 @@ void SleepHqSyncEngine::finish_sync_locked() {
                                        : SleepHqSyncState::Disabled;
     status_.pending_reason[0] = 0;
     status_.updated_ms = nonzero_millis(millis());
-    const bool no_supplement = current_run_kind_ == RunKind::Oximetry && !status_.files_seen;
-    Log::logf(CAT_EXPORT, no_supplement ? LOG_DEBUG : LOG_INFO,
-              "[SLEEPHQ] done seen=%u uploaded=%u skipped=%u failed=%u bytes=%llu\n",
-              static_cast<unsigned>(status_.files_seen),
-              static_cast<unsigned>(status_.files_uploaded),
-              static_cast<unsigned>(status_.files_skipped),
-              static_cast<unsigned>(status_.files_failed),
-              static_cast<unsigned long long>(status_.bytes_uploaded));
+    log_progress_locked(false);
     reset_run_locked(true);
     publish_runtime_locked();
 }
@@ -1086,24 +1127,21 @@ void SleepHqSyncEngine::finish_sync_locked() {
 void SleepHqSyncEngine::fail_locked(const char *error) {
     if (error && strcmp(error, "preempted") == 0) {
         const RunKind kind = current_run_kind_;
-        const WorkPhase interrupted_phase = phase_;
-        const uint32_t now_ms = nonzero_millis(millis());
-        const uint32_t elapsed_ms = status_.started_ms == 0
-            ? 0
-            : static_cast<uint32_t>(now_ms - status_.started_ms);
         char reason[AC_SLEEPHQ_SYNC_REASON_MAX] = {};
         char datalog_day[9] = {};
-        char current_path[AC_STORAGE_PATH_MAX] = {};
         copy_cstr(reason, sizeof(reason),
                   status_.pending_reason[0]
                       ? status_.pending_reason
                       : "preempted");
         copy_cstr(datalog_day, sizeof(datalog_day),
                   current_datalog_day_filter_);
-        copy_cstr(current_path, sizeof(current_path),
-                  current_file_.state().path[0]
-                      ? current_file_.state().path
-                      : "--");
+
+        status_.updated_ms = nonzero_millis(millis());
+        Log::logf(CAT_EXPORT, LOG_INFO,
+                  "[SLEEPHQ] preempted phase=%s day=%s import=%lu queued_reason=%s\n",
+                  work_phase_name(phase_), log_day_locked(),
+                  static_cast<unsigned long>(status_.import_id), reason);
+        log_progress_locked(true);
         reset_run_locked(true);
         pending_run_kind_ = kind;
         copy_cstr(pending_datalog_day_, sizeof(pending_datalog_day_),
@@ -1117,17 +1155,11 @@ void SleepHqSyncEngine::fail_locked(const char *error) {
         status_.updated_ms = nonzero_millis(millis());
         retry_due_ms_ = 0;
         retry_attempt_ = 0;
-        Log::logf(CAT_EXPORT, LOG_INFO,
-                  "[SLEEPHQ] preempted phase=%s elapsed_ms=%lu current=%s "
-                  "queued_reason=%s\n",
-                  work_phase_name(interrupted_phase),
-                  static_cast<unsigned long>(elapsed_ms),
-                  current_path,
-                  status_.pending_reason);
         publish_runtime_locked();
         return;
     }
 
+    const bool run_started = status_.state == SleepHqSyncState::Working;
     copy_cstr(status_.last_error, sizeof(status_.last_error),
               error && *error ? error : "failed");
     const bool waiting_for_heap =
@@ -1171,20 +1203,15 @@ void SleepHqSyncEngine::fail_locked(const char *error) {
         retry_due_ms_ ? static_cast<uint32_t>(retry_due_ms_ -
                                               status_.updated_ms) : 0;
     Log::logf(CAT_EXPORT, LOG_WARN,
-              "[SLEEPHQ] %s phase=%s error=%s retry_ms=%lu attempt=%u delay=%s\n",
+              "[SLEEPHQ] %s phase=%s error=%s\n",
               waiting_for_heap ? "deferred" : "failed",
-              work_phase_name(phase_),
-              status_.last_error,
-              static_cast<unsigned long>(retry_in_ms),
-              static_cast<unsigned>(retry_attempt_),
-              server_delay ? "Retry-After" : waiting_for_heap ? "heap" : retryable ? "backoff" : "none");
+              work_phase_name(phase_), status_.last_error);
     Log::logf(CAT_EXPORT, LOG_WARN,
-              "[SLEEPHQ] seen=%u uploaded=%u skipped=%u bytes=%llu current=%s\n",
-              static_cast<unsigned>(status_.files_seen),
-              static_cast<unsigned>(status_.files_uploaded),
-              static_cast<unsigned>(status_.files_skipped),
-              static_cast<unsigned long long>(status_.bytes_uploaded),
-              current_file_.state().path[0] ? current_file_.state().path : "--");
+              "[SLEEPHQ] day=%s import=%lu retry_ms=%lu attempt=%u delay=%s\n",
+              log_day_locked(), static_cast<unsigned long>(status_.import_id),
+              static_cast<unsigned long>(retry_in_ms),
+              static_cast<unsigned>(retry_attempt_), retry_source_locked());
+    if (run_started) log_progress_locked(true);
     reset_run_locked(true);
     if (!retryable) session_days_.reset();
     if (retryable && retry_datalog_day[0]) {
@@ -1216,9 +1243,8 @@ void SleepHqSyncEngine::queue_retry_locked(uint32_t now_ms) {
     }
     status_.updated_ms = now_ms;
     Log::logf(CAT_EXPORT, LOG_INFO,
-              "[SLEEPHQ] retry queued reason=%s attempt=%u\n",
-              status_.pending_reason,
-              static_cast<unsigned>(retry_attempt_));
+              "[SLEEPHQ] retry queued reason=%s attempt=%u delay=%s\n",
+              status_.pending_reason, static_cast<unsigned>(retry_attempt_), retry_source_locked());
     publish_runtime_locked();
 }
 
@@ -1349,8 +1375,9 @@ bool SleepHqSyncEngine::remember_rejected_day_locked() try {
     }
 
     if (status_.import_id) {
-        Log::logf(CAT_EXPORT, LOG_WARN, "[SLEEPHQ] import %lu rejected day=%s reason=%s\n",
-                  static_cast<unsigned long>(status_.import_id), submission_day_, rejection_reason_.c_str());
+        Log::logf(CAT_EXPORT, LOG_WARN, "[SLEEPHQ] import %lu rejected day=%s\n",
+                  static_cast<unsigned long>(status_.import_id), submission_day_);
+        Log::field(CAT_EXPORT, LOG_WARN, "[SLEEPHQ] reason", rejection_reason_.c_str());
         status_.last_failure_epoch = storage_export_current_epoch_seconds_or_zero();
     }
     resuming_import_ = false;
@@ -2385,8 +2412,8 @@ void SleepHqSyncEngine::complete_inflight_load_locked() {
     }
 
     Log::logf(CAT_EXPORT, LOG_INFO,
-              "[SLEEPHQ] resuming import=%lu phase=%s files=%u\n",
-              static_cast<unsigned long>(status_.import_id),
+              "[SLEEPHQ] resuming import=%lu day=%s phase=%s files=%u\n",
+              static_cast<unsigned long>(status_.import_id), log_day_locked(),
               inflight_phase_name(inflight_phase_),
               static_cast<unsigned>(staged_count_));
     import_batch_active_ = true;
@@ -2676,6 +2703,8 @@ void SleepHqSyncEngine::continue_after_state_flush_locked() {
     // A partial run can resolve a previous rejection only for the day it confirmed.
     const char *day = *pending_remote_day_ ? pending_remote_day_ : submission_day_;
     if (*day && deferred_files_.empty() && !oximetry_source_) {
+        // A recheck of an already complete day can also reach the flush phase.
+        if (status_.import_id || !pending_remote_day_local_complete_) ++confirmed_days_;
         const auto rejected = std::find(rejected_days_.begin(), rejected_days_.end(),
                                         strtoul(day, nullptr, 10));
         if (rejected != rejected_days_.end()) rejected_days_.erase(rejected);
@@ -2983,6 +3012,7 @@ ExportStep SleepHqSyncEngine::finish_upload_locked(const SleepHqUploadResult &up
     }
     status_.bytes_uploaded += upload.bytes;
     status_.files_uploaded++;
+    if (upload.attached) ++files_attached_;
     clear_current_file_locked();
     if (oximetry_source_) {
         const auto &day = inventory_session_.datalog_day();
@@ -3011,6 +3041,7 @@ ExportStep SleepHqSyncEngine::verify_upload_locked(const BlockingResult &page) {
             strcasecmp(relative_directory(remote.path), relative_directory(file.sleep_path))) continue;
 
         SleepHqUploadResult confirmed;
+        confirmed.attached = file.attach_by_hash;
         confirmed.bytes = file.attach_by_hash ? 0 : file.size;
         copy_cstr(confirmed.content_hash, sizeof(confirmed.content_hash), file.content_hash);
         return finish_upload_locked(confirmed);
@@ -3649,8 +3680,6 @@ void SleepHqSyncEngine::execute_blocking_phase(WorkPhase phase,
             const SleepHqSyncFileState &file = current_file_.state();
             SleepHqSyncFile::UploadReader upload_reader(current_file_,
                                                          operation);
-            bool attached = false;
-            bool stream_ready = false;
             operation.timeout_ms = sleep_hq_upload_timeout_ms(file.size);
             operation.started_ms = millis();
 
@@ -3660,9 +3689,7 @@ void SleepHqSyncEngine::execute_blocking_phase(WorkPhase phase,
                 attach.name = file.name;
                 attach.path = file.sleep_path;
                 attach.content_hash = file.content_hash;
-                if (client_.attach_file(attach, result.upload, &operation)) {
-                    attached = true;
-                } else {
+                if (!client_.attach_file(attach, result.upload, &operation)) {
                     // Send the payload only after SleepHQ declined the hash.
                     // A missing response does not mean the attach failed.
                     const char *reason = client_.last_error();
@@ -3674,12 +3701,12 @@ void SleepHqSyncEngine::execute_blocking_phase(WorkPhase phase,
                         copy_cstr(result.error, sizeof(result.error), reason);
                         return;
                     }
+                    client_.clear_last_request();
                 }
             }
 
-            if (!attached) {
-                stream_ready = upload_reader.open();
-                if (!stream_ready) {
+            if (!result.upload.attached) {
+                if (!upload_reader.open()) {
                     copy_cstr(result.error,
                               sizeof(result.error),
                               "local_stream_open_failed");
@@ -3707,7 +3734,7 @@ void SleepHqSyncEngine::execute_blocking_phase(WorkPhase phase,
                 }
             }
 
-            current_file_.close(!attached);
+            current_file_.close(!result.upload.attached);
             result.ok = true;
             return;
         }
@@ -3765,6 +3792,9 @@ void SleepHqSyncEngine::execute_blocking_phase(WorkPhase phase,
 ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
     WorkPhase phase,
     BlockingResult &result) {
+    // A later failure while saving local state does not belong to a successful request.
+    if (result.ok) client_.clear_last_request();
+
     if (status_.state != SleepHqSyncState::Working || phase_ != phase) {
         current_file_.close(false);
         client_.disconnect();
@@ -4002,6 +4032,8 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
                 return ExportStep::Idle;
             }
             status_.import_id = result.import.id;
+            Log::logf(CAT_EXPORT, LOG_DEBUG, "[SLEEPHQ] created import=%lu day=%s\n",
+                      static_cast<unsigned long>(status_.import_id), log_day_locked());
             if (!prepare_inflight_write_locked(InflightPhase::Uploading,
                     oximetry_source_ && current_file_.has_content_hash()
                         ? WorkPhase::ResolveRemoteFile : WorkPhase::OpenLocal)) {
@@ -4338,6 +4370,7 @@ ExportStep SleepHqSyncEngine::step_work_phase_locked() {
 
 ExportStep SleepHqSyncEngine::step() {
     if (!lock(20)) return ExportStep::Waiting;
+    client_.clear_last_request();
     const uint32_t now = nonzero_millis(millis());
     apply_pending_config_locked();
     if (cancel_post_therapy_locked()) {

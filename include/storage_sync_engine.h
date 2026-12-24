@@ -258,6 +258,8 @@ private:
     ExportStep step_load_inventory_locked();
     ExportStep step_load_datalog_day_locked();
     void finish_run_locked();
+    void log_progress_locked(bool partial) const;
+    void confirm_datalog_day_locked(const char *day);
     void preempt_run_locked();
     void fail_locked(const char *error);
     void clear_result_metadata_locked();
@@ -304,6 +306,7 @@ private:
     SmbExportConfig pending_config_;
     bool pending_config_valid_ = false;
     StorageSyncStatus status_;
+    uint32_t confirmed_days_ = 0;
     uint32_t next_config_generation_ = 1;
     WorkPhase phase_ = WorkPhase::Idle;
     WorkPhase day_load_resume_phase_ = WorkPhase::NextFile;

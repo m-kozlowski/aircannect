@@ -18,6 +18,7 @@
 #include <lwip/tcpip.h>
 
 #include "debug_log.h"
+#include "log_field.h"
 #include "string_util.h"
 
 extern "C" {
@@ -871,9 +872,9 @@ StorageSmbOperationResult StorageSmbClient::step_mkdir(
     clear_operation();
     Log::logf(CAT_EXPORT,
               LOG_WARN,
-              "[SMB] mkdir failed path=%s error=%s\n",
-              remote_path ? remote_path : "--",
+              "[SMB] mkdir failed error=%s\n",
               error_out && error_out[0] ? error_out : "mkdir_failed");
+    Log::field(CAT_EXPORT, LOG_WARN, "[SMB] mkdir", remote_path);
     return StorageSmbOperationResult::Error;
 }
 

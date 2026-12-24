@@ -268,6 +268,9 @@ private:
     void reset_run_locked(bool keep_status);
     void finish_check_locked(uint32_t team_id);
     void finish_sync_locked();
+    void log_progress_locked(bool partial) const;
+    const char *log_day_locked() const;
+    const char *retry_source_locked() const;
     void fail_locked(const char *error);
     void clear_current_file_locked();
     void publish_runtime_locked();
@@ -388,6 +391,8 @@ private:
     // synchronization/status
     mutable SemaphoreHandle_t lock_ = nullptr;
     SleepHqSyncStatus status_;
+    uint32_t confirmed_days_ = 0;
+    uint32_t files_attached_ = 0;
     SleepHqExportConfig config_;
     SleepHqExportConfig pending_config_;
     bool pending_config_valid_ = false;

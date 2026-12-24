@@ -10,6 +10,7 @@
 
 #include "debug_log.h"
 #include "large_object.h"
+#include "log_field.h"
 #include "memory_manager.h"
 #include "storage_directory.h"
 #include "storage_internal.h"
@@ -73,16 +74,11 @@ struct StorageScanService::Job {
                   "[SCAN] %s generation=%lu id=%lu parent_bytes=%zu child_bytes=%zu\n",
                   reason, generation, id, lengths[0], lengths[1]);
 
-        constexpr size_t chunk_bytes = 120;
         const char *parts[] = {parent, child};
         for (size_t i = 0; i < 2; ++i) {
             const char *part = parts[i];
             for (size_t offset = 0; offset < lengths[i];) {
-                size_t count = std::min(chunk_bytes, lengths[i] - offset);
-
-                // Keep UTF-8 characters intact across log records.
-                while (count > 1 && (static_cast<unsigned char>(part[offset + count]) & 0xc0) == 0x80)
-                    --count;
+                const size_t count = Log::chunk_bytes({part + offset, lengths[i] - offset});
 
                 Log::logf(CAT_STORAGE, LOG_WARN,
                           "[SCAN] id=%lu %s[%zu]='%.*s'\n",

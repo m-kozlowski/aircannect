@@ -61,6 +61,7 @@ struct SleepHqAttachRequest {
 struct SleepHqUploadResult {
     uint64_t bytes = 0;
     char content_hash[AC_SLEEPHQ_CONTENT_HASH_MAX] = {};
+    bool attached = false;
 };
 
 struct SleepHqHttpResponse {
@@ -79,6 +80,8 @@ public:
 
     void disconnect();
     const char *last_error() const { return last_error_; }
+    const char *last_request() const { return last_request_; }
+    void clear_last_request() { last_request_[0] = 0; }
     uint32_t retry_after_ms() const { return retry_after_ms_; }
     bool reply_lost() const { return drop_ == Drop::BeforeReply; }
 
@@ -231,6 +234,7 @@ private:
     uint32_t retry_after_ms_ = 0;
     LargeTextBuffer access_token_;
     char last_error_[AC_SLEEPHQ_ERROR_MAX] = {};
+    char last_request_[128] = {};
 };
 
 }  // namespace aircannect

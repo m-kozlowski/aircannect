@@ -43,6 +43,8 @@ public:
     const std::shared_ptr<const StorageExportInventory> &datalog_day() const {
         return datalog_day_;
     }
+    const char *requested_day() const { return requested_day_; }
+
     const StorageExportInventoryView *inventory_for_state_path(
         const char *state_dir, const char *state_path) const;
     OperationAdmission replace_receipt(StorageFileClient &writer, const char *key,
