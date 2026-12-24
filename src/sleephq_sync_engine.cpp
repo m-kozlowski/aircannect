@@ -3606,7 +3606,7 @@ void SleepHqSyncEngine::execute_blocking_phase(WorkPhase phase,
                     auto masks = std::make_shared<SleepHqMasks>();
                     if (!client_.list_masks(result.team_id, masks->entries,
                                              &operation)) {
-                        if (client_.retry_after_ms() && !strcmp(client_.last_error(), "http_429")) {
+                        if (!strcmp(client_.last_error(), "http_429")) {
                             result.ok = false;
                             copy_cstr(result.error, sizeof(result.error), client_.last_error());
                             return;
@@ -3958,8 +3958,8 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
         }
     }
 
-    // Rate limiting also applies to the requests used for optional remote checks.
-    if (!result.ok && client_.retry_after_ms() && !strcmp(result.error, "http_429")) {
+    // Even optional checks must pause on 429. Retry-After only sets the delay.
+    if (!result.ok && !strcmp(result.error, "http_429")) {
         current_file_.close(false);
         fail_locked(result.error);
         return ExportStep::Idle;
