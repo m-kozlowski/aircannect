@@ -680,13 +680,8 @@ ExportStep SleepHqSyncEngine::step_load_inventory_locked() {
             if (!followup_active_) replan_after_import_ = false;
         }
 
-        // A repaired primary can coexist with an interrupted alternate.
-        // Consume both before planning a new import for this endpoint.
-        if (check_alternate_on_resume_ && !followup_active_) {
-            check_alternate_on_resume_ = false;
-            alternate_inflight_ = true;
-            reset_inflight_reader_locked();
-            phase_ = WorkPhase::LoadInflight;
+        if (check_other_journal_ && !followup_active_) {
+            load_other_journal_locked();
             return ExportStep::Working;
         }
         phase_ = WorkPhase::NextFile;
@@ -974,6 +969,7 @@ void SleepHqSyncEngine::reset_run_locked(bool keep_status) {
     export_planner_.reset();
     clear_current_file_locked();
     clear_staged_locked();
+    waiting_import_.reset();
     clear_remote_files_locked();
     probed_inventory_.reset();
     decltype(probed_hashes_)().swap(probed_hashes_);
@@ -982,12 +978,13 @@ void SleepHqSyncEngine::reset_run_locked(bool keep_status) {
     state_io_.reset();
     rebuild_marker_file_.reset();
     reset_inflight_reader_locked();
-    primary_damaged_ = alternate_inflight_ = check_alternate_on_resume_ = false;
+    damaged_journal_[0] = damaged_journal_[1] = false;
+    alternate_inflight_ = check_other_journal_ = false;
     phase_ = WorkPhase::Idle;
     import_batch_active_ = false;
     resuming_import_ = false;
     resumed_import_accepts_files_ = false;
-    resumed_import_complete_ = false;
+    resumed_import_kind_ = SleepHqImportStatusKind::Unknown;
     resumed_import_idle_ = process_reply_lost_ = false;
     import_file_next_page_ = 1;
     validating_staged_hash_ = false;
@@ -1417,6 +1414,73 @@ bool SleepHqSyncEngine::remember_rejected_day_locked() try {
     return false;
 }
 
+void SleepHqSyncEngine::exchange_import_locked() {
+    auto &other = *waiting_import_;
+    std::swap(status_.import_id, other.id);
+    std::swap(inflight_phase_, other.phase);
+    std::swap(import_process_started_ms_, other.started_ms);
+    std::swap(import_poll_due_ms_, other.poll_due_ms);
+    std::swap(submission_day_, other.day);
+    std::swap(submission_key_, other.key);
+    std::swap(pending_done_day_, other.done_day);
+    std::swap(pending_rebuild_day_, other.rebuild_day);
+
+    inventory_session_.swap_datalog_day(other.inventory);
+    deferred_files_.swap(other.deferred);
+    std::swap(staged_, other.files);
+    std::swap(staged_count_, other.count);
+    std::swap(staged_capacity_, other.capacity);
+
+    alternate_inflight_ = !alternate_inflight_;
+    status_.import_status[0] = 0;
+    import_batch_active_ = status_.import_id != 0;
+    if (!other.id) waiting_import_.reset();
+}
+
+void SleepHqSyncEngine::overlap_next_day_locked() {
+    if (current_run_kind_ != RunKind::Sync || *current_datalog_day_filter_ ||
+        !*submission_key_ || waiting_import_ || process_reply_lost_ ||
+        damaged_journal_[0] || damaged_journal_[1]) return;
+
+    if (check_other_journal_) {
+        // Only a live status and a reconciled file list let us resume the
+        // other upload while the server is still processing this import.
+        if (resumed_import_idle_ || resumed_import_kind_ != SleepHqImportStatusKind::Transient) return;
+    } else if (replan_after_import_ || !export_planner_.has_more_datalog_days()) {
+        return;
+    }
+
+    try {
+        waiting_import_ = std::allocate_shared<WaitingImport>(LargeAllocator<WaitingImport>());
+    } catch (const std::bad_alloc &) {
+        return;
+    }
+
+    exchange_import_locked();
+    if (!reserve_staged_locked(1)) {
+        // No room for a second file list. The planner has not advanced.
+        exchange_import_locked();
+        return;
+    }
+
+    if (check_other_journal_) {
+        check_other_journal_ = false;
+        reset_inflight_reader_locked();
+        phase_ = WorkPhase::LoadInflight;
+    } else {
+        phase_ = WorkPhase::NextFile;
+    }
+}
+
+void SleepHqSyncEngine::finish_previous_day_locked() {
+    if (!waiting_import_ || waiting_import_->phase != InflightPhase::Processing) return;
+
+    // The second journal stays in uploading until the first result is
+    // durable. At end of inventory there may be no second import at all.
+    exchange_import_locked();
+    phase_ = WorkPhase::WaitImport;
+}
+
 void SleepHqSyncEngine::reset_import_batch_locked() {
     if (!begin_inflight_remove_locked(InflightRemoveAction::ResetBatch)) {
         fail_locked("inflight_remove_prepare_failed");
@@ -1448,6 +1512,14 @@ void SleepHqSyncEngine::complete_import_batch_reset_locked() {
         pending_done_day_[0] = '\0';
     }
     import_batch_active_ = false;
+
+    if (!followup_active_ && waiting_import_) {
+        exchange_import_locked();
+        phase_ = inflight_phase_ == InflightPhase::Processing
+            ? WorkPhase::WaitImport : WorkPhase::ProcessImport;
+        return;
+    }
+
     phase_ = WorkPhase::NextFile;
     if (replan_after_import_ || followup_active_) {
         inventory_session_.reset();
@@ -1530,7 +1602,10 @@ bool SleepHqSyncEngine::next_file_locked() {
                     ? pending_done_day_[0] ? WorkPhase::WriteDoneMarker
                                            : WorkPhase::NextFile
                     : WorkPhase::ProcessImport;
-                if (status_.import_id != 0) import_batch_active_ = true;
+                if (status_.import_id != 0) {
+                    import_batch_active_ = true;
+                    finish_previous_day_locked();
+                }
                 return true;
             }
             return plan_file_locked(item);
@@ -1579,6 +1654,7 @@ bool SleepHqSyncEngine::next_file_locked() {
             phase_ = status_.import_id == 0 ? WorkPhase::Finish
                                         : WorkPhase::ProcessImport;
             if (status_.import_id != 0) import_batch_active_ = true;
+            finish_previous_day_locked();
             return true;
         case StorageExportPlannerResult::Error:
             fail_locked(error[0] ? error : "planner_failed");
@@ -2201,6 +2277,7 @@ ExportStep SleepHqSyncEngine::step_write_inflight_locked() {
         pending_state_bytes_.reset();
         phase_ = storage_next_phase_;
         storage_next_phase_ = WorkPhase::Idle;
+        if (phase_ == WorkPhase::WaitImport) overlap_next_day_locked();
         return ExportStep::Working;
     }
 
@@ -2433,7 +2510,7 @@ void SleepHqSyncEngine::complete_inflight_load_locked() {
         }
 
         if (defer) {
-            // The single inflight journal must survive until idle backfill resumes it.
+            // Leave both journals intact for the next unrestricted run.
             Log::logf(CAT_EXPORT, LOG_INFO, "[SLEEPHQ] import=%lu left for idle backfill\n",
                       static_cast<unsigned long>(status_.import_id));
             finish_sync_locked();
@@ -2455,6 +2532,13 @@ void SleepHqSyncEngine::complete_inflight_load_locked() {
     phase_ = WorkPhase::FetchImport;
 }
 
+void SleepHqSyncEngine::load_other_journal_locked(bool revisit_primary) {
+    check_other_journal_ = revisit_primary;
+    alternate_inflight_ = !alternate_inflight_;
+    reset_inflight_reader_locked();
+    phase_ = WorkPhase::LoadInflight;
+}
+
 ExportStep SleepHqSyncEngine::skip_inflight_locked(bool damaged) {
     // Preserve the damaged journal. Its date is useful for diagnostics,
     // but only the usual reconciliation can tell which files are missing.
@@ -2474,7 +2558,7 @@ ExportStep SleepHqSyncEngine::skip_inflight_locked(bool damaged) {
 
         clear_staged_locked();
         submission_day_[0] = submission_key_[0] = 0;
-        import_batch_active_ = replan_after_import_ = check_alternate_on_resume_ = false;
+        import_batch_active_ = replan_after_import_ = false;
         status_.import_id = 0;
         status_.import_status[0] = 0;
         pending_rebuild_day_[0] = pending_done_day_[0] = 0;
@@ -2483,22 +2567,25 @@ ExportStep SleepHqSyncEngine::skip_inflight_locked(bool damaged) {
         update_file_warning(invalid_journals_, pending_state_path_, nullptr);
     }
 
-    reset_inflight_reader_locked();
     state_io_.reset();
-    if (!alternate_inflight_) {
-        // Check the alternate even if the primary was removed during repair.
-        primary_damaged_ = damaged;
-        alternate_inflight_ = true;
-        phase_ = WorkPhase::LoadInflight;
+    damaged_journal_[alternate_inflight_] = damaged;
+    if (check_other_journal_) {
+        load_other_journal_locked();
         return ExportStep::Working;
     }
 
-    if (damaged && primary_damaged_) {
+    reset_inflight_reader_locked();
+    if (waiting_import_) {
+        // The other journal was absent or damaged. Finish the submitted
+        // date before returning to ordinary reconciliation.
+        replan_after_import_ = true;
+        finish_previous_day_locked();
+    } else if (damaged_journal_[0] && damaged_journal_[1]) {
         // Neither location can safely record a new ID for this scope.
         if (oximetry_source_) next_oximetry_source_locked();
         else phase_ = WorkPhase::Finish;
     } else {
-        alternate_inflight_ = primary_damaged_;
+        alternate_inflight_ = damaged_journal_[0];
         phase_ = WorkPhase::NextFile;
     }
     return ExportStep::Working;
@@ -2521,13 +2608,28 @@ ExportStep SleepHqSyncEngine::step_load_inflight_locked() {
             return ExportStep::Idle;
         }
 
-        for (size_t i = 0; i < read.bytes && !inflight_parse_failed_; ++i) {
-            const char ch = static_cast<char>(bytes[i]);
+        // A final line without a newline follows the same header and row rules.
+        const bool last = read.bytes == remaining;
+        const size_t length = read.bytes + (last ? 1 : 0);
+        for (size_t i = 0; i < length && !inflight_parse_failed_; ++i) {
+            const char ch = i == read.bytes ? '\n' : static_cast<char>(bytes[i]);
             if (ch == '\n') {
+                if (!inflight_line_length_) continue;
                 inflight_line_[inflight_line_length_] = '\0';
                 inflight_parse_failed_ =
                     !parse_inflight_line_locked(inflight_line_);
                 inflight_line_length_ = 0;
+                if (!alternate_inflight_ && check_other_journal_ && !oximetry_source_ &&
+                    inflight_phase_ == InflightPhase::Uploading) {
+                    // After the second handoff the older, submitted date lives
+                    // in .next. Release this read before materializing any rows.
+                    status_.import_id = 0;
+                    inflight_phase_ = InflightPhase::None;
+                    submission_day_[0] = submission_key_[0] = 0;
+                    pending_rebuild_day_[0] = pending_done_day_[0] = 0;
+                    load_other_journal_locked(true);
+                    return ExportStep::Working;
+                }
             } else if (ch && ch != '\r' &&
                        inflight_line_length_ + 1 < sizeof(inflight_line_)) {
                 inflight_line_[inflight_line_length_++] = ch;
@@ -2540,12 +2642,6 @@ ExportStep SleepHqSyncEngine::step_load_inflight_locked() {
             inflight_read_offset_ < inflight_file_.size()) {
             return ExportStep::Working;
         }
-        if (!inflight_parse_failed_ && inflight_line_length_ != 0) {
-            inflight_line_[inflight_line_length_] = '\0';
-            inflight_parse_failed_ =
-                !parse_inflight_line_locked(inflight_line_);
-        }
-
         inflight_file_.reset();
         if (inflight_alloc_failed_) {
             fail_locked("staged_alloc");
@@ -2553,7 +2649,6 @@ ExportStep SleepHqSyncEngine::step_load_inflight_locked() {
         }
         if (!inflight_parse_failed_ && inflight_header_seen_) {
             update_file_warning(invalid_journals_, pending_state_path_, nullptr);
-            check_alternate_on_resume_ = !alternate_inflight_;
             complete_inflight_load_locked();
             if (phase_ == WorkPhase::Idle) return ExportStep::Idle;
             return phase_ == WorkPhase::WaitImport ? ExportStep::Waiting
@@ -3006,7 +3101,8 @@ bool SleepHqSyncEngine::reserve_staged_locked(size_t needed) {
     StagedFile *items = static_cast<StagedFile *>(
         Memory::alloc_large(sizeof(StagedFile) * next, false));
     if (!items) {
-        Log::logf(CAT_EXPORT, LOG_ERROR,
+        const bool optional = waiting_import_ && !status_.import_id;
+        Log::logf(CAT_EXPORT, optional ? LOG_DEBUG : LOG_ERROR,
                   "[SLEEPHQ] staged allocation failed entries=%u bytes=%u\n",
                   static_cast<unsigned>(next),
                   static_cast<unsigned>(sizeof(StagedFile) * next));
@@ -3224,7 +3320,9 @@ bool SleepHqSyncEngine::resolve_pending_datalog_day_locked(
 }
 
 ExportStep SleepHqSyncEngine::begin_export_work_locked() {
-    primary_damaged_ = alternate_inflight_ = check_alternate_on_resume_ = false;
+    damaged_journal_[0] = damaged_journal_[1] = false;
+    alternate_inflight_ = false;
+    check_other_journal_ = true;
     char planner_error[AC_SLEEPHQ_ERROR_MAX] = {};
     if (!begin_export_planner_locked(planner_error, sizeof(planner_error))) {
         fail_locked(planner_error[0] ? planner_error : "planner_failed");
@@ -4213,7 +4311,7 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
             if (!prepare_inflight_write_locked(
                     resumed_import_accepts_files_ ? InflightPhase::Uploading
                                                   : InflightPhase::Processing,
-                    resumed_import_complete_ ? WorkPhase::ValidateStaged
+                    resumed_import_kind_ == SleepHqImportStatusKind::Success ? WorkPhase::ValidateStaged
                         : resumed_import_accepts_files_ ? WorkPhase::NextFile
                                                         : WorkPhase::WaitImport)) {
                 fail_locked("inflight_write_failed");
@@ -4225,6 +4323,7 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
             return finish_upload_locked(result.upload);
 
         case WorkPhase::ProcessImport:
+            resumed_import_kind_ = SleepHqImportStatusKind::Unknown;
             process_reply_lost_ = result.reply_lost;
             import_process_started_ms_ = nonzero_millis(millis());
             import_poll_due_ms_ = import_process_started_ms_;
@@ -4247,6 +4346,17 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
                       result.import.status);
             status_.updated_ms = now;
 
+            if (resuming_import_ && waiting_import_ &&
+                (!result.import.accepts_files || inflight_phase_ != InflightPhase::Uploading ||
+                 !*submission_key_ || !strcmp(submission_day_, waiting_import_->day))) {
+                // Leave this journal intact. Only a distinct open upload
+                // can proceed before the earlier submission is settled.
+                resuming_import_ = false;
+                check_other_journal_ = true;
+                complete_import_batch_reset_locked();
+                return ExportStep::Working;
+            }
+
             // A just-accepted process_files can still appear idle. Require
             // a second reading of this ID before submitting anything else.
             if (result.import.idle && (resuming_import_ || process_reply_lost_)) {
@@ -4267,7 +4377,7 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
             if (resuming_import_ && kind != SleepHqImportStatusKind::Failure) {
                 resumed_import_accepts_files_ = result.import.accepts_files;
                 resumed_import_idle_ = result.import.idle;
-                resumed_import_complete_ = kind == SleepHqImportStatusKind::Success;
+                resumed_import_kind_ = kind;
                 phase_ = WorkPhase::FetchImportFiles;
                 return ExportStep::Working;
             }

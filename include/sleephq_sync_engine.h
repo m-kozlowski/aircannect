@@ -207,6 +207,28 @@ private:
         }
     };
 
+    using DeferredFiles = std::vector<SleepHqSyncFileState, LargeAllocator<SleepHqSyncFileState>>;
+
+    // One other CPAP date can wait at a day boundary. Both dates share
+    // the same planner, TLS client, local reader and receipt writer.
+    struct WaitingImport {
+        uint32_t id = 0;
+        uint32_t started_ms = 0;
+        uint32_t poll_due_ms = 0;
+        InflightPhase phase = InflightPhase::None;
+        char day[9]{};
+        char key[StorageDayReceipt::SubmissionKeySize]{};
+        char done_day[9]{};
+        char rebuild_day[9]{};
+        std::shared_ptr<const StorageExportInventory> inventory;
+        DeferredFiles deferred;
+        StagedFile *files = nullptr;
+        size_t count = 0;
+        size_t capacity = 0;
+
+        ~WaitingImport() { Memory::free(files); }
+    };
+
     struct FileWarning {
         uint64_t path_digest;
         uint32_t day;
@@ -290,6 +312,9 @@ private:
     bool remember_rejected_day_locked();
     ExportStep step_fingerprint_day_locked();
     ExportStep step_write_rejection_locked();
+    void exchange_import_locked();
+    void overlap_next_day_locked();
+    void finish_previous_day_locked();
     void reset_import_batch_locked();
     void complete_import_batch_reset_locked();
     ExportStep finish_import_or_sync_locked();
@@ -305,6 +330,7 @@ private:
                                        WorkPhase next_phase);
     bool build_inflight_bytes_locked(InflightPhase phase);
     ExportStep step_load_inflight_locked();
+    void load_other_journal_locked(bool revisit_primary = false);
     ExportStep skip_inflight_locked(bool damaged);
     ExportStep step_write_inflight_locked();
     ExportStep step_remove_inflight_locked();
@@ -437,6 +463,7 @@ private:
     StorageExportStateBatch state_batch_;
     StorageFileClient state_io_;
     bool import_batch_active_ = false;
+    std::shared_ptr<WaitingImport> waiting_import_;
     SleepHqSyncFile current_file_;
     StagedFile *staged_ = nullptr;
     size_t staged_count_ = 0;
@@ -454,7 +481,7 @@ private:
     // Recovery and newer versions waiting for the previous import to finish.
     bool resuming_import_ = false;
     bool resumed_import_accepts_files_ = false;
-    bool resumed_import_complete_ = false;
+    SleepHqImportStatusKind resumed_import_kind_ = SleepHqImportStatusKind::Unknown;
     bool resumed_import_idle_ = false;
     bool process_reply_lost_ = false;
     uint32_t import_file_next_page_ = 1;
@@ -463,8 +490,7 @@ private:
     bool refreshing_inventory_ = false;
     bool replan_after_import_ = false;
     size_t deferred_file_index_ = 0;
-    std::vector<SleepHqSyncFileState, LargeAllocator<SleepHqSyncFileState>>
-        deferred_files_;
+    DeferredFiles deferred_files_;
 
     // remote reconcile
     uint32_t remote_machine_id_ = 0;
@@ -519,8 +545,8 @@ private:
     bool inflight_parse_failed_ = false;
     bool inflight_alloc_failed_ = false;
     bool alternate_inflight_ = false;
-    bool primary_damaged_ = false;
-    bool check_alternate_on_resume_ = false;
+    bool damaged_journal_[2]{};
+    bool check_other_journal_ = false;
     char inflight_line_[AC_STORAGE_PATH_MAX * 2 + 160] = {};
 
     // storage generations

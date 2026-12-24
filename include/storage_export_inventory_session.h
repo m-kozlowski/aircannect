@@ -45,6 +45,12 @@ public:
     }
     const char *requested_day() const { return requested_day_; }
 
+    // At a planner day boundary, keep the submitted day's receipt layout
+    // with its import while the same session loads the next day.
+    void swap_datalog_day(std::shared_ptr<const StorageExportInventory> &other) {
+        datalog_day_.swap(other);
+    }
+
     const StorageExportInventoryView *inventory_for_state_path(
         const char *state_dir, const char *state_path) const;
     OperationAdmission replace_receipt(StorageFileClient &writer, const char *key,
