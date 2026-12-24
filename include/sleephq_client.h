@@ -83,7 +83,7 @@ public:
     const char *last_request() const { return last_request_; }
     void clear_last_request() { last_request_[0] = 0; }
     uint32_t retry_after_ms() const { return retry_after_ms_; }
-    bool reply_lost() const { return drop_ == Drop::BeforeReply; }
+    bool reply_lost() const { return drop_ == Drop::IncompleteReply; }
 
     bool authenticate(const BackgroundOperationControl *operation = nullptr);
     bool resolve_team_id(
@@ -141,7 +141,7 @@ public:
         const BackgroundOperationControl *operation = nullptr);
 
 private:
-    enum class Drop : uint8_t { None, BeforeBody, BeforeReply };
+    enum class Drop : uint8_t { None, BeforeBody, IncompleteReply };
 
     template <typename Attempt>
     bool with_reconnect(bool read_only, Attempt attempt);

@@ -5,7 +5,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <esp_rom_md5.h>
-#include <esp_transport.h>
+#include <esp_tls_errors.h>
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
@@ -23,10 +23,6 @@
 
 namespace aircannect {
 namespace {
-
-// ON_HEADER comes too late to detect a partial HTTP status line. Observe
-// only synchronous header reads on the calling task, across EAGAINs.
-thread_local int *first_read = nullptr;
 
 static constexpr const char *SLEEPHQ_HOST = "sleephq.com";
 static constexpr uint32_t SLEEPHQ_CONNECT_TIMEOUT_MS = 10000;
@@ -126,14 +122,6 @@ uint32_t parse_retry_after(const char *header) {
 }
 
 }  // namespace
-
-extern "C" int __real_esp_transport_read(esp_transport_handle_t, char *, int, int);
-extern "C" int __wrap_esp_transport_read(esp_transport_handle_t transport,
-                                         char *buffer, int length, int timeout_ms) {
-    const int n = __real_esp_transport_read(transport, buffer, length, timeout_ms);
-    if (first_read && !*first_read) *first_read = n;
-    return n;
-}
 
 SleepHqClient::~SleepHqClient() {
     disconnect();
@@ -393,10 +381,10 @@ bool SleepHqClient::open_request(
             // have reached the server when a header write fails.
             if (reused_transport_ && !strcmp(last_error_, "connect_failed")) {
                 if (opened == ESP_ERR_HTTP_WRITE_DATA) {
-                    drop_ = content_length ? Drop::BeforeBody : Drop::BeforeReply;
+                    drop_ = content_length ? Drop::BeforeBody : Drop::IncompleteReply;
                 } else if (http_method == HTTP_METHOD_GET && opened == ESP_ERR_HTTP_CONNECT &&
                            socket_error == ECONNRESET && !tls_error && !tls_flags) {
-                    drop_ = Drop::BeforeReply;
+                    drop_ = Drop::IncompleteReply;
                 }
             }
 
@@ -528,16 +516,13 @@ bool SleepHqClient::read_response(SleepHqHttpResponse &out,
     esp_http_client_set_timeout_ms(client_, SLEEPHQ_READ_WAIT_MS);
     uint32_t progress_ms = millis();
     int64_t content_length = -1;
-    int first = 0;
     while (true) {
         if (!operation_allows(operation, "headers")) {
             disconnect();
             return false;
         }
 
-        first_read = &first;
         content_length = esp_http_client_fetch_headers(client_);
-        first_read = nullptr;
         if (!operation_allows(operation, "headers") || last_error_[0]) {
             disconnect();
             return false;
@@ -547,9 +532,17 @@ bool SleepHqClient::read_response(SleepHqHttpResponse &out,
             static_cast<uint32_t>(millis() - progress_ms) >=
                 SLEEPHQ_HTTP_TIMEOUT_MS) {
             set_error("response_header_failed");
-            if (reused_transport_ && (first == ERR_TCP_TRANSPORT_CONNECTION_CLOSED_BY_FIN ||
-                                      first == ERR_TCP_TRANSPORT_CONNECTION_FAILED))
-                drop_ = Drop::BeforeReply;
+            // Until headers are complete no body has reached the GET consumer.
+            if (reused_transport_ && content_length == ESP_FAIL) {
+                const int error = esp_http_client_get_errno(client_);
+                const esp_err_t tls = esp_http_client_get_and_clear_last_tls_error(
+                    client_, nullptr, nullptr);
+
+                if (tls == ESP_ERR_ESP_TLS_TCP_CLOSED_FIN || error == ECONNRESET ||
+                    error == ECONNABORTED || error == ENOTCONN)
+                    drop_ = Drop::IncompleteReply;
+            }
+
             disconnect();
             return false;
         }
