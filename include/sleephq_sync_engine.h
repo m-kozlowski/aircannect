@@ -280,8 +280,10 @@ private:
                                      size_t error_out_size);
     bool queue_datalog_day_load_locked(const char *day,
                                        WorkPhase resume_phase);
+    bool reconcile_submission_day_locked();
     bool identify_submission_day_locked();
     bool set_submission_key_locked(uint64_t digest, const char *firmware);
+    bool ensure_submission_key_locked();
     static bool update_file_warning(FileWarnings &warnings, const char *path, const char *day);
     std::shared_ptr<const LargeByteBuffer> build_oximetry_receipt_locked(
         const StorageExportInventory &day, const char *failure);

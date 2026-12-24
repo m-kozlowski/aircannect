@@ -1305,10 +1305,18 @@ bool SleepHqSyncEngine::begin_export_planner_locked(char *error_out,
                                  error_out_size);
 }
 
-bool SleepHqSyncEngine::identify_submission_day_locked() {
-    if (*submission_day_) return true;
+bool SleepHqSyncEngine::reconcile_submission_day_locked() {
+    // A v2 import containing only root metadata can still be unbound.
     char day[9]{};
-    copy_cstr(day, sizeof(day), pending_done_day_);
+    const auto accept = [&](const char *candidate) {
+        if (!*candidate) return true;
+        if (*day) return !strcmp(day, candidate);
+        copy_cstr(day, sizeof(day), candidate);
+        return true;
+    };
+
+    if (!accept(submission_day_) || !accept(pending_done_day_) || !accept(pending_rebuild_day_))
+        return false;
 
     for (size_t i = 0; i < staged_count_; ++i) {
         char file_day[9]{};
@@ -1321,18 +1329,40 @@ bool SleepHqSyncEngine::identify_submission_day_locked() {
         } else if (!storage_export_datalog_day_from_descendant(staged_[i].path, file_day, sizeof(file_day))) {
             continue;
         }
-        if (*day && strcmp(day, file_day)) return false;
-        copy_cstr(day, sizeof(day), file_day);
+        if (!accept(file_day)) return false;
     }
 
     copy_cstr(submission_day_, sizeof(submission_day_), day);
-    return *submission_day_;
+    return true;
+}
+
+bool SleepHqSyncEngine::identify_submission_day_locked() {
+    if (*submission_day_) return true;
+    return reconcile_submission_day_locked() && *submission_day_;
 }
 
 bool SleepHqSyncEngine::set_submission_key_locked(uint64_t digest, const char *firmware) {
     const int n = snprintf(submission_key_, sizeof(submission_key_), "%016llx/%s",
                            static_cast<unsigned long long>(digest), firmware);
     return n > 0 && size_t(n) < sizeof(submission_key_);
+}
+
+bool SleepHqSyncEngine::ensure_submission_key_locked() {
+    // v2 and v3 did not record firmware. A recovered v2 key can describe
+    // a partial upload, so use the final file set if SleepHQ rejects it.
+    const char *legacy = oximetry_source_ ? "unknown-v3" : "unknown-v2";
+    const char *version = strchr(submission_key_, '/');
+    if (version && strcmp(version + 1, legacy)) return true;
+    if (!identify_submission_day_locked()) return false;
+
+    uint64_t digest = 0;
+    for (size_t i = 0; i < staged_count_; ++i) {
+        char day[9]{};
+        if (oximetry_source_ || storage_export_datalog_day_from_descendant(staged_[i].path, day, sizeof(day)))
+            digest += night_file_digest(staged_[i].path, staged_[i].content_hash);
+    }
+
+    return set_submission_key_locked(digest, legacy);
 }
 
 bool SleepHqSyncEngine::update_file_warning(
@@ -2429,8 +2459,7 @@ ExportStep SleepHqSyncEngine::skip_inflight_locked(bool damaged) {
     // Preserve the damaged journal. Its date is useful for diagnostics,
     // but only the usual reconciliation can tell which files are missing.
     if (damaged) {
-        if (!identify_submission_day_locked() && *pending_rebuild_day_)
-            copy_cstr(submission_day_, sizeof(submission_day_), pending_rebuild_day_);
+        identify_submission_day_locked();
 
         const auto count = invalid_journals_.size();
         if (!update_file_warning(invalid_journals_, pending_state_path_, submission_day_)) {
@@ -2445,7 +2474,9 @@ ExportStep SleepHqSyncEngine::skip_inflight_locked(bool damaged) {
 
         clear_staged_locked();
         submission_day_[0] = submission_key_[0] = 0;
+        import_batch_active_ = replan_after_import_ = check_alternate_on_resume_ = false;
         status_.import_id = 0;
+        status_.import_status[0] = 0;
         pending_rebuild_day_[0] = pending_done_day_[0] = 0;
         inflight_phase_ = InflightPhase::None;
     } else {
@@ -2458,6 +2489,7 @@ ExportStep SleepHqSyncEngine::skip_inflight_locked(bool damaged) {
         // Check the alternate even if the primary was removed during repair.
         primary_damaged_ = damaged;
         alternate_inflight_ = true;
+        phase_ = WorkPhase::LoadInflight;
         return ExportStep::Working;
     }
 
@@ -4133,6 +4165,25 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
             import_file_next_page_++;
             if (result.has_more) return ExportStep::Working;
 
+            resuming_import_ = false;
+            if (!oximetry_source_ && resumed_import_accepts_files_) {
+                // A v2 journal may name the night only in a local row about
+                // to be dropped. An older resume may also have mixed nights.
+                if (!reconcile_submission_day_locked()) {
+                    return skip_inflight_locked(true);
+                }
+
+                if (*submission_day_) {
+                    // Persist the recovered date in v4 even if another restart
+                    // happens before the first missing EDF reaches SleepHQ.
+                    if (!*submission_key_ && !ensure_submission_key_locked()) {
+                        fail_locked("submission_key_invalid");
+                        return ExportStep::Idle;
+                    }
+                    export_planner_.resume_sleep_hq_day(submission_day_);
+                }
+            }
+
             // The remote list, not a possibly interrupted local write, is
             // authoritative for what this import actually contains.
             for (size_t i = 0; i < staged_count_;) {
@@ -4142,7 +4193,6 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
                     staged_[i] = staged_[--staged_count_];
                 }
             }
-            resuming_import_ = false;
             staged_validation_index_ = 0;
             if (oximetry_source_ && oximetry_plan_.collecting() &&
                 resumed_import_accepts_files_ && staged_count_) {
@@ -4228,19 +4278,7 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
                     phase_ = WorkPhase::ValidateStaged;
                     return ExportStep::Working;
                 case SleepHqImportStatusKind::Failure:
-                    if (!*submission_key_ && identify_submission_day_locked()) {
-                        // v2 and v3 identified files but did not record firmware.
-                        uint64_t digest = 0;
-                        for (size_t i = 0; i < staged_count_; ++i) {
-                            char day[9]{};
-                            if (oximetry_source_ ||
-                                storage_export_datalog_day_from_descendant(staged_[i].path, day, sizeof(day)))
-                                digest += night_file_digest(staged_[i].path, staged_[i].content_hash);
-                        }
-                        set_submission_key_locked(digest, oximetry_source_ ? "unknown-v3" : "unknown-v2");
-                    }
-
-                    if (*submission_key_) {
+                    if (ensure_submission_key_locked()) {
                         pending_state_bytes_.reset();
                         rejection_reason_ = std::move(result.import.failed_reason);
                         if (!queue_datalog_day_load_locked(submission_day_, WorkPhase::WriteRejection)) {

@@ -381,6 +381,13 @@ bool StorageExportPlanner::resolve_datalog_day_decision(
     return true;
 }
 
+void StorageExportPlanner::resume_sleep_hq_day(const char *day) {
+    // The open import may be outside the current request. Its own file
+    // list determines what is missing, even for a locally complete night.
+    activate_datalog_day(day, true);
+    datalog_day_index_ = catalog_->datalog_day_count();
+}
+
 void StorageExportPlanner::activate_datalog_day(const char *day,
                                                 bool force_export) {
     copy_cstr(day_name_, sizeof(day_name_), day);
