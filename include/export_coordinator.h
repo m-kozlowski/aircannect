@@ -1,9 +1,11 @@
 #pragma once
 
 #include <stdint.h>
+#include <memory>
 #include <mutex>
 
 #include "export_task.h"
+#include "large_object.h"
 #include "runtime_snapshots.h"
 
 namespace aircannect {
@@ -55,14 +57,20 @@ private:
     };
 
     struct EndpointSchedule {
+        using Days = OximetryPublicationDays;
+
+        uint32_t config_generation = 0;
         uint32_t check_requested_generation = 0;
         uint32_t backfill_queued_generation = 0;
         bool post_therapy_pending = false;
         uint32_t post_therapy_due_ms = 0;
         bool manual_pending = false;
-        uint32_t maintenance_generation = 0;
         uint32_t maintenance_due_ms = 0;
         bool maintenance_queued = false;
+
+        uint32_t oximetry_generation = 0;
+        std::unique_ptr<Days, decltype(&LargeObject::destroy<Days>)>
+            publications{nullptr, &LargeObject::destroy<Days>};
     };
 
     // task snapshots and requests
@@ -95,6 +103,7 @@ private:
     bool check_settled(ExportEndpoint endpoint,
                        const ExportTaskControlSnapshot &status) const;
     void queue_startup_checks(const ExportTaskControlSnapshot &status);
+    void distribute_publications(const ExportTaskControlSnapshot &status);
     void poll_idle_backfill(
         const ExportReportActivity &report,
         const ActivitySnapshot &activity,
@@ -120,9 +129,8 @@ private:
     std::array<EndpointSchedule, AC_EXPORT_ENDPOINT_CAPACITY> endpoints_;
     bool startup_idle_grace_complete_ = false;
     uint32_t idle_backfill_due_ms_ = 0;
-    uint32_t oximetry_generation_ = 0;
-    ReportOximetryChange oximetry_inbox_, pending_oximetry_;
-    OximetryPublicationDays smb_oximetry_inbox_, pending_smb_oximetry_;
+    ReportOximetryChange oximetry_inbox_;
+    OximetryPublicationDays publication_inbox_;
     std::mutex oximetry_mutex_;
     std::atomic<bool> oximetry_changed_{false};
     ExportTaskControlSnapshot status_snapshot_;

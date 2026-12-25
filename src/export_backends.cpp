@@ -8,24 +8,24 @@ namespace aircannect {
 
 namespace {
 
-constexpr ExportOperationRule SMB_RULES[] = {
+constexpr ExportOperationRule FILE_RULES[] = {
     {ExportOperation::Check, ExportReason::ConnectionTest},
-    {ExportOperation::Sync, ExportReason::Oximetry, true},
+    {ExportOperation::Sync, ExportReason::Oximetry, ExportScope::SourceDay},
     {ExportOperation::Check, ExportReason::Startup},
     {ExportOperation::Sync, ExportReason::Manual},
     {ExportOperation::Sync, ExportReason::IdleBackfill},
     {ExportOperation::Sync, ExportReason::PostTherapy},
     {ExportOperation::Reconcile, ExportReason::Manual},
-    {ExportOperation::Reconcile, ExportReason::Maintenance, false,
+    {ExportOperation::Reconcile, ExportReason::Maintenance, ExportScope::Unscoped,
      {ExportPriority::Maintenance, true, true}},
 };
 
 constexpr ExportOperationRule SLEEPHQ_RULES[] = {
     {ExportOperation::Check, ExportReason::ConnectionTest},
-    {ExportOperation::Sync, ExportReason::Oximetry, true},
+    {ExportOperation::Sync, ExportReason::Oximetry, ExportScope::OptionalDay},
     {ExportOperation::Check, ExportReason::Startup},
     {ExportOperation::Check, ExportReason::Manual},
-    {ExportOperation::Sync, ExportReason::Manual, true},
+    {ExportOperation::Sync, ExportReason::Manual, ExportScope::OptionalDay},
     {ExportOperation::Sync, ExportReason::IdleBackfill},
     {ExportOperation::Sync, ExportReason::PostTherapy},
 };
@@ -98,10 +98,6 @@ ExportEndpointStatus engine_status(StorageSyncEngine &engine) {
     out.ready_generation = source.completed_sequence ? source.config_generation : 0;
     out.maintenance_pending = source.scheduled_reconcile;
     out.last_maintenance_epoch = source.last_reconcile_epoch;
-    if (source.scheduled_reconcile) {
-        out.work = SMB_EXPORT_DEFINITION.rule(
-            ExportOperation::Reconcile, ExportReason::Maintenance)->work;
-    }
     return out;
 }
 
@@ -151,18 +147,20 @@ const ExportBackend::Operations &operations() {
 
 }  // namespace
 
-const ExportBackendDefinition SMB_EXPORT_DEFINITION = {
-    ExportEndpoint::Smb, SMB_RULES, sizeof(SMB_RULES) / sizeof(SMB_RULES[0]),
-    true, AC_EXPORT_FULL_RECONCILE_INTERVAL_SECONDS,
-};
+ExportBackendDefinition file_export_definition(ExportEndpoint id) {
+    return {id, FILE_RULES, std::size(FILE_RULES), true, AC_EXPORT_FULL_RECONCILE_INTERVAL_SECONDS};
+}
+
+const ExportBackendDefinition SMB_EXPORT_DEFINITION = file_export_definition(ExportEndpoint::Smb);
 
 const ExportBackendDefinition SLEEPHQ_EXPORT_DEFINITION = {
     ExportEndpoint::SleepHq, SLEEPHQ_RULES,
     sizeof(SLEEPHQ_RULES) / sizeof(SLEEPHQ_RULES[0]),
 };
 
-ExportBackend make_export_backend(StorageSyncEngine &engine) {
-    return {&engine, SMB_EXPORT_DEFINITION, operations<StorageSyncEngine>()};
+ExportBackend make_export_backend(StorageSyncEngine &engine,
+                                  const ExportBackendDefinition &definition) {
+    return {&engine, definition, operations<StorageSyncEngine>()};
 }
 
 ExportBackend make_export_backend(SleepHqSyncEngine &engine) {

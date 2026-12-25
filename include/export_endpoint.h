@@ -29,6 +29,7 @@ enum class ExportReason : uint8_t {
 enum class ExportState : uint8_t { Disabled, Idle, Pending, Working, Error };
 
 enum class ExportPriority : uint8_t { Maintenance, Normal };
+enum class ExportScope : uint8_t { Unscoped, OptionalDay, SourceDay };
 
 struct ExportWorkPolicy {
     ExportPriority priority = ExportPriority::Normal;
@@ -39,7 +40,7 @@ struct ExportWorkPolicy {
 struct ExportOperationRule {
     ExportOperation operation;
     ExportReason reason;
-    bool accepts_day = false;
+    ExportScope scope = ExportScope::Unscoped;
     ExportWorkPolicy work = {};
 };
 
@@ -75,12 +76,13 @@ struct ExportRequest {
     std::shared_ptr<ExportConnectionTest> test = {};
 
     bool supported(const ExportBackendDefinition &definition) const {
-        if ((reason == ExportReason::ConnectionTest) != bool(test)) return false;
-        if (endpoint == ExportEndpoint::Smb && reason == ExportReason::Oximetry &&
-            (!oximetry_source[0] || !day[0])) return false;
+        if (endpoint != definition.id ||
+            (reason == ExportReason::ConnectionTest) != bool(test)) return false;
 
         const auto *rule = definition.rule(operation, reason);
-        return endpoint == definition.id && rule && (!day[0] || rule->accepts_day);
+        if (!rule) return false;
+        if (rule->scope == ExportScope::SourceDay) return oximetry_source[0] && day[0];
+        return !oximetry_source[0] && (!day[0] || rule->scope == ExportScope::OptionalDay);
     }
 };
 
@@ -109,6 +111,15 @@ struct ExportEndpointStatus {
 
     bool backfill_ready() const {
         return definition && (!definition->requires_check() || check_succeeded());
+    }
+
+    ExportScope oximetry_scope() const {
+        if (!configured || !definition) return ExportScope::Unscoped;
+
+        const auto *rule = definition->rule(ExportOperation::Sync, ExportReason::Oximetry);
+        if (!rule || (rule->scope == ExportScope::OptionalDay && !oximetry_generation))
+            return ExportScope::Unscoped;
+        return rule->scope;
     }
 
     bool can_preempt(ExportWorkPolicy incoming) const {

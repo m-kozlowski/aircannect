@@ -24,7 +24,7 @@ struct ExportTask::Runtime {
     StorageSyncEngine smb{smb_client};
     SleepHqSyncEngine sleephq;
     ExportBackend installed_backends[2] = {
-        make_export_backend(smb), make_export_backend(sleephq),
+        make_export_backend(smb, SMB_EXPORT_DEFINITION), make_export_backend(sleephq),
     };
     ExportBackendRegistry backends{installed_backends, std::size(installed_backends)};
     PublishedInputs inputs;

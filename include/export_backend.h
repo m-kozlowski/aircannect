@@ -37,6 +37,10 @@ public:
     ExportEndpointStatus status() const {
         auto status = ops_->status(engine_);
         status.definition = definition_;
+        if (status.maintenance_pending) {
+            const auto *rule = definition_->rule(ExportOperation::Reconcile, ExportReason::Maintenance);
+            if (rule) status.work = rule->work;
+        }
         return status;
     }
     bool release_media() const { return ops_->release_media(engine_); }
