@@ -17,7 +17,8 @@ Using an AirSense 10? See [AirBridge](https://github.com/m-kozlowski/airbridge).
   board with a built-in microSD slot, install the firmware over USB and pair in
   the setup wizard.
 - **CAN** - an ESP32-S3 board with a CAN transceiver, wired in-line with the
-  power cable. Required for AirMini and for Patched Bootloader firmware tools.
+  power cable. Required for AirMini and for **Bootloader service** on
+  AirSense 11 and AirCurve 11.
   Keep the AirMini app closed while AirCANnect is recording.
 
 See [hardware](docs/hardware.md) for supported boards.
@@ -64,8 +65,8 @@ See [hardware](docs/hardware.md) for supported boards.
 - **ResMed OTA**
   - install AirSense 11 / AirCurve 11 / AirMini firmware from the Web UI or CLI,
     from raw or `.abc` images
-  - with a patched bootloader over CAN: dump the installed firmware and read
-    the OTA key
+  - dump the installed firmware and read the OTA key over CAN with OpenFGBL
+    or the Airbreak service extension
 
 ## First setup
 
