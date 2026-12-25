@@ -43,12 +43,16 @@ ExportEndpointConfig make_export_endpoint_config(
     return out;
 }
 
+bool SmbExportConfig::operator==(const SmbExportConfig &other) const {
+    return enabled == other.enabled &&
+           strcmp(endpoint, other.endpoint) == 0 &&
+           strcmp(user, other.user) == 0 &&
+           strcmp(password, other.password) == 0;
+}
+
 bool export_endpoint_config_equal(const ExportEndpointConfig &left,
                                   const ExportEndpointConfig &right) {
-    return left.smb.enabled == right.smb.enabled &&
-           strcmp(left.smb.endpoint, right.smb.endpoint) == 0 &&
-           strcmp(left.smb.user, right.smb.user) == 0 &&
-           strcmp(left.smb.password, right.smb.password) == 0 &&
+    return left.smb == right.smb &&
            strcmp(left.sleephq.client_id, right.sleephq.client_id) == 0 &&
            strcmp(left.sleephq.client_secret,
                   right.sleephq.client_secret) == 0 &&

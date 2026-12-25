@@ -17,6 +17,8 @@ struct SmbExportConfig {
     char endpoint[AC_SMB_EXPORT_ENDPOINT_MAX] = {};
     char user[AC_SMB_EXPORT_USER_MAX] = {};
     char password[AC_SMB_EXPORT_PASSWORD_MAX] = {};
+
+    bool operator==(const SmbExportConfig &other) const;
 };
 
 struct SleepHqExportConfig {

@@ -17,8 +17,10 @@
 #include <lwip/ip_addr.h>
 #include <lwip/tcpip.h>
 
+#include "crc32.h"
 #include "debug_log.h"
 #include "log_field.h"
+#include "storage_export_plan.h"
 #include "string_util.h"
 
 extern "C" {
@@ -318,15 +320,34 @@ bool StorageSmbClient::parse_endpoint(const char *endpoint,
     return true;
 }
 
-bool StorageSmbClient::configure(const char *endpoint,
-                                 const char *user,
-                                 const char *password,
-                                 char *error_out,
-                                 size_t error_out_size) {
+bool StorageSmbClient::update_config(const ExportEndpointConfig &config,
+                                     StorageRemoteTarget &target) {
+    if (config_ == config.smb) return false;
+
+    config_ = config.smb;
+    target.endpoint = config_.endpoint;
+    target.enabled = config_.enabled;
+    target.configured = config_.enabled && config_.endpoint[0];
+    target.user_set = config_.user[0];
+    target.password_set = config_.password[0];
+
+    // Existing receipts identify the share by UNC and user, excluding the password.
+    uint32_t crc = crc32_ieee_initial_state();
+    storage_export_hash_update_cstr(crc, config_.endpoint);
+    storage_export_hash_update_cstr(crc, "\n");
+    storage_export_hash_update_cstr(crc, config_.user);
+    target.identity = crc32_ieee_finish_state(crc);
+    return true;
+}
+
+bool StorageSmbClient::prepare(const ExportEndpointConfig *draft,
+                               char *error_out, size_t error_out_size) {
     abort_connection();
-    if (!parse_endpoint(endpoint, error_out, error_out_size)) return false;
-    copy_cstr(user_, sizeof(user_), user);
-    copy_cstr(password_, sizeof(password_), password);
+    const auto &settings = draft ? draft->smb : config_;
+    if (!parse_endpoint(settings.endpoint, error_out, error_out_size)) return false;
+
+    copy_cstr(user_, sizeof(user_), settings.user);
+    copy_cstr(password_, sizeof(password_), settings.password);
 
     const HostResolutionState state = static_cast<HostResolutionState>(
         host_resolution_state_.load(std::memory_order_acquire));
@@ -384,18 +405,18 @@ void StorageSmbClient::reset_host_resolution() {
         std::memory_order_release);
 }
 
-StorageSmbOperationResult StorageSmbClient::resolve_host(
+StorageRemoteResult StorageSmbClient::resolve_host(
     char *error_out,
     size_t error_out_size) {
     if (!server_[0]) {
         set_error(error_out, error_out_size, "not_configured");
-        return StorageSmbOperationResult::Error;
+        return StorageRemoteResult::Error;
     }
 
     HostResolutionState state = static_cast<HostResolutionState>(
         host_resolution_state_.load(std::memory_order_acquire));
     if (state == HostResolutionState::Pending) {
-        return StorageSmbOperationResult::Waiting;
+        return StorageRemoteResult::Waiting;
     }
 
     if (state != HostResolutionState::Idle &&
@@ -411,7 +432,7 @@ StorageSmbOperationResult StorageSmbClient::resolve_host(
                  "dns_lookup_failed:%d",
                  host_resolution_error_);
         set_error(error_out, error_out_size, error);
-        return StorageSmbOperationResult::Error;
+        return StorageRemoteResult::Error;
     }
 
     if (state == HostResolutionState::Ready) {
@@ -422,7 +443,7 @@ StorageSmbOperationResult StorageSmbClient::resolve_host(
                                     sizeof(host),
                                     &port_suffix)) {
             set_error(error_out, error_out_size, "bad_smb_host");
-            return StorageSmbOperationResult::Error;
+            return StorageRemoteResult::Error;
         }
 
         const int written = snprintf(resolved_server_,
@@ -433,7 +454,7 @@ StorageSmbOperationResult StorageSmbClient::resolve_host(
         if (written <= 0 ||
             static_cast<size_t>(written) >= sizeof(resolved_server_)) {
             set_error(error_out, error_out_size, "resolved_host_too_long");
-            return StorageSmbOperationResult::Error;
+            return StorageRemoteResult::Error;
         }
 
         Log::logf(CAT_EXPORT,
@@ -444,7 +465,7 @@ StorageSmbOperationResult StorageSmbClient::resolve_host(
                   static_cast<unsigned long>(
                       millis() - host_resolution_started_ms_));
         set_error(error_out, error_out_size, "");
-        return StorageSmbOperationResult::Ready;
+        return StorageRemoteResult::Ready;
     }
 
     char host[AC_STORAGE_SMB_ENDPOINT_HOST_MAX] = {};
@@ -454,7 +475,7 @@ StorageSmbOperationResult StorageSmbClient::resolve_host(
                                 sizeof(host),
                                 &port_suffix)) {
         set_error(error_out, error_out_size, "bad_smb_host");
-        return StorageSmbOperationResult::Error;
+        return StorageRemoteResult::Error;
     }
 
     copy_cstr(resolving_server_, sizeof(resolving_server_), server_);
@@ -480,7 +501,7 @@ StorageSmbOperationResult StorageSmbClient::resolve_host(
         publish_host_resolution(&address, ERR_OK);
         return resolve_host(error_out, error_out_size);
     }
-    if (rc == ERR_INPROGRESS) return StorageSmbOperationResult::Waiting;
+    if (rc == ERR_INPROGRESS) return StorageRemoteResult::Waiting;
 
     publish_host_resolution(nullptr, rc);
     return resolve_host(error_out, error_out_size);
@@ -539,7 +560,7 @@ bool StorageSmbClient::begin_operation(OperationKind kind,
     return true;
 }
 
-StorageSmbOperationResult StorageSmbClient::poll_operation(
+StorageRemoteResult StorageSmbClient::poll_operation(
     OperationKind kind,
     int &status_out,
     const BackgroundOperationControl *control,
@@ -548,11 +569,11 @@ StorageSmbOperationResult StorageSmbClient::poll_operation(
     status_out = 0;
     if (!operation_ || operation_kind_ != kind) {
         set_error(error_out, error_out_size, "operation_state_mismatch");
-        return StorageSmbOperationResult::Error;
+        return StorageRemoteResult::Error;
     }
     if (operation_->callback.finished) {
         status_out = operation_->callback.status;
-        return StorageSmbOperationResult::Ready;
+        return StorageRemoteResult::Ready;
     }
 
     const uint32_t now_ms = millis();
@@ -561,30 +582,30 @@ StorageSmbOperationResult StorageSmbClient::poll_operation(
         if (reason == BackgroundOperationStop::Aborted) {
             set_error(error_out, error_out_size, "preempted");
             abort_connection();
-            return StorageSmbOperationResult::Error;
+            return StorageRemoteResult::Error;
         }
         if (reason == BackgroundOperationStop::Deadline) {
             set_error(error_out, error_out_size, "operation_timeout");
             abort_connection();
-            return StorageSmbOperationResult::Error;
+            return StorageRemoteResult::Error;
         }
     }
     if (static_cast<uint32_t>(now_ms - operation_->started_ms) >=
         SMB_EVENT_LOOP_TIMEOUT_MS) {
         set_error(error_out, error_out_size, "operation_timeout");
         abort_connection();
-        return StorageSmbOperationResult::Error;
+        return StorageRemoteResult::Error;
     }
 
     const int fd = smb2_get_fd(ctx_);
     if (fd < 0) {
         set_error(error_out, error_out_size, "socket_unavailable");
         abort_connection();
-        return StorageSmbOperationResult::Error;
+        return StorageRemoteResult::Error;
     }
     if (!configure_socket_options(fd, error_out, error_out_size)) {
         abort_connection();
-        return StorageSmbOperationResult::Error;
+        return StorageRemoteResult::Error;
     }
 
     pollfd pfd = {};
@@ -595,7 +616,7 @@ StorageSmbOperationResult StorageSmbClient::poll_operation(
         set_smb_error(error_out, error_out_size, "poll",
                       errno ? -errno : -EIO);
         abort_connection();
-        return StorageSmbOperationResult::Error;
+        return StorageRemoteResult::Error;
     }
 
     if (pfd.revents) {
@@ -606,16 +627,16 @@ StorageSmbOperationResult StorageSmbClient::poll_operation(
             set_smb_error(error_out, error_out_size,
                           "service", service_status);
             abort_connection();
-            return StorageSmbOperationResult::Error;
+            return StorageRemoteResult::Error;
         }
     }
 
     if (!operation_ || !operation_->callback.finished) {
-        return StorageSmbOperationResult::Waiting;
+        return StorageRemoteResult::Waiting;
     }
 
     status_out = operation_->callback.status;
-    return StorageSmbOperationResult::Ready;
+    return StorageRemoteResult::Ready;
 }
 
 void StorageSmbClient::clear_operation() {
@@ -624,18 +645,18 @@ void StorageSmbClient::clear_operation() {
     operation_kind_ = OperationKind::None;
 }
 
-StorageSmbOperationResult StorageSmbClient::step_connect(
+StorageRemoteResult StorageSmbClient::step_connect(
     char *error_out,
     size_t error_out_size,
     const BackgroundOperationControl *operation) {
-    if (connected_) return StorageSmbOperationResult::Ready;
+    if (connected_) return StorageRemoteResult::Ready;
     if (!server_[0] || !share_[0]) {
         set_error(error_out, error_out_size, "not_configured");
-        return StorageSmbOperationResult::Error;
+        return StorageRemoteResult::Error;
     }
     if (!resolved_server_[0]) {
         set_error(error_out, error_out_size, "host_not_resolved");
-        return StorageSmbOperationResult::Error;
+        return StorageRemoteResult::Error;
     }
 
     if (!operation_) {
@@ -644,7 +665,7 @@ StorageSmbOperationResult StorageSmbClient::step_connect(
             set_error(error_out, error_out_size, "smb_context_alloc");
             Log::logf(CAT_EXPORT, LOG_ERROR,
                       "[SMB] context allocation failed\n");
-            return StorageSmbOperationResult::Error;
+            return StorageRemoteResult::Error;
         }
 
         smb2_set_timeout(ctx_, SMB_COMMAND_TIMEOUT_SECONDS);
@@ -658,7 +679,7 @@ StorageSmbOperationResult StorageSmbClient::step_connect(
                              error_out, error_out_size)) {
             smb2_destroy_context(ctx_);
             ctx_ = nullptr;
-            return StorageSmbOperationResult::Error;
+            return StorageRemoteResult::Error;
         }
 
         Log::logf(CAT_EXPORT, LOG_INFO,
@@ -674,10 +695,10 @@ StorageSmbOperationResult StorageSmbClient::step_connect(
     }
 
     int status = 0;
-    const StorageSmbOperationResult result = poll_operation(
+    const StorageRemoteResult result = poll_operation(
         OperationKind::Connect, status, operation,
         error_out, error_out_size);
-    if (result != StorageSmbOperationResult::Ready) return result;
+    if (result != StorageRemoteResult::Ready) return result;
 
     clear_operation();
     if (status != 0) {
@@ -694,34 +715,34 @@ StorageSmbOperationResult StorageSmbClient::step_connect(
                   "[SMB] connect failed error=%s\n", error);
         smb2_destroy_context(ctx_);
         ctx_ = nullptr;
-        return StorageSmbOperationResult::Error;
+        return StorageRemoteResult::Error;
     }
 
     connected_ = true;
     set_error(error_out, error_out_size, "");
-    return StorageSmbOperationResult::Ready;
+    return StorageRemoteResult::Ready;
 }
 
-StorageSmbOperationResult StorageSmbClient::step_disconnect(
+StorageRemoteResult StorageSmbClient::step_disconnect(
     const BackgroundOperationControl *control) {
     if (!ctx_) {
         connected_ = false;
         writer_ = nullptr;
-        return StorageSmbOperationResult::Ready;
+        return StorageRemoteResult::Ready;
     }
     if (writer_) {
         abort_connection();
-        return StorageSmbOperationResult::Ready;
+        return StorageRemoteResult::Ready;
     }
     if (!connected_) {
         abort_connection();
-        return StorageSmbOperationResult::Ready;
+        return StorageRemoteResult::Ready;
     }
 
     if (!operation_) {
         if (!begin_operation(OperationKind::Disconnect, nullptr, 0)) {
             abort_connection();
-            return StorageSmbOperationResult::Ready;
+            return StorageRemoteResult::Ready;
         }
 
         const int rc = smb2_disconnect_share_async(
@@ -733,18 +754,18 @@ StorageSmbOperationResult StorageSmbClient::step_disconnect(
     }
 
     int status = 0;
-    const StorageSmbOperationResult result = poll_operation(
+    const StorageRemoteResult result = poll_operation(
         OperationKind::Disconnect, status, control, nullptr, 0);
-    if (result == StorageSmbOperationResult::Waiting) return result;
-    if (result == StorageSmbOperationResult::Error) {
-        return StorageSmbOperationResult::Ready;
+    if (result == StorageRemoteResult::Waiting) return result;
+    if (result == StorageRemoteResult::Error) {
+        return StorageRemoteResult::Ready;
     }
 
     clear_operation();
     smb2_destroy_context(ctx_);
     ctx_ = nullptr;
     connected_ = false;
-    return StorageSmbOperationResult::Ready;
+    return StorageRemoteResult::Ready;
 }
 
 bool StorageSmbClient::make_remote_path(const char *absolute_path,
@@ -765,28 +786,28 @@ bool StorageSmbClient::make_remote_path(const char *absolute_path,
     return written >= 0 && static_cast<size_t>(written) < out_size;
 }
 
-StorageSmbOperationResult StorageSmbClient::step_stat(
+StorageRemoteResult StorageSmbClient::step_stat(
     const char *remote_path,
-    StorageSmbRemoteStat &out,
+    StorageRemoteStat &out,
     char *error_out,
     size_t error_out_size,
     const BackgroundOperationControl *control) {
-    out = StorageSmbRemoteStat();
+    out = StorageRemoteStat();
     if (!connected_ || !ctx_) {
         set_error(error_out, error_out_size, "not_connected");
-        return StorageSmbOperationResult::Error;
+        return StorageRemoteResult::Error;
     }
     if (!remote_path || remote_path[0] == '\0') {
         out.exists = true;
         out.directory = true;
         set_error(error_out, error_out_size, "");
-        return StorageSmbOperationResult::Ready;
+        return StorageRemoteResult::Ready;
     }
 
     if (!operation_) {
         if (!begin_operation(OperationKind::Stat,
                              error_out, error_out_size)) {
-            return StorageSmbOperationResult::Error;
+            return StorageRemoteResult::Error;
         }
 
         const int rc = smb2_stat_async(
@@ -799,10 +820,10 @@ StorageSmbOperationResult StorageSmbClient::step_stat(
     }
 
     int status = 0;
-    const StorageSmbOperationResult result = poll_operation(
+    const StorageRemoteResult result = poll_operation(
         OperationKind::Stat, status, control,
         error_out, error_out_size);
-    if (result != StorageSmbOperationResult::Ready) return result;
+    if (result != StorageRemoteResult::Ready) return result;
 
     const smb2_stat_64 native = operation_->stat;
     if (status == 0) {
@@ -811,7 +832,7 @@ StorageSmbOperationResult StorageSmbClient::step_stat(
         out.size = native.smb2_size;
         clear_operation();
         set_error(error_out, error_out_size, "");
-        return StorageSmbOperationResult::Ready;
+        return StorageRemoteResult::Ready;
     }
 
     const char *err = last_error();
@@ -820,32 +841,32 @@ StorageSmbOperationResult StorageSmbClient::step_stat(
         is_path_not_found_status(last_status(status))) {
         clear_operation();
         set_error(error_out, error_out_size, "");
-        return StorageSmbOperationResult::Ready;
+        return StorageRemoteResult::Ready;
     }
 
     set_smb_error(error_out, error_out_size, "stat", status);
     clear_operation();
-    return StorageSmbOperationResult::Error;
+    return StorageRemoteResult::Error;
 }
 
-StorageSmbOperationResult StorageSmbClient::step_mkdir(
+StorageRemoteResult StorageSmbClient::step_mkdir(
     const char *remote_path,
     char *error_out,
     size_t error_out_size,
     const BackgroundOperationControl *control) {
     if (!connected_ || !ctx_) {
         set_error(error_out, error_out_size, "not_connected");
-        return StorageSmbOperationResult::Error;
+        return StorageRemoteResult::Error;
     }
     if (!remote_path || !remote_path[0]) {
         set_error(error_out, error_out_size, "bad_remote_path");
-        return StorageSmbOperationResult::Error;
+        return StorageRemoteResult::Error;
     }
 
     if (!operation_) {
         if (!begin_operation(OperationKind::Mkdir,
                              error_out, error_out_size)) {
-            return StorageSmbOperationResult::Error;
+            return StorageRemoteResult::Error;
         }
 
         const int rc = smb2_mkdir_async(
@@ -857,15 +878,15 @@ StorageSmbOperationResult StorageSmbClient::step_mkdir(
     }
 
     int status = 0;
-    const StorageSmbOperationResult result = poll_operation(
+    const StorageRemoteResult result = poll_operation(
         OperationKind::Mkdir, status, control,
         error_out, error_out_size);
-    if (result != StorageSmbOperationResult::Ready) return result;
+    if (result != StorageRemoteResult::Ready) return result;
 
     if (status == 0) {
         clear_operation();
         set_error(error_out, error_out_size, "");
-        return StorageSmbOperationResult::Ready;
+        return StorageRemoteResult::Ready;
     }
 
     set_smb_error(error_out, error_out_size, "mkdir", status);
@@ -875,7 +896,7 @@ StorageSmbOperationResult StorageSmbClient::step_mkdir(
               "[SMB] mkdir failed error=%s\n",
               error_out && error_out[0] ? error_out : "mkdir_failed");
     Log::field(CAT_EXPORT, LOG_WARN, "[SMB] mkdir", remote_path);
-    return StorageSmbOperationResult::Error;
+    return StorageRemoteResult::Error;
 }
 
 bool StorageSmbClient::begin_ensure_directory(const char *remote_path,
@@ -927,54 +948,54 @@ void StorageSmbClient::reset_ensure_directory() {
     ensure_phase_ = EnsureDirectoryPhase::Idle;
 }
 
-StorageSmbOperationResult StorageSmbClient::step_ensure_directory(
+StorageRemoteResult StorageSmbClient::step_ensure_directory(
     const char *remote_path,
     char *error_out,
     size_t error_out_size,
     const BackgroundOperationControl *control) {
     if (!connected_ || !ctx_) {
         set_error(error_out, error_out_size, "not_connected");
-        return StorageSmbOperationResult::Error;
+        return StorageRemoteResult::Error;
     }
     if (!remote_path || !remote_path[0]) {
         set_error(error_out, error_out_size, "");
-        return StorageSmbOperationResult::Ready;
+        return StorageRemoteResult::Ready;
     }
     if (!begin_ensure_directory(remote_path, error_out, error_out_size)) {
-        return StorageSmbOperationResult::Error;
+        return StorageRemoteResult::Error;
     }
     if (ensure_phase_ == EnsureDirectoryPhase::Idle) {
         set_error(error_out, error_out_size, "");
-        return StorageSmbOperationResult::Ready;
+        return StorageRemoteResult::Ready;
     }
 
-    StorageSmbRemoteStat remote;
-    StorageSmbOperationResult result = StorageSmbOperationResult::Waiting;
+    StorageRemoteStat remote;
+    StorageRemoteResult result = StorageRemoteResult::Waiting;
     switch (ensure_phase_) {
         case EnsureDirectoryPhase::Stat:
             result = step_stat(ensure_current_, remote,
                                error_out, error_out_size, control);
-            if (result != StorageSmbOperationResult::Ready) return result;
+            if (result != StorageRemoteResult::Ready) return result;
             if (remote.exists && !remote.directory) {
                 set_error(error_out, error_out_size,
                           "remote_not_directory");
                 reset_ensure_directory();
-                return StorageSmbOperationResult::Error;
+                return StorageRemoteResult::Error;
             }
             if (!remote.exists) {
                 ensure_phase_ = EnsureDirectoryPhase::Mkdir;
-                return StorageSmbOperationResult::Waiting;
+                return StorageRemoteResult::Waiting;
             }
             if (!advance_ensure_directory(error_out, error_out_size)) {
-                return StorageSmbOperationResult::Error;
+                return StorageRemoteResult::Error;
             }
             break;
 
         case EnsureDirectoryPhase::Mkdir:
             result = step_mkdir(ensure_current_,
                                 error_out, error_out_size, control);
-            if (result == StorageSmbOperationResult::Waiting) return result;
-            if (result == StorageSmbOperationResult::Error) {
+            if (result == StorageRemoteResult::Waiting) return result;
+            if (result == StorageRemoteResult::Error) {
                 if (!connected_) {
                     reset_ensure_directory();
                     return result;
@@ -983,21 +1004,21 @@ StorageSmbOperationResult StorageSmbClient::step_ensure_directory(
                           sizeof(ensure_mkdir_error_),
                           error_out);
                 ensure_phase_ = EnsureDirectoryPhase::Verify;
-                return StorageSmbOperationResult::Waiting;
+                return StorageRemoteResult::Waiting;
             }
             if (!advance_ensure_directory(error_out, error_out_size)) {
-                return StorageSmbOperationResult::Error;
+                return StorageRemoteResult::Error;
             }
             break;
 
         case EnsureDirectoryPhase::Verify:
             result = step_stat(ensure_current_, remote,
                                error_out, error_out_size, control);
-            if (result == StorageSmbOperationResult::Waiting) return result;
-            if (result == StorageSmbOperationResult::Ready &&
+            if (result == StorageRemoteResult::Waiting) return result;
+            if (result == StorageRemoteResult::Ready &&
                 remote.exists && remote.directory) {
                 if (!advance_ensure_directory(error_out, error_out_size)) {
-                    return StorageSmbOperationResult::Error;
+                    return StorageRemoteResult::Error;
                 }
                 break;
             }
@@ -1005,7 +1026,7 @@ StorageSmbOperationResult StorageSmbClient::step_ensure_directory(
                       ensure_mkdir_error_[0]
                           ? ensure_mkdir_error_ : "mkdir_failed");
             reset_ensure_directory();
-            return StorageSmbOperationResult::Error;
+            return StorageRemoteResult::Error;
 
         case EnsureDirectoryPhase::Idle:
             break;
@@ -1013,13 +1034,13 @@ StorageSmbOperationResult StorageSmbClient::step_ensure_directory(
 
     if (ensure_phase_ == EnsureDirectoryPhase::Idle) {
         set_error(error_out, error_out_size, "");
-        return StorageSmbOperationResult::Ready;
+        return StorageRemoteResult::Ready;
     }
-    return StorageSmbOperationResult::Waiting;
+    return StorageRemoteResult::Waiting;
 }
 
-StorageSmbOperationResult StorageSmbClient::step_test_write(char *error, size_t error_size) {
-    using Result = StorageSmbOperationResult;
+StorageRemoteResult StorageSmbClient::step_test_write(char *error, size_t error_size) {
+    using Result = StorageRemoteResult;
     if (!connected_) {
         if (!operation_) {
             const auto resolved = resolve_host(error, error_size);
@@ -1032,7 +1053,7 @@ StorageSmbOperationResult StorageSmbClient::step_test_write(char *error, size_t 
 
     if (!operation_) {
         char name[48];
-        char path[AC_STORAGE_SMB_REMOTE_PATH_MAX];
+        char path[AC_STORAGE_REMOTE_PATH_MAX];
         snprintf(name, sizeof(name), "/.aircannect-test-%08lx.tmp",
                  static_cast<unsigned long>(esp_random()));
         if (!make_remote_path(name, path, sizeof(path))) {
@@ -1084,28 +1105,28 @@ StorageSmbOperationResult StorageSmbClient::step_test_write(char *error, size_t 
     return Result::Error;
 }
 
-StorageSmbOperationResult StorageSmbClient::step_open_writer(
+StorageRemoteResult StorageSmbClient::step_open_writer(
     const char *remote_path,
     char *error_out,
     size_t error_out_size,
     const BackgroundOperationControl *control) {
     if (!connected_ || !ctx_) {
         set_error(error_out, error_out_size, "not_connected");
-        return StorageSmbOperationResult::Error;
+        return StorageRemoteResult::Error;
     }
     if (writer_) {
         set_error(error_out, error_out_size, "writer_busy");
-        return StorageSmbOperationResult::Error;
+        return StorageRemoteResult::Error;
     }
     if (!remote_path || !remote_path[0]) {
         set_error(error_out, error_out_size, "bad_remote_path");
-        return StorageSmbOperationResult::Error;
+        return StorageRemoteResult::Error;
     }
 
     if (!operation_) {
         if (!begin_operation(OperationKind::Open,
                              error_out, error_out_size)) {
-            return StorageSmbOperationResult::Error;
+            return StorageRemoteResult::Error;
         }
 
         const int rc = smb2_open_async(
@@ -1118,26 +1139,26 @@ StorageSmbOperationResult StorageSmbClient::step_open_writer(
     }
 
     int status = 0;
-    const StorageSmbOperationResult result = poll_operation(
+    const StorageRemoteResult result = poll_operation(
         OperationKind::Open, status, control,
         error_out, error_out_size);
-    if (result != StorageSmbOperationResult::Ready) return result;
+    if (result != StorageRemoteResult::Ready) return result;
 
     struct smb2fh *opened = static_cast<struct smb2fh *>(
         operation_->callback.result);
     if (status < 0 || !opened) {
         set_smb_error(error_out, error_out_size, "open", status);
         clear_operation();
-        return StorageSmbOperationResult::Error;
+        return StorageRemoteResult::Error;
     }
 
     writer_ = opened;
     clear_operation();
     set_error(error_out, error_out_size, "");
-    return StorageSmbOperationResult::Ready;
+    return StorageRemoteResult::Ready;
 }
 
-StorageSmbOperationResult StorageSmbClient::step_write(
+StorageRemoteResult StorageSmbClient::step_write(
     const uint8_t *data,
     size_t len,
     size_t &written_out,
@@ -1147,11 +1168,11 @@ StorageSmbOperationResult StorageSmbClient::step_write(
     written_out = 0;
     if (!connected_ || !ctx_ || !writer_) {
         set_error(error_out, error_out_size, "writer_not_open");
-        return StorageSmbOperationResult::Error;
+        return StorageRemoteResult::Error;
     }
     if (!data || len == 0 || len > UINT32_MAX) {
         set_error(error_out, error_out_size, "bad_write");
-        return StorageSmbOperationResult::Error;
+        return StorageRemoteResult::Error;
     }
 
     if (write_size_ == 0) {
@@ -1160,13 +1181,13 @@ StorageSmbOperationResult StorageSmbClient::step_write(
         write_offset_ = 0;
     } else if (write_data_ != data || write_size_ != len) {
         set_error(error_out, error_out_size, "operation_busy");
-        return StorageSmbOperationResult::Error;
+        return StorageRemoteResult::Error;
     }
 
     if (!operation_) {
         if (!begin_operation(OperationKind::Write,
                              error_out, error_out_size)) {
-            return StorageSmbOperationResult::Error;
+            return StorageRemoteResult::Error;
         }
 
         uint32_t max_write = smb2_get_max_write_size(ctx_);
@@ -1187,11 +1208,11 @@ StorageSmbOperationResult StorageSmbClient::step_write(
     }
 
     int status = 0;
-    const StorageSmbOperationResult result = poll_operation(
+    const StorageRemoteResult result = poll_operation(
         OperationKind::Write, status, control,
         error_out, error_out_size);
-    if (result == StorageSmbOperationResult::Waiting) return result;
-    if (result == StorageSmbOperationResult::Error) {
+    if (result == StorageRemoteResult::Waiting) return result;
+    if (result == StorageRemoteResult::Error) {
         write_data_ = nullptr;
         write_size_ = 0;
         write_offset_ = 0;
@@ -1210,13 +1231,13 @@ StorageSmbOperationResult StorageSmbClient::step_write(
         write_size_ = 0;
         write_offset_ = 0;
         write_chunk_size_ = 0;
-        return StorageSmbOperationResult::Error;
+        return StorageRemoteResult::Error;
     }
 
     write_offset_ += static_cast<size_t>(status);
     write_chunk_size_ = 0;
     if (write_offset_ < write_size_) {
-        return StorageSmbOperationResult::Waiting;
+        return StorageRemoteResult::Waiting;
     }
 
     written_out = write_offset_;
@@ -1224,26 +1245,26 @@ StorageSmbOperationResult StorageSmbClient::step_write(
     write_size_ = 0;
     write_offset_ = 0;
     set_error(error_out, error_out_size, "");
-    return StorageSmbOperationResult::Ready;
+    return StorageRemoteResult::Ready;
 }
 
-StorageSmbOperationResult StorageSmbClient::step_close_writer(
+StorageRemoteResult StorageSmbClient::step_close_writer(
     char *error_out,
     size_t error_out_size,
     const BackgroundOperationControl *control) {
     if (!writer_ && !closing_writer_) {
         set_error(error_out, error_out_size, "");
-        return StorageSmbOperationResult::Ready;
+        return StorageRemoteResult::Ready;
     }
     if (!ctx_) {
         set_error(error_out, error_out_size, "not_connected");
-        return StorageSmbOperationResult::Error;
+        return StorageRemoteResult::Error;
     }
 
     if (!operation_) {
         if (!begin_operation(OperationKind::Close,
                              error_out, error_out_size)) {
-            return StorageSmbOperationResult::Error;
+            return StorageRemoteResult::Error;
         }
 
         closing_writer_ = writer_;
@@ -1258,20 +1279,20 @@ StorageSmbOperationResult StorageSmbClient::step_close_writer(
     }
 
     int status = 0;
-    const StorageSmbOperationResult result = poll_operation(
+    const StorageRemoteResult result = poll_operation(
         OperationKind::Close, status, control,
         error_out, error_out_size);
-    if (result != StorageSmbOperationResult::Ready) return result;
+    if (result != StorageRemoteResult::Ready) return result;
 
     closing_writer_ = nullptr;
     clear_operation();
     if (status < 0) {
         set_smb_error(error_out, error_out_size, "close", status);
-        return StorageSmbOperationResult::Error;
+        return StorageRemoteResult::Error;
     }
 
     set_error(error_out, error_out_size, "");
-    return StorageSmbOperationResult::Ready;
+    return StorageRemoteResult::Ready;
 }
 
 void StorageSmbClient::abort_connection() {

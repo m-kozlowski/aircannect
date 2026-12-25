@@ -6,7 +6,6 @@
 #include <string.h>
 #include <time.h>
 
-#include "crc32.h"
 #include "debug_log.h"
 #include "log_field.h"
 #include "memory_manager.h"
@@ -19,7 +18,7 @@
 namespace aircannect {
 namespace {
 
-static constexpr uint32_t SMB_OPERATION_TIMEOUT_MS = 20UL * 1000UL;
+static constexpr uint32_t REMOTE_OPERATION_TIMEOUT_MS = 20UL * 1000UL;
 static constexpr const char *SYNC_METADATA_FILE = "meta.state";
 static constexpr size_t SYNC_METADATA_MAX_BYTES = 511;
 static constexpr const char *SYNC_REASON_STARTUP_CHECK = "startup_check";
@@ -32,6 +31,12 @@ const uint32_t SYNC_RETRY_BACKOFF_MS[] = {
     6UL * 60UL * 60UL * 1000UL,
     6UL * 60UL * 60UL * 1000UL,
 };
+
+void log_path(const char *tag, log_level_t level, const char *field, const char *path) {
+    char name[32];
+    snprintf(name, sizeof(name), "[%s] %s", tag, field);
+    Log::field(CAT_EXPORT, level, name, path);
+}
 
 }  // namespace
 
@@ -46,12 +51,12 @@ const char *storage_sync_state_name(StorageSyncState state) {
     return "unknown";
 }
 
-void StorageSyncEngine::begin(const SmbExportConfig &config,
-                           StorageScanPort &scan_port,
-                           StorageReadPort &read_port,
-                           StorageStreamPort &stream_port,
-                           StorageAtomicWritePort &write_port,
-                           StoragePathPort &path_port) {
+void StorageSyncEngine::begin(const ExportEndpointConfig &config,
+                              StorageScanPort &scan_port,
+                              StorageReadPort &read_port,
+                              StorageStreamPort &stream_port,
+                              StorageAtomicWritePort &write_port,
+                              StoragePathPort &path_port) {
     if (!lock_) lock_ = xSemaphoreCreateMutex();
     inventory_session_.begin(scan_port, read_port);
     state_io_.begin(read_port, write_port, path_port);
@@ -83,10 +88,6 @@ void StorageSyncEngine::publish_runtime_locked() {
     runtime_config_generation_.store(status_.config_generation);
     runtime_completed_sequence_.store(completed_sequence_);
     runtime_last_reconcile_epoch_.store(status_.last_reconcile_epoch);
-}
-
-bool StorageSyncEngine::snapshot_configured(const SmbExportConfig &config) {
-    return config.enabled && config.endpoint[0] != '\0';
 }
 
 const char *StorageSyncEngine::work_phase_name(WorkPhase phase) {
@@ -142,16 +143,6 @@ bool StorageSyncEngine::run_kind_is_scheduled_reconcile(RunKind kind) {
     return kind == RunKind::ScheduledReconcile;
 }
 
-bool StorageSyncEngine::config_matches_locked(
-    const SmbExportConfig &config) const {
-    const SmbExportConfig &active =
-        pending_config_valid_ ? pending_config_ : config_;
-    return active.enabled == config.enabled &&
-           strcmp(active.endpoint, config.endpoint) == 0 &&
-           strcmp(active.user, config.user) == 0 &&
-           strcmp(active.password, config.password) == 0;
-}
-
 bool StorageSyncEngine::release_media() {
     if (!lock(0)) return false;
 
@@ -162,7 +153,7 @@ bool StorageSyncEngine::release_media() {
     pending_metadata_bytes_.reset();
     retry_due_ms_ = 0;
     status_.pending = false;
-    status_.state = config_.enabled ? StorageSyncState::Idle
+    status_.state = status_.enabled ? StorageSyncState::Idle
                                    : StorageSyncState::Disabled;
     publish_runtime_locked();
     unlock();
@@ -183,7 +174,7 @@ const char *StorageSyncEngine::inventory_state_dir() const {
 void StorageSyncEngine::reset_run_locked(bool keep_status) {
     if (!keep_status && status_.state == StorageSyncState::Working) {
         status_.updated_ms = nonzero_millis(millis());
-        Log::logf(CAT_EXPORT, LOG_INFO, "[SMB] cancelled phase=%s reason=%s\n",
+        Log::logf(CAT_EXPORT, LOG_INFO, "[%s] cancelled phase=%s reason=%s\n", client_.tag,
                   work_phase_name(phase_), run_kind_reason(current_run_kind_));
         log_progress_locked(true);
     }
@@ -195,13 +186,11 @@ void StorageSyncEngine::reset_run_locked(bool keep_status) {
     state_io_.reset();
     metadata_io_.reset();
     metadata_file_.reset();
+    client_.abort_connection();
     release_upload_buffer_locked();
-    smb_.abort_connection();
-    smb_configured_ = false;
+    client_prepared_ = false;
     clear_current_file_locked();
     phase_ = WorkPhase::Idle;
-    endpoint_hash_ = 0;
-    state_dir_[0] = '\0';
     current_run_kind_ = RunKind::Manual;
     ensured_remote_dir_[0] = '\0';
     pending_run_kind_ = RunKind::Manual;
@@ -216,27 +205,6 @@ void StorageSyncEngine::reset_run_locked(bool keep_status) {
         confirmed_days_ = 0;
         static_cast<StorageSyncPersistentStatus &>(status_) = preserved;
     }
-}
-
-bool StorageSyncEngine::build_endpoint_state_dir_locked(
-    const SmbExportConfig &config,
-    char *out,
-    size_t out_size,
-    uint32_t *hash_out) const {
-    if (!out || out_size == 0 || !snapshot_configured(config)) return false;
-    uint32_t crc = crc32_ieee_initial_state();
-    storage_export_hash_update_cstr(crc, config.endpoint);
-    storage_export_hash_update_cstr(crc, "\n");
-    storage_export_hash_update_cstr(crc, config.user);
-    const uint32_t hash = crc32_ieee_finish_state(crc);
-    const int written = snprintf(out, out_size,
-                                 "/aircannect/sync/smb/%08lx",
-                                 static_cast<unsigned long>(hash));
-    if (written <= 0 || static_cast<size_t>(written) >= out_size) {
-        return false;
-    }
-    if (hash_out) *hash_out = hash;
-    return true;
 }
 
 void StorageSyncEngine::clear_result_metadata_locked() {
@@ -414,7 +382,7 @@ bool StorageSyncEngine::service_result_metadata_save_locked(ExportStep &result) 
     if (io_result == StorageFileClientResult::Error) {
         Log::logf(CAT_EXPORT,
                   LOG_WARN,
-                  "[SMB] metadata save failed path=%s error=%s\n",
+                  "[%s] metadata save failed path=%s error=%s\n", client_.tag,
                   pending_metadata_path_[0] ? pending_metadata_path_ : "--",
                   metadata_io_.error()[0] ? metadata_io_.error()
                                           : "storage_write_failed");
@@ -437,7 +405,7 @@ bool StorageSyncEngine::service_result_metadata_save_locked(ExportStep &result) 
     if (admission != OperationAdmission::Accepted) {
         Log::logf(CAT_EXPORT,
                   LOG_WARN,
-                  "[SMB] metadata save rejected path=%s\n",
+                  "[%s] metadata save rejected path=%s\n", client_.tag,
                   pending_metadata_path_[0] ? pending_metadata_path_ : "--");
         pending_metadata_path_[0] = '\0';
         pending_metadata_bytes_.reset();
@@ -450,32 +418,30 @@ bool StorageSyncEngine::service_result_metadata_save_locked(ExportStep &result) 
     return false;
 }
 
-void StorageSyncEngine::apply_config_locked(const SmbExportConfig &config) {
-    config_ = config;
-    status_.enabled = config.enabled;
-    status_.configured = snapshot_configured(config);
-    status_.endpoint_set = config.endpoint[0] != '\0';
-    status_.user_set = config.user[0] != '\0';
-    status_.password_set = config.password[0] != '\0';
+void StorageSyncEngine::apply_config_locked() {
+    status_.enabled = target_.enabled;
+    status_.configured = target_.configured;
+    status_.endpoint_set = target_.endpoint[0];
+    status_.user_set = target_.user_set;
+    status_.password_set = target_.password_set;
     status_.network_available = network_available_.load();
     status_.config_generation = next_config_generation_++;
     status_.updated_ms = nonzero_millis(millis());
-    endpoint_hash_ = 0;
-    state_dir_[0] = '\0';
     clear_result_metadata_locked();
     metadata_file_.reset();
     metadata_loaded_ = false;
+    state_dir_[0] = '\0';
     if (status_.configured) {
-        if (!build_endpoint_state_dir_locked(config_,
-                                             state_dir_,
-                                             sizeof(state_dir_),
-                                             &endpoint_hash_)) {
-            Log::logf(CAT_EXPORT,
-                      LOG_WARN,
-                      "[SMB] state dir build failed endpoint=%s\n",
-                      config_.endpoint);
+        const int length = snprintf(state_dir_, sizeof(state_dir_),
+                                    "/aircannect/sync/%s/%08lx", client_.state_group,
+                                    static_cast<unsigned long>(target_.identity));
+        if (length <= 0 || static_cast<size_t>(length) >= sizeof(state_dir_)) {
+            state_dir_[0] = '\0';
+            Log::logf(CAT_EXPORT, LOG_WARN,
+                      "[%s] state dir build failed endpoint=%s\n", client_.tag, target_.endpoint);
         }
     }
+
     if (!status_.enabled) {
         status_.state = StorageSyncState::Disabled;
         status_.pending = false;
@@ -514,7 +480,7 @@ void StorageSyncEngine::apply_config_locked(const SmbExportConfig &config) {
     cancel_post_therapy_requested_.store(false);
     Log::logf(CAT_EXPORT,
               LOG_DEBUG,
-              "[SMB] config enabled=%u configured=%u\n",
+              "[%s] config enabled=%u configured=%u\n", client_.tag,
               status_.enabled ? 1u : 0u,
               status_.configured ? 1u : 0u);
     publish_runtime_locked();
@@ -523,14 +489,12 @@ void StorageSyncEngine::apply_config_locked(const SmbExportConfig &config) {
 void StorageSyncEngine::apply_pending_config_locked() {
     if (!pending_config_valid_) return;
 
-    const SmbExportConfig pending = pending_config_;
     pending_config_valid_ = false;
-    pending_config_ = SmbExportConfig();
 
     if (status_.state == StorageSyncState::Working) {
         preempt_run_locked();
     }
-    apply_config_locked(pending);
+    apply_config_locked();
 }
 
 void StorageSyncEngine::set_network_available(bool available) {
@@ -552,15 +516,14 @@ void StorageSyncEngine::defer_idle_work_until(uint32_t until_ms) {
     idle_defer_until_ms_.store(until_ms);
 }
 
-void StorageSyncEngine::configure(const SmbExportConfig &config) {
+void StorageSyncEngine::configure(const ExportEndpointConfig &config) {
     if (!lock(50)) return;
-    if (!config_matches_locked(config)) {
+    if (client_.update_config(config, target_)) {
         if (status_.state == StorageSyncState::Working) {
-            pending_config_ = config;
             pending_config_valid_ = true;
             request_operation_abort();
         } else {
-            apply_config_locked(config);
+            apply_config_locked();
         }
     }
     unlock();
@@ -584,10 +547,7 @@ bool StorageSyncEngine::begin_run_locked() {
     status_.updated_ms = status_.started_ms;
     publish_runtime_locked();
 
-    if (!build_endpoint_state_dir_locked(config_,
-                                         state_dir_,
-                                         sizeof(state_dir_),
-                                         &endpoint_hash_)) {
+    if (!state_dir_[0]) {
         fail_locked("state_path_too_long");
         return false;
     }
@@ -605,16 +565,16 @@ bool StorageSyncEngine::begin_run_locked() {
             : WorkPhase::LoadInventory;
     }
 
-    Log::field(CAT_EXPORT, LOG_INFO, "[SMB] endpoint", config_.endpoint);
+    log_path(client_.tag, LOG_INFO, "endpoint", target_.endpoint);
     if (kind == RunKind::PostTherapy) {
         const size_t count = session_days_ ? session_days_->size() : 0;
         Log::logf(CAT_EXPORT, LOG_INFO,
-                  "[SMB] started reason=post_therapy session_days=%u\n", unsigned(count));
+                  "[%s] started reason=post_therapy session_days=%u\n", client_.tag, unsigned(count));
         return true;
     }
     Log::logf(CAT_EXPORT,
               LOG_INFO,
-              "[SMB] started reason=%s source=%s day=%s\n",
+              "[%s] started reason=%s source=%s day=%s\n", client_.tag,
               status_.pending_reason[0] ? status_.pending_reason : "manual",
               publication_source_[0] ? publication_source_ : "*",
               publication_day_[0] ? publication_day_ : "*");
@@ -631,7 +591,7 @@ ExportStep StorageSyncEngine::step_load_metadata_locked() {
     if (io_result == StorageFileClientResult::Error) {
         Log::logf(CAT_EXPORT,
                   LOG_WARN,
-                  "[SMB] metadata load ignored path=%s/%s error=%s\n",
+                  "[%s] metadata load ignored path=%s/%s error=%s\n", client_.tag,
                   state_dir_[0] ? state_dir_ : "--",
                   SYNC_METADATA_FILE,
                   metadata_io_.error()[0] ? metadata_io_.error()
@@ -663,8 +623,8 @@ ExportStep StorageSyncEngine::step_load_metadata_locked() {
         if (!read_complete) {
             Log::logf(CAT_EXPORT,
                       LOG_WARN,
-                      "[SMB] metadata load ignored path=%s/%s "
-                      "error=short_read\n",
+                      "[%s] metadata load ignored path=%s/%s "
+                      "error=short_read\n", client_.tag,
                       state_dir_[0] ? state_dir_ : "--",
                       SYNC_METADATA_FILE);
         } else {
@@ -686,7 +646,7 @@ ExportStep StorageSyncEngine::step_load_metadata_locked() {
     if (written <= 0 || static_cast<size_t>(written) >= sizeof(path)) {
         Log::logf(CAT_EXPORT,
                   LOG_WARN,
-                  "[SMB] metadata load ignored error=path_too_long\n");
+                  "[%s] metadata load ignored error=path_too_long\n", client_.tag);
         finish_metadata_load_locked();
         return ExportStep::Working;
     }
@@ -699,8 +659,8 @@ ExportStep StorageSyncEngine::step_load_metadata_locked() {
     if (admission != OperationAdmission::Accepted) {
         Log::logf(CAT_EXPORT,
                   LOG_WARN,
-                  "[SMB] metadata load ignored path=%s "
-                  "error=storage_read_rejected\n",
+                  "[%s] metadata load ignored path=%s "
+                  "error=storage_read_rejected\n", client_.tag,
                   path);
         finish_metadata_load_locked();
         return ExportStep::Working;
@@ -783,7 +743,7 @@ ExportStep StorageSyncEngine::step_load_datalog_day_locked() {
     }
 
     if (oximetry_source_) {
-        Log::logf(CAT_EXPORT, LOG_DEBUG, "[SMB] day loaded source=%s day=%s\n",
+        Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] day loaded source=%s day=%s\n", client_.tag,
                   oximetry_source_, inventory_session_.datalog_day()->loaded_datalog_day());
     }
 
@@ -796,14 +756,14 @@ bool StorageSyncEngine::request_sync_with_kind(RunKind kind, const char *label,
                                                const char *source, const char *day) {
     if (!lock(0)) {
         Log::logf(CAT_EXPORT, LOG_WARN,
-                  "[SMB] %s request rejected reason=lock_timeout\n",
+                  "[%s] %s request rejected reason=lock_timeout\n", client_.tag,
                   label ? label : "sync");
         return false;
     }
     if (!status_.enabled || !status_.configured) {
         Log::logf(CAT_EXPORT,
                   LOG_WARN,
-                  "[SMB] %s request rejected enabled=%u configured=%u\n",
+                  "[%s] %s request rejected enabled=%u configured=%u\n", client_.tag,
                   label ? label : "sync",
                   status_.enabled ? 1u : 0u,
                   status_.configured ? 1u : 0u);
@@ -838,7 +798,7 @@ bool StorageSyncEngine::request_sync_with_kind(RunKind kind, const char *label,
         retry_attempt_ = 0;
         Log::logf(CAT_EXPORT,
                   LOG_INFO,
-                  "[SMB] queued reason=%s state=%s\n",
+                  "[%s] queued reason=%s state=%s\n", client_.tag,
                   status_.pending_reason,
                   storage_sync_state_name(status_.state));
     }
@@ -899,7 +859,7 @@ bool StorageSyncEngine::queue_post_therapy_locked(uint32_t now_ms) {
     publish_runtime_locked();
     Log::logf(CAT_EXPORT,
               LOG_INFO,
-              "[SMB] queued reason=post_therapy\n");
+              "[%s] queued reason=post_therapy\n", client_.tag);
     return true;
 }
 
@@ -921,7 +881,7 @@ bool StorageSyncEngine::prepare_upload_buffer_locked() {
         Memory::alloc_large(upload_buffer_size_, true));
     if (!upload_buffer_) {
         Log::logf(CAT_EXPORT, LOG_ERROR,
-                  "[SMB] upload buffer allocation failed bytes=%u\n",
+                  "[%s] upload buffer allocation failed bytes=%u\n", client_.tag,
                   static_cast<unsigned>(upload_buffer_size_));
         return false;
     }
@@ -946,7 +906,7 @@ bool StorageSyncEngine::operation_abort_cb(void *ctx) {
 BackgroundOperationControl StorageSyncEngine::operation_control() const {
     BackgroundOperationControl operation;
     operation.started_ms = millis();
-    operation.timeout_ms = SMB_OPERATION_TIMEOUT_MS;
+    operation.timeout_ms = REMOTE_OPERATION_TIMEOUT_MS;
     operation.should_abort = &StorageSyncEngine::operation_abort_cb;
     operation.ctx = const_cast<StorageSyncEngine *>(this);
     return operation;
@@ -1196,7 +1156,7 @@ bool StorageSyncEngine::plan_file_locked(const StorageExportPlannerItem &item) {
         snprintf(archive_path, sizeof(archive_path), "/Oximetry%s", path + strlen(OximetryArchiveRoot));
         path = archive_path;
     }
-    if (!smb_.make_remote_path(path,
+    if (!client_.make_remote_path(path,
                                current_file_.remote_path,
                                sizeof(current_file_.remote_path)) ||
         !remote_parent_dir_locked(current_file_.remote_path,
@@ -1228,24 +1188,24 @@ void StorageSyncEngine::confirm_datalog_day_locked(const char *day) {
 
     ++confirmed_days_;
     if (current_run_kind_ == RunKind::PostTherapy) {
-        Log::logf(CAT_EXPORT, LOG_INFO, "[SMB] DATALOG post_therapy complete day=%s\n", day);
+        Log::logf(CAT_EXPORT, LOG_INFO, "[%s] DATALOG post_therapy complete day=%s\n", client_.tag, day);
     } else {
-        Log::logf(CAT_EXPORT, LOG_INFO, "[SMB] DATALOG day complete day=%s\n", day);
+        Log::logf(CAT_EXPORT, LOG_INFO, "[%s] DATALOG day complete day=%s\n", client_.tag, day);
     }
 }
 
 void StorageSyncEngine::log_progress_locked(bool partial) const {
     const auto level = status_.state == StorageSyncState::Error ? LOG_WARN : LOG_INFO;
     if (partial) {
-        Log::field(CAT_EXPORT, level, "[SMB] local", current_file_.path);
-        Log::field(CAT_EXPORT, level, "[SMB] remote", current_file_.remote_path);
-        Log::field(CAT_EXPORT, level, "[SMB] remote_dir", current_file_.remote_dir);
+        log_path(client_.tag, level, "local", current_file_.path);
+        log_path(client_.tag, level, "remote", current_file_.remote_path);
+        log_path(client_.tag, level, "remote_dir", current_file_.remote_dir);
     }
 
     // The live counter includes the current file before its receipt is saved.
     const uint64_t confirmed_bytes = status_.bytes_uploaded - current_file_.offset;
     Log::logf(CAT_EXPORT, level,
-              "[SMB] %s seen=%u uploaded=%u skipped=%u failed=%u bytes=%llu days=%u elapsed_ms=%lu\n",
+              "[%s] %s seen=%u uploaded=%u skipped=%u failed=%u bytes=%llu days=%u elapsed_ms=%lu\n", client_.tag,
               partial ? "partial" : "done", unsigned(status_.files_seen),
               unsigned(status_.files_uploaded), unsigned(status_.files_skipped),
               unsigned(status_.files_failed), static_cast<unsigned long long>(confirmed_bytes),
@@ -1257,7 +1217,7 @@ void StorageSyncEngine::finish_run_locked() {
     export_planner_.reset();
     reset_inventory_locked();
     release_upload_buffer_locked();
-    smb_configured_ = false;
+    client_prepared_ = false;
     state_io_.reset();
     state_batch_.clear();
     pending_state_path_[0] = '\0';
@@ -1293,12 +1253,12 @@ void StorageSyncEngine::finish_run_locked() {
             status_.last_sync_bytes_uploaded = status_.bytes_uploaded;
         }
         if (current_run_kind_ == RunKind::StartupCheck) {
-            Log::logf(CAT_EXPORT, LOG_INFO, "[SMB] startup check ok elapsed_ms=%lu\n",
+            Log::logf(CAT_EXPORT, LOG_INFO, "[%s] startup check ok elapsed_ms=%lu\n", client_.tag,
                       static_cast<unsigned long>(status_.updated_ms - status_.started_ms));
         } else {
             Log::logf(CAT_EXPORT,
                       LOG_INFO,
-                      "[SMB] verify ok files=%u remote_ok=%u uploaded=%u days=%u elapsed_ms=%lu\n",
+                      "[%s] verify ok files=%u remote_ok=%u uploaded=%u days=%u elapsed_ms=%lu\n", client_.tag,
                       static_cast<unsigned>(status_.files_seen),
                       static_cast<unsigned>(status_.files_skipped),
                       static_cast<unsigned>(status_.files_uploaded), unsigned(confirmed_days_),
@@ -1326,7 +1286,7 @@ void StorageSyncEngine::finish_run_locked() {
     if (persist_result && !queue_result_metadata_save_locked()) {
         Log::logf(CAT_EXPORT,
                   LOG_WARN,
-                  "[SMB] metadata save queue failed path=%s/%s\n",
+                  "[%s] metadata save queue failed path=%s/%s\n", client_.tag,
                   state_dir_[0] ? state_dir_ : "--",
                   SYNC_METADATA_FILE);
     }
@@ -1353,7 +1313,7 @@ void StorageSyncEngine::preempt_run_locked() {
                                       : "abort_requested");
 
     status_.updated_ms = now_ms;
-    Log::logf(CAT_EXPORT, LOG_INFO, "[SMB] preempted phase=%s cause=%s queued_reason=%s\n",
+    Log::logf(CAT_EXPORT, LOG_INFO, "[%s] preempted phase=%s cause=%s queued_reason=%s\n", client_.tag,
               work_phase_name(phase_), cause, reason);
     log_progress_locked(true);
     reset_run_locked(true);
@@ -1389,8 +1349,8 @@ void StorageSyncEngine::fail_locked(const char *error) {
     close_local_locked();
     export_planner_.reset();
     reset_inventory_locked();
-    smb_.abort_connection();
-    smb_configured_ = false;
+    client_.abort_connection();
+    client_prepared_ = false;
     release_upload_buffer_locked();
     state_io_.reset();
     state_batch_.clear();
@@ -1423,7 +1383,7 @@ void StorageSyncEngine::fail_locked(const char *error) {
                                               status_.updated_ms) : 0;
     Log::logf(CAT_EXPORT,
               LOG_WARN,
-              "[SMB] failed phase=%s error=%s reason=%s retry_ms=%lu attempt=%u\n",
+              "[%s] failed phase=%s error=%s reason=%s retry_ms=%lu attempt=%u\n", client_.tag,
               work_phase_name(failed_phase),
               status_.last_error,
               status_.pending_reason[0] ? status_.pending_reason : "--",
@@ -1435,8 +1395,8 @@ void StorageSyncEngine::fail_locked(const char *error) {
     if (persist_failure && !queue_result_metadata_save_locked()) {
         Log::logf(CAT_EXPORT,
                   LOG_WARN,
-                  "[SMB] metadata save queue failed after error "
-                  "path=%s/%s\n",
+                  "[%s] metadata save queue failed after error "
+                  "path=%s/%s\n", client_.tag,
                   state_dir_[0] ? state_dir_ : "--",
                   SYNC_METADATA_FILE);
     }
@@ -1491,7 +1451,7 @@ bool StorageSyncEngine::cancel_scheduled_reconcile_locked() {
 
     Log::logf(CAT_EXPORT,
               LOG_DEBUG,
-              "[SMB] scheduled reconcile cancelled for priority work\n");
+              "[%s] scheduled reconcile cancelled for priority work\n", client_.tag);
     return true;
 }
 
@@ -1519,7 +1479,7 @@ bool StorageSyncEngine::cancel_post_therapy_locked() {
 
     Log::logf(CAT_EXPORT,
               LOG_INFO,
-              "[SMB] stale post-therapy sync cancelled by new therapy\n");
+              "[%s] stale post-therapy sync cancelled by new therapy\n", client_.tag);
     return true;
 }
 
@@ -1709,7 +1669,7 @@ ExportStep StorageSyncEngine::step_write_done_marker_locked() {
     if (io_result == StorageFileClientResult::Ready) {
         state_io_.reset();
         if (oximetry_source_) {
-            Log::logf(CAT_EXPORT, LOG_DEBUG, "[SMB] day complete source=%s day=%s\n",
+            Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] day complete source=%s day=%s\n", client_.tag,
                       oximetry_source_, pending_done_day_);
         } else {
             confirm_datalog_day_locked(pending_done_day_);
@@ -1827,7 +1787,7 @@ ExportStep StorageSyncEngine::publish_local_io_phase_locked(
     WorkPhase phase,
     const LocalIoResult &result) {
     if (status_.state != StorageSyncState::Working || phase_ != phase) {
-        smb_.abort_connection();
+        client_.abort_connection();
         return ExportStep::Idle;
     }
 
@@ -1884,19 +1844,19 @@ ExportStep StorageSyncEngine::publish_local_io_phase_locked(
 ExportStep StorageSyncEngine::step_ensure_base_dir_locked(
     char *error_out,
     size_t error_out_size) {
-    char base_path[AC_STORAGE_SMB_REMOTE_PATH_MAX] = {};
-    if (!smb_.make_remote_path("/", base_path, sizeof(base_path))) {
+    char base_path[AC_STORAGE_REMOTE_PATH_MAX] = {};
+    if (!client_.make_remote_path("/", base_path, sizeof(base_path))) {
         fail_locked("remote_path_failed");
         return ExportStep::Idle;
     }
 
     BackgroundOperationControl operation = operation_control();
-    const StorageSmbOperationResult result = smb_.step_ensure_directory(
+    const auto result = client_.step_ensure_directory(
         base_path, error_out, error_out_size, &operation);
-    if (result == StorageSmbOperationResult::Waiting) {
+    if (result == StorageRemoteResult::Waiting) {
         return ExportStep::Working;
     }
-    if (result == StorageSmbOperationResult::Error) {
+    if (result == StorageRemoteResult::Error) {
         fail_locked(error_out[0] ? error_out : "remote_mkdir_failed");
         return ExportStep::Idle;
     }
@@ -1908,18 +1868,18 @@ ExportStep StorageSyncEngine::step_ensure_base_dir_locked(
 ExportStep StorageSyncEngine::step_resolve_remote_file_locked(
     char *error_out,
     size_t error_out_size) {
-    StorageSmbRemoteStat remote;
+    StorageRemoteStat remote;
     BackgroundOperationControl operation = operation_control();
-    const StorageSmbOperationResult result = smb_.step_stat(
+    const auto result = client_.step_stat(
         current_file_.remote_path,
         remote,
         error_out,
         error_out_size,
         &operation);
-    if (result == StorageSmbOperationResult::Waiting) {
+    if (result == StorageRemoteResult::Waiting) {
         return ExportStep::Working;
     }
-    if (result == StorageSmbOperationResult::Error) {
+    if (result == StorageRemoteResult::Error) {
         fail_locked(error_out[0] ? error_out : "remote_stat_failed");
         return ExportStep::Idle;
     }
@@ -1939,13 +1899,13 @@ ExportStep StorageSyncEngine::step_resolve_remote_file_locked(
 
     Log::logf(CAT_EXPORT,
               LOG_WARN,
-              "[SMB] reconcile upload exists=%u dir=%u remote_size=%llu local_size=%llu\n",
+              "[%s] reconcile upload exists=%u dir=%u remote_size=%llu local_size=%llu\n", client_.tag,
               remote.exists ? 1u : 0u,
               remote.directory ? 1u : 0u,
               static_cast<unsigned long long>(remote.size),
               static_cast<unsigned long long>(current_file_.size));
-    Log::field(CAT_EXPORT, LOG_WARN, "[SMB] local", current_file_.path);
-    Log::field(CAT_EXPORT, LOG_WARN, "[SMB] remote", current_file_.remote_path);
+    log_path(client_.tag, LOG_WARN, "local", current_file_.path);
+    log_path(client_.tag, LOG_WARN, "remote", current_file_.remote_path);
     phase_ = WorkPhase::EnsureRemoteDir;
     return ExportStep::Working;
 }
@@ -1959,15 +1919,15 @@ ExportStep StorageSyncEngine::step_ensure_remote_dir_locked(
     }
 
     BackgroundOperationControl operation = operation_control();
-    const StorageSmbOperationResult result = smb_.step_ensure_directory(
+    const auto result = client_.step_ensure_directory(
         current_file_.remote_dir,
         error_out,
         error_out_size,
         &operation);
-    if (result == StorageSmbOperationResult::Waiting) {
+    if (result == StorageRemoteResult::Waiting) {
         return ExportStep::Working;
     }
-    if (result == StorageSmbOperationResult::Error) {
+    if (result == StorageRemoteResult::Error) {
         fail_locked(error_out[0] ? error_out : "remote_mkdir_failed");
         return ExportStep::Idle;
     }
@@ -1983,15 +1943,15 @@ ExportStep StorageSyncEngine::step_open_remote_locked(
     char *error_out,
     size_t error_out_size) {
     BackgroundOperationControl operation = operation_control();
-    const StorageSmbOperationResult result = smb_.step_open_writer(
+    const auto result = client_.step_open_writer(
         current_file_.remote_path,
         error_out,
         error_out_size,
         &operation);
-    if (result == StorageSmbOperationResult::Waiting) {
+    if (result == StorageRemoteResult::Waiting) {
         return ExportStep::Working;
     }
-    if (result == StorageSmbOperationResult::Error) {
+    if (result == StorageRemoteResult::Error) {
         fail_locked(error_out[0] ? error_out : "remote_open_failed");
         return ExportStep::Idle;
     }
@@ -2008,17 +1968,17 @@ ExportStep StorageSyncEngine::step_upload_chunk_locked(
     size_t error_out_size) {
     size_t transferred = 0;
     BackgroundOperationControl operation = operation_control();
-    const StorageSmbOperationResult result = smb_.step_write(
+    const auto result = client_.step_write(
         upload_buffer_,
         upload_chunk_size_,
         transferred,
         error_out,
         error_out_size,
         &operation);
-    if (result == StorageSmbOperationResult::Waiting) {
+    if (result == StorageRemoteResult::Waiting) {
         return ExportStep::Working;
     }
-    if (result == StorageSmbOperationResult::Error) {
+    if (result == StorageRemoteResult::Error) {
         fail_locked(error_out[0] ? error_out : "remote_write_failed");
         return ExportStep::Idle;
     }
@@ -2041,12 +2001,12 @@ ExportStep StorageSyncEngine::step_close_remote_locked(
     char *error_out,
     size_t error_out_size) {
     BackgroundOperationControl operation = operation_control();
-    const StorageSmbOperationResult result = smb_.step_close_writer(
+    const auto result = client_.step_close_writer(
         error_out, error_out_size, &operation);
-    if (result == StorageSmbOperationResult::Waiting) {
+    if (result == StorageRemoteResult::Waiting) {
         return ExportStep::Working;
     }
-    if (result == StorageSmbOperationResult::Error) {
+    if (result == StorageRemoteResult::Error) {
         fail_locked(error_out[0] ? error_out : "remote_close_failed");
         return ExportStep::Idle;
     }
@@ -2059,8 +2019,8 @@ ExportStep StorageSyncEngine::step_close_remote_locked(
 
 ExportStep StorageSyncEngine::step_finish_locked() {
     BackgroundOperationControl operation = operation_control();
-    const StorageSmbOperationResult result = smb_.step_disconnect(&operation);
-    if (result == StorageSmbOperationResult::Waiting) {
+    const auto result = client_.step_disconnect(&operation);
+    if (result == StorageRemoteResult::Waiting) {
         return ExportStep::Working;
     }
 
@@ -2133,24 +2093,19 @@ ExportStep StorageSyncEngine::step_work_phase_locked() {
 
 ExportStep StorageSyncEngine::step_resolve_host_locked() {
     char error[AC_STORAGE_ERROR_MAX] = {};
-    if (!smb_configured_) {
-        if (!smb_.configure(config_.endpoint,
-                            config_.user,
-                            config_.password,
-                            error,
-                            sizeof(error))) {
-            fail_locked(error[0] ? error : "smb_configure_failed");
+    if (!client_prepared_) {
+        if (!client_.prepare(nullptr, error, sizeof(error))) {
+            fail_locked(error[0] ? error : "remote_configure_failed");
             return ExportStep::Idle;
         }
-        smb_configured_ = true;
+        client_prepared_ = true;
     }
 
-    const StorageSmbOperationResult result = smb_.resolve_host(error,
-                                                               sizeof(error));
-    if (result == StorageSmbOperationResult::Waiting) {
+    const auto result = client_.resolve_host(error, sizeof(error));
+    if (result == StorageRemoteResult::Waiting) {
         return ExportStep::Waiting;
     }
-    if (result == StorageSmbOperationResult::Error) {
+    if (result == StorageRemoteResult::Error) {
         fail_locked(error[0] ? error : "dns_lookup_failed");
         return ExportStep::Idle;
     }
@@ -2162,13 +2117,13 @@ ExportStep StorageSyncEngine::step_resolve_host_locked() {
 ExportStep StorageSyncEngine::step_connect_locked() {
     char error[AC_STORAGE_ERROR_MAX] = {};
     BackgroundOperationControl operation = operation_control();
-    const StorageSmbOperationResult result = smb_.step_connect(
+    const auto result = client_.step_connect(
         error, sizeof(error), &operation);
 
-    if (result == StorageSmbOperationResult::Waiting) {
+    if (result == StorageRemoteResult::Waiting) {
         return ExportStep::Working;
     }
-    if (result == StorageSmbOperationResult::Error) {
+    if (result == StorageRemoteResult::Error) {
         fail_locked(error[0] ? error : "connect_failed");
         return ExportStep::Idle;
     }
@@ -2193,24 +2148,23 @@ ExportStep StorageSyncEngine::test_connection(ExportConnectionTest &test) {
     auto &error = test.result.error;
     if (!error[0] && !test.started_ms) {
         test.started_ms = nonzero_millis(millis());
-        const auto &draft = test.config.smb;
-        if (!smb_.configure(draft.endpoint, draft.user, draft.password, error, sizeof(error))) {
+        if (!client_.prepare(&test.config, error, sizeof(error))) {
             return ExportStep::Idle;
         }
     }
 
-    if (!error[0] && millis() - test.started_ms >= SMB_OPERATION_TIMEOUT_MS) {
+    if (!error[0] && millis() - test.started_ms >= REMOTE_OPERATION_TIMEOUT_MS) {
         copy_cstr(error, sizeof(error), "operation_timeout");
     }
     if (!error[0]) {
-        const auto result = smb_.step_test_write(error, sizeof(error));
-        if (result == StorageSmbOperationResult::Waiting) return ExportStep::Working;
-        if (result == StorageSmbOperationResult::Error && !error[0]) {
+        const auto result = client_.step_test_write(error, sizeof(error));
+        if (result == StorageRemoteResult::Waiting) return ExportStep::Working;
+        if (result == StorageRemoteResult::Error && !error[0]) {
             copy_cstr(error, sizeof(error), "connection_failed");
         }
     }
 
-    smb_.abort_connection();
+    client_.abort_connection();
     return ExportStep::Idle;
 }
 
@@ -2237,10 +2191,10 @@ ExportStep StorageSyncEngine::step() {
     local_result.operation_generation = operation_generation;
 
     if (!lock_ || xSemaphoreTake(lock_, portMAX_DELAY) != pdTRUE) {
-        smb_.abort_connection();
+        client_.abort_connection();
         Log::logf(CAT_EXPORT,
                   LOG_ERROR,
-                  "[SMB] state publish lock unavailable phase=%s\n",
+                  "[%s] state publish lock unavailable phase=%s\n", client_.tag,
                   work_phase_name(phase));
         return ExportStep::Idle;
     }

@@ -19,7 +19,7 @@
 #include "storage_file_client.h"
 #include "storage_path.h"
 #include "storage_path_port.h"
-#include "storage_smb_client.h"
+#include "storage_remote_client.h"
 #include "storage_stream_reader.h"
 
 namespace aircannect {
@@ -106,8 +106,10 @@ struct StorageSyncRuntimeStatus {
 
 class StorageSyncEngine {
 public:
+    explicit StorageSyncEngine(StorageRemoteClient &client) : client_(client) {}
+
     // lifecycle
-    void begin(const SmbExportConfig &config,
+    void begin(const ExportEndpointConfig &config,
                StorageScanPort &scan_port,
                StorageReadPort &read_port,
                StorageStreamPort &stream_port,
@@ -120,7 +122,7 @@ public:
     bool release_media();
 
     // configuration/gates
-    void configure(const SmbExportConfig &config);
+    void configure(const ExportEndpointConfig &config);
     void set_network_available(bool available);
     void set_runtime_blocked(bool blocked);
     void defer_idle_work_until(uint32_t until_ms);
@@ -180,8 +182,8 @@ private:
 
     struct CurrentFile {
         char path[AC_STORAGE_PATH_MAX] = {};
-        char remote_path[AC_STORAGE_SMB_REMOTE_PATH_MAX] = {};
-        char remote_dir[AC_STORAGE_SMB_REMOTE_PATH_MAX] = {};
+        char remote_path[AC_STORAGE_REMOTE_PATH_MAX] = {};
+        char remote_dir[AC_STORAGE_REMOTE_PATH_MAX] = {};
         char state_path[AC_STORAGE_SYNC_STATE_PATH_MAX] = {};
         uint64_t size = 0;
         uint64_t mtime = 0;
@@ -202,10 +204,8 @@ private:
     // locking/config
     bool lock(uint32_t timeout_ms = 20) const;
     void unlock() const;
-    void apply_config_locked(const SmbExportConfig &config);
+    void apply_config_locked();
     void apply_pending_config_locked();
-    bool config_matches_locked(const SmbExportConfig &config) const;
-    static bool snapshot_configured(const SmbExportConfig &config);
     static const char *work_phase_name(WorkPhase phase);
     static const char *run_kind_reason(RunKind kind);
     static bool run_kind_is_verify(RunKind kind);
@@ -230,7 +230,7 @@ private:
         WorkPhase phase,
         const LocalIoResult &result);
 
-    // SMB connection and transfer phases
+    // remote connection and transfer phases
     ExportStep step_ensure_base_dir_locked(char *error_out,
                                            size_t error_out_size);
     ExportStep step_resolve_remote_file_locked(char *error_out,
@@ -249,10 +249,6 @@ private:
     ExportStep step_write_done_marker_locked();
 
     // endpoint/state metadata
-    bool build_endpoint_state_dir_locked(const SmbExportConfig &config,
-                                         char *out,
-                                         size_t out_size,
-                                         uint32_t *hash_out = nullptr) const;
     bool begin_run_locked();
     ExportStep step_load_metadata_locked();
     void finish_metadata_load_locked();
@@ -303,16 +299,15 @@ private:
 
     // synchronization/status
     mutable SemaphoreHandle_t lock_ = nullptr;
-    SmbExportConfig config_;
-    SmbExportConfig pending_config_;
+    StorageRemoteClient &client_;
+    StorageRemoteTarget target_;
     bool pending_config_valid_ = false;
     StorageSyncStatus status_;
     uint32_t confirmed_days_ = 0;
     uint32_t next_config_generation_ = 1;
     WorkPhase phase_ = WorkPhase::Idle;
     WorkPhase day_load_resume_phase_ = WorkPhase::NextFile;
-    StorageSmbClient smb_;
-    bool smb_configured_ = false;
+    bool client_prepared_ = false;
     std::atomic<bool> network_available_{false};
     std::atomic<bool> runtime_blocked_{false};
     std::atomic<bool> abort_requested_{false};
@@ -350,7 +345,7 @@ private:
     uint8_t *upload_buffer_ = nullptr;
     size_t upload_buffer_size_ = 0;
     size_t upload_chunk_size_ = 0;
-    char ensured_remote_dir_[AC_STORAGE_SMB_REMOTE_PATH_MAX] = {};
+    char ensured_remote_dir_[AC_STORAGE_REMOTE_PATH_MAX] = {};
     char state_dir_[AC_STORAGE_SYNC_STATE_PATH_MAX] = {};
     char pending_state_path_[AC_STORAGE_SYNC_STATE_PATH_MAX] = {};
     char pending_done_day_[9] = {};
@@ -364,7 +359,6 @@ private:
     bool metadata_save_pending_ = false;
 
     // generations/retries
-    uint32_t endpoint_hash_ = 0;
     uint32_t next_storage_generation_ = 1;
     std::atomic<uint32_t> retry_due_ms_{0};
     uint8_t retry_attempt_ = 0;

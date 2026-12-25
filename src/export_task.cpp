@@ -14,12 +14,14 @@
 #include "memory_manager.h"
 #include "runtime_clock.h"
 #include "storage_export_plan.h"
+#include "storage_smb_client.h"
 #include "string_util.h"
 
 namespace aircannect {
 
 struct ExportTask::Runtime {
-    StorageSyncEngine smb;
+    StorageSmbClient smb_client;
+    StorageSyncEngine smb{smb_client};
     SleepHqSyncEngine sleephq;
     ExportBackend installed_backends[2] = {
         make_export_backend(smb), make_export_backend(sleephq),
@@ -58,7 +60,7 @@ bool ExportTask::begin(const ExportEndpointConfig &config,
     runtime_ = new (memory) Runtime();
     runtime_->inputs.config = config;
     runtime_->sleephq.set_oximetry_sources(originals, saved_sensor);
-    runtime_->smb.begin(config.smb, scan_port, read_port, stream_port,
+    runtime_->smb.begin(config, scan_port, read_port, stream_port,
                         write_port, path_port);
     runtime_->sleephq.begin(config.sleephq, scan_port, read_port, stream_port,
                             write_port, path_port);
@@ -304,7 +306,7 @@ void ExportTask::update_network_ready(const NetworkSnapshot &network,
 void ExportTask::apply_inputs(const PublishedInputs &inputs,
                               uint32_t now_ms) {
     if (inputs.config_generation != applied_config_generation_) {
-        runtime_->smb.configure(inputs.config.smb);
+        runtime_->smb.configure(inputs.config);
         runtime_->sleephq.configure(inputs.config.sleephq);
         applied_config_generation_ = inputs.config_generation;
     }
