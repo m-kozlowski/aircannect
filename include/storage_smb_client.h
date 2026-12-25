@@ -1,6 +1,5 @@
 #pragma once
 
-#include <atomic>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -15,7 +14,6 @@ namespace aircannect {
 
 struct StorageSmbPendingOperation;
 
-static constexpr size_t AC_STORAGE_SMB_ENDPOINT_HOST_MAX = 96;
 static constexpr size_t AC_STORAGE_SMB_SHARE_MAX = 64;
 static constexpr size_t AC_STORAGE_SMB_BASE_PATH_MAX = 128;
 
@@ -72,15 +70,6 @@ public:
     void abort_connection() override;
 
 private:
-    friend struct StorageSmbDnsCallback;
-
-    enum class HostResolutionState : uint8_t {
-        Idle,
-        Pending,
-        Ready,
-        Error,
-    };
-
     enum class OperationKind : uint8_t {
         None,
         Connect,
@@ -103,8 +92,6 @@ private:
     bool parse_endpoint(const char *endpoint,
                         char *error_out,
                         size_t error_out_size);
-    void publish_host_resolution(const void *address, int error);
-    void reset_host_resolution();
     bool begin_operation(OperationKind kind,
                          char *error_out,
                          size_t error_out_size);
@@ -139,19 +126,14 @@ private:
 
     SmbExportConfig config_;
 
-    char server_[AC_STORAGE_SMB_ENDPOINT_HOST_MAX] = {};
+    char server_[AC_STORAGE_REMOTE_HOST_MAX] = {};
     char share_[AC_STORAGE_SMB_SHARE_MAX] = {};
     char base_path_[AC_STORAGE_SMB_BASE_PATH_MAX] = {};
     char user_[AC_SMB_EXPORT_USER_MAX] = {};
     char password_[AC_SMB_EXPORT_PASSWORD_MAX] = {};
 
-    std::atomic<uint8_t> host_resolution_state_{
-        static_cast<uint8_t>(HostResolutionState::Idle)};
-    char resolving_server_[AC_STORAGE_SMB_ENDPOINT_HOST_MAX] = {};
-    char resolved_address_[AC_STORAGE_SMB_ENDPOINT_HOST_MAX] = {};
-    char resolved_server_[AC_STORAGE_SMB_ENDPOINT_HOST_MAX] = {};
-    uint32_t host_resolution_started_ms_ = 0;
-    int host_resolution_error_ = 0;
+    StorageRemoteHost resolver_;
+    char resolved_server_[AC_STORAGE_REMOTE_HOST_MAX] = {};
 
     smb2_context *ctx_ = nullptr;
     struct smb2fh *writer_ = nullptr;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -9,7 +10,9 @@ namespace aircannect {
 
 struct ExportEndpointConfig;
 
+inline constexpr size_t AC_STORAGE_REMOTE_HOST_MAX = 96;
 inline constexpr size_t AC_STORAGE_REMOTE_PATH_MAX = 256;
+inline constexpr uint32_t AC_STORAGE_REMOTE_TIMEOUT_MS = 15000;
 
 struct StorageRemoteTarget {
     const char *endpoint = "";  // Owned by the client until the next config change.
@@ -27,6 +30,28 @@ struct StorageRemoteStat {
 };
 
 enum class StorageRemoteResult : uint8_t { Waiting, Ready, Error };
+
+// lwIP may finish DNS after a transfer is cancelled. Keep this object on
+// the long-lived client, outside the per-connection state.
+class StorageRemoteHost {
+public:
+    void reset();
+    StorageRemoteResult step(const char *tag, const char *host, char *error, size_t size);
+    const char *address() const { return address_; }
+
+private:
+    enum class State : uint8_t { Idle, Pending, Ready, Error };
+
+    void complete(const void *address, int error);
+
+    std::atomic<State> state_{State::Idle};
+    char host_[AC_STORAGE_REMOTE_HOST_MAX] = {};
+    char address_[AC_STORAGE_REMOTE_HOST_MAX] = {};
+    uint32_t started_ms_ = 0;
+    int error_ = 0;
+};
+
+bool storage_remote_path(const char *base, const char *absolute, char *out, size_t size);
 
 // ExportTask owns one client per destination. A waiting operation keeps its
 // input buffers until the next step completes it or abort_connection returns.

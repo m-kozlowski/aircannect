@@ -36,9 +36,9 @@ jobs:
           key: >-
             ${{ runner.os }}-pio-${{ hashFiles('requirements-ci.txt') }}-deps-${{
             hashFiles('platformio.ini', 'platformio-*.ini',
-            'python/tools/generate_libsmb2.py', '.gitmodules',
-            'patches/libsmb2/**',
-            'third_party/libsmb2-pio/**') }}
+            'python/tools/generate_file_clients.py', '.gitmodules',
+            'patches/libsmb2/**', 'patches/libnfs/**',
+            'third_party/libsmb2-pio/**', 'third_party/libnfs-pio/**') }}
           restore-keys: |
             ${{ runner.os }}-pio-${{ hashFiles('requirements-ci.txt') }}-deps-
 
@@ -50,11 +50,11 @@ jobs:
           key: >-
             ${{ runner.os }}-pio-${{ hashFiles('requirements-ci.txt') }}-build-${{
             hashFiles('platformio.ini', 'platformio-*.ini',
-            'python/tools/generate_libsmb2.py', '.gitmodules',
-            'patches/libsmb2/**',
-            'third_party/libsmb2-pio/**') }}-${{ github.sha }}
+            'python/tools/generate_file_clients.py', '.gitmodules',
+            'patches/libsmb2/**', 'patches/libnfs/**',
+            'third_party/libsmb2-pio/**', 'third_party/libnfs-pio/**') }}-${{ github.sha }}
           restore-keys: |
-            ${{ runner.os }}-pio-${{ hashFiles('requirements-ci.txt') }}-build-${{ hashFiles('platformio.ini', 'platformio-*.ini', 'python/tools/generate_libsmb2.py', '.gitmodules', 'patches/libsmb2/**', 'third_party/libsmb2-pio/**') }}-
+            ${{ runner.os }}-pio-${{ hashFiles('requirements-ci.txt') }}-build-${{ hashFiles('platformio.ini', 'platformio-*.ini', 'python/tools/generate_file_clients.py', '.gitmodules', 'patches/libsmb2/**', 'patches/libnfs/**', 'third_party/libsmb2-pio/**', 'third_party/libnfs-pio/**') }}-
             ${{ runner.os }}-pio-${{ hashFiles('requirements-ci.txt') }}-build-
 
       - name: Create build environment

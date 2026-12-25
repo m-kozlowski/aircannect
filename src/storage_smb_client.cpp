@@ -13,10 +13,6 @@
 #include <netinet/tcp.h>
 #include <new>
 
-#include <lwip/dns.h>
-#include <lwip/ip_addr.h>
-#include <lwip/tcpip.h>
-
 #include "crc32.h"
 #include "debug_log.h"
 #include "log_field.h"
@@ -46,29 +42,6 @@ struct StorageSmbPendingOperation {
 };
 
 namespace {
-
-static constexpr int SMB_COMMAND_TIMEOUT_SECONDS = 15;
-static constexpr uint32_t SMB_EVENT_LOOP_TIMEOUT_MS =
-    SMB_COMMAND_TIMEOUT_SECONDS * 1000UL;
-
-class LwipCoreGuard {
-public:
-#ifdef CONFIG_LWIP_TCPIP_CORE_LOCKING
-    LwipCoreGuard()
-        : locked_(!sys_thread_tcpip(LWIP_CORE_LOCK_QUERY_HOLDER)) {
-        if (locked_) LOCK_TCPIP_CORE();
-    }
-
-    ~LwipCoreGuard() {
-        if (locked_) UNLOCK_TCPIP_CORE();
-    }
-
-private:
-    bool locked_ = false;
-#else
-    LwipCoreGuard() = default;
-#endif
-};
 
 void smb_generic_cb(struct smb2_context *,
                     int status,
@@ -181,18 +154,6 @@ bool append_path_segment(char *path,
 }
 
 }  // namespace
-
-struct StorageSmbDnsCallback {
-    static void complete(const char *,
-                         const ip_addr_t *address,
-                         void *context) {
-        StorageSmbClient *client =
-            static_cast<StorageSmbClient *>(context);
-        if (!client) return;
-        client->publish_host_resolution(address,
-                                        address ? ERR_OK : ERR_TIMEOUT);
-    }
-};
 
 StorageSmbClient::~StorageSmbClient() {
     abort_connection();
@@ -349,162 +310,33 @@ bool StorageSmbClient::prepare(const ExportEndpointConfig *draft,
     copy_cstr(user_, sizeof(user_), settings.user);
     copy_cstr(password_, sizeof(password_), settings.password);
 
-    const HostResolutionState state = static_cast<HostResolutionState>(
-        host_resolution_state_.load(std::memory_order_acquire));
-    if (state != HostResolutionState::Pending) reset_host_resolution();
-
+    resolved_server_[0] = '\0';
+    resolver_.reset();
     set_error(error_out, error_out_size, "");
     return true;
 }
 
-void StorageSmbClient::publish_host_resolution(const void *address,
-                                               int error) {
-    const ip_addr_t *ip = static_cast<const ip_addr_t *>(address);
-    char raw_address[IPADDR_STRLEN_MAX] = {};
-    if (!ip || !ipaddr_ntoa_r(ip, raw_address, sizeof(raw_address))) {
-        resolved_address_[0] = '\0';
-        host_resolution_error_ = error ? error : ERR_VAL;
-        host_resolution_state_.store(
-            static_cast<uint8_t>(HostResolutionState::Error),
-            std::memory_order_release);
-        return;
-    }
-
-    if (IP_IS_V6(ip)) {
-        const int written = snprintf(resolved_address_,
-                                     sizeof(resolved_address_),
-                                     "[%s]",
-                                     raw_address);
-        if (written <= 0 ||
-            static_cast<size_t>(written) >= sizeof(resolved_address_)) {
-            resolved_address_[0] = '\0';
-            host_resolution_error_ = ERR_BUF;
-            host_resolution_state_.store(
-                static_cast<uint8_t>(HostResolutionState::Error),
-                std::memory_order_release);
-            return;
-        }
-    } else {
-        copy_cstr(resolved_address_, sizeof(resolved_address_), raw_address);
-    }
-
-    host_resolution_error_ = ERR_OK;
-    host_resolution_state_.store(
-        static_cast<uint8_t>(HostResolutionState::Ready),
-        std::memory_order_release);
-}
-
-void StorageSmbClient::reset_host_resolution() {
-    resolving_server_[0] = '\0';
-    resolved_address_[0] = '\0';
-    resolved_server_[0] = '\0';
-    host_resolution_started_ms_ = 0;
-    host_resolution_error_ = ERR_OK;
-    host_resolution_state_.store(
-        static_cast<uint8_t>(HostResolutionState::Idle),
-        std::memory_order_release);
-}
-
-StorageRemoteResult StorageSmbClient::resolve_host(
-    char *error_out,
-    size_t error_out_size) {
-    if (!server_[0]) {
-        set_error(error_out, error_out_size, "not_configured");
-        return StorageRemoteResult::Error;
-    }
-
-    HostResolutionState state = static_cast<HostResolutionState>(
-        host_resolution_state_.load(std::memory_order_acquire));
-    if (state == HostResolutionState::Pending) {
-        return StorageRemoteResult::Waiting;
-    }
-
-    if (state != HostResolutionState::Idle &&
-        strcmp(resolving_server_, server_) != 0) {
-        reset_host_resolution();
-        state = HostResolutionState::Idle;
-    }
-
-    if (state == HostResolutionState::Error) {
-        char error[AC_STORAGE_ERROR_MAX] = {};
-        snprintf(error,
-                 sizeof(error),
-                 "dns_lookup_failed:%d",
-                 host_resolution_error_);
-        set_error(error_out, error_out_size, error);
-        return StorageRemoteResult::Error;
-    }
-
-    if (state == HostResolutionState::Ready) {
-        char host[AC_STORAGE_SMB_ENDPOINT_HOST_MAX] = {};
-        const char *port_suffix = "";
-        if (!split_server_authority(server_,
-                                    host,
-                                    sizeof(host),
-                                    &port_suffix)) {
-            set_error(error_out, error_out_size, "bad_smb_host");
-            return StorageRemoteResult::Error;
-        }
-
-        const int written = snprintf(resolved_server_,
-                                     sizeof(resolved_server_),
-                                     "%s%s",
-                                     resolved_address_,
-                                     port_suffix);
-        if (written <= 0 ||
-            static_cast<size_t>(written) >= sizeof(resolved_server_)) {
-            set_error(error_out, error_out_size, "resolved_host_too_long");
-            return StorageRemoteResult::Error;
-        }
-
-        Log::logf(CAT_EXPORT,
-                  LOG_INFO,
-                  "[SMB] resolved host=%s address=%s ms=%lu\n",
-                  host,
-                  resolved_address_,
-                  static_cast<unsigned long>(
-                      millis() - host_resolution_started_ms_));
-        set_error(error_out, error_out_size, "");
-        return StorageRemoteResult::Ready;
-    }
-
-    char host[AC_STORAGE_SMB_ENDPOINT_HOST_MAX] = {};
+StorageRemoteResult StorageSmbClient::resolve_host(char *error, size_t size) {
+    char host[AC_STORAGE_REMOTE_HOST_MAX] = {};
     const char *port_suffix = "";
-    if (!split_server_authority(server_,
-                                host,
-                                sizeof(host),
-                                &port_suffix)) {
-        set_error(error_out, error_out_size, "bad_smb_host");
+    if (!split_server_authority(server_, host, sizeof(host), &port_suffix)) {
+        set_error(error, size, "bad_smb_host");
         return StorageRemoteResult::Error;
     }
 
-    copy_cstr(resolving_server_, sizeof(resolving_server_), server_);
-    host_resolution_started_ms_ = millis();
-    host_resolution_state_.store(
-        static_cast<uint8_t>(HostResolutionState::Pending),
-        std::memory_order_release);
-    Log::logf(CAT_EXPORT, LOG_INFO, "[SMB] resolving host=%s\n", host);
+    const auto result = resolver_.step(tag, host, error, size);
+    if (result != StorageRemoteResult::Ready) return result;
 
-    ip_addr_t address = {};
-    err_t rc = ERR_OK;
-    {
-        LwipCoreGuard guard;
-        rc = dns_gethostbyname_addrtype(
-            host,
-            &address,
-            StorageSmbDnsCallback::complete,
-            this,
-            LWIP_DNS_ADDRTYPE_IPV4_IPV6);
+    const char *address = resolver_.address();
+    const int written = snprintf(resolved_server_, sizeof(resolved_server_),
+                                 strchr(address, ':') ? "[%s]%s" : "%s%s",
+                                 address, port_suffix);
+
+    if (written <= 0 || static_cast<size_t>(written) >= sizeof(resolved_server_)) {
+        set_error(error, size, "resolved_host_too_long");
+        return StorageRemoteResult::Error;
     }
-
-    if (rc == ERR_OK) {
-        publish_host_resolution(&address, ERR_OK);
-        return resolve_host(error_out, error_out_size);
-    }
-    if (rc == ERR_INPROGRESS) return StorageRemoteResult::Waiting;
-
-    publish_host_resolution(nullptr, rc);
-    return resolve_host(error_out, error_out_size);
+    return StorageRemoteResult::Ready;
 }
 
 bool StorageSmbClient::configure_socket_options(
@@ -591,7 +423,7 @@ StorageRemoteResult StorageSmbClient::poll_operation(
         }
     }
     if (static_cast<uint32_t>(now_ms - operation_->started_ms) >=
-        SMB_EVENT_LOOP_TIMEOUT_MS) {
+        AC_STORAGE_REMOTE_TIMEOUT_MS) {
         set_error(error_out, error_out_size, "operation_timeout");
         abort_connection();
         return StorageRemoteResult::Error;
@@ -668,7 +500,7 @@ StorageRemoteResult StorageSmbClient::step_connect(
             return StorageRemoteResult::Error;
         }
 
-        smb2_set_timeout(ctx_, SMB_COMMAND_TIMEOUT_SECONDS);
+        smb2_set_timeout(ctx_, AC_STORAGE_REMOTE_TIMEOUT_MS / 1000);
         smb2_set_security_mode(ctx_, SMB2_NEGOTIATE_SIGNING_ENABLED);
         if (user_[0]) {
             smb2_set_user(ctx_, user_);
@@ -771,19 +603,7 @@ StorageRemoteResult StorageSmbClient::step_disconnect(
 bool StorageSmbClient::make_remote_path(const char *absolute_path,
                                         char *out,
                                         size_t out_size) const {
-    if (!absolute_path || absolute_path[0] != '/' || !out || out_size == 0) {
-        return false;
-    }
-    const char *rel = absolute_path[1] ? absolute_path + 1 : "";
-    int written = 0;
-    if (base_path_[0] && rel[0]) {
-        written = snprintf(out, out_size, "%s/%s", base_path_, rel);
-    } else if (base_path_[0]) {
-        written = snprintf(out, out_size, "%s", base_path_);
-    } else {
-        written = snprintf(out, out_size, "%s", rel);
-    }
-    return written >= 0 && static_cast<size_t>(written) < out_size;
+    return storage_remote_path(base_path_, absolute_path, out, out_size);
 }
 
 StorageRemoteResult StorageSmbClient::step_stat(

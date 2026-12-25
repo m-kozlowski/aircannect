@@ -50,9 +50,16 @@ bool SmbExportConfig::operator==(const SmbExportConfig &other) const {
            strcmp(password, other.password) == 0;
 }
 
+bool NfsExportConfig::operator==(const NfsExportConfig &other) const {
+    return enabled == other.enabled && uid == other.uid && gid == other.gid &&
+           strcmp(host, other.host) == 0 &&
+           strcmp(export_path, other.export_path) == 0 &&
+           strcmp(directory, other.directory) == 0;
+}
+
 bool export_endpoint_config_equal(const ExportEndpointConfig &left,
                                   const ExportEndpointConfig &right) {
-    return left.smb == right.smb &&
+    return left.smb == right.smb && left.nfs == right.nfs &&
            strcmp(left.sleephq.client_id, right.sleephq.client_id) == 0 &&
            strcmp(left.sleephq.client_secret,
                   right.sleephq.client_secret) == 0 &&

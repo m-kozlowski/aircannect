@@ -21,6 +21,17 @@ struct SmbExportConfig {
     bool operator==(const SmbExportConfig &other) const;
 };
 
+struct NfsExportConfig {
+    bool enabled = false;
+    char host[96] = {};
+    char export_path[161] = {};
+    char directory[128] = {};
+    uint32_t uid = 65534;
+    uint32_t gid = 65534;
+
+    bool operator==(const NfsExportConfig &other) const;
+};
+
 struct SleepHqExportConfig {
     char client_id[AC_SLEEPHQ_SECRET_MAX] = {};
     char client_secret[AC_SLEEPHQ_SECRET_MAX] = {};
@@ -34,6 +45,7 @@ struct SleepHqExportConfig {
 struct ExportEndpointConfig {
     SmbExportConfig smb;
     SleepHqExportConfig sleephq;
+    NfsExportConfig nfs;
 };
 
 struct ExportConnectionResult {

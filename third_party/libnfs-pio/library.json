@@ -1,0 +1,22 @@
+{
+  "name": "libnfs",
+  "version": "6.0.2",
+  "description": "Asynchronous NFSv3 RPC client for ESP32",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sahlberg/libnfs.git"
+  },
+  "license": "LGPL-2.1-or-later AND BSD-2-Clause",
+  "frameworks": "arduino",
+  "platforms": "espressif32",
+  "build": {
+    "srcFilter": [
+      "+<lib/init.c>", "+<lib/libnfs.c>", "+<lib/libnfs-zdr.c>",
+      "+<lib/socket.c>", "+<lib/pdu.c>",
+      "+<mount/*.c>", "+<portmap/*.c>",
+      "+<nfs/nfs.c>", "+<nfs/libnfs-raw-nfs.c>"
+    ],
+    "includeDir": "include",
+    "extraScript": "library_build.py"
+  }
+}
