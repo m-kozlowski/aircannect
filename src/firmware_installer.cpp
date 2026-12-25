@@ -9,9 +9,10 @@
 #include <esp_err.h>
 #include <esp_freertos_hooks.h>
 #include <miniz.h>
+#include <nvs.h>
 
 #include "debug_log.h"
-#include "coredump_partition_update.h"
+#include "flash_partition_update.h"
 #include "large_object.h"
 #include "memory_manager.h"
 
@@ -23,6 +24,41 @@ static constexpr size_t kEraseChunkBytes = 64 * 1024;
 static constexpr uint32_t kPreparedTtlMs = 60000;
 // Allow AsyncTCP's 5 s ACK timeout to close the upload before the fallback reboot.
 static constexpr uint32_t kHttpResponseRebootTimeoutMs = 10000;
+
+constexpr const char *FlashNamespace = "ac_flash";
+constexpr const char *ExpansionFailed = "expand_failed";
+
+bool expansion_allowed_on_boot() {
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(FlashNamespace, NVS_READONLY, &handle);
+    uint8_t failed = 0;
+    if (err == ESP_OK) {
+        err = nvs_get_u8(handle, ExpansionFailed, &failed);
+        nvs_close(handle);
+    }
+
+    if (err == ESP_ERR_NVS_NOT_FOUND) return true;
+    if (err == ESP_OK && !failed) return true;
+    Log::logf(CAT_GENERAL, LOG_WARN,
+              "[FLASH] automatic expansion disabled; check flash status (%s)\n",
+              failed ? "previous failure" : esp_err_to_name(err));
+    return false;
+}
+
+void record_expansion_failure(bool failed) {
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(FlashNamespace, NVS_READWRITE, &handle);
+    if (err == ESP_OK) {
+        err = nvs_set_u8(handle, ExpansionFailed, failed);
+        if (err == ESP_OK) err = nvs_commit(handle);
+        nvs_close(handle);
+    }
+
+    if (err != ESP_OK) {
+        Log::logf(CAT_GENERAL, LOG_ERROR, "[FLASH] saving expansion state failed: %s\n",
+                  esp_err_to_name(err));
+    }
+}
 
 std::atomic<uint32_t> idle0_generation{0};
 
@@ -68,7 +104,7 @@ const char *firmware_install_source_name(FirmwareInstallSource source) {
     }
 }
 
-void FirmwareInstaller::begin(uint32_t boot_id) {
+void FirmwareInstaller::begin(uint32_t boot_id, bool migrate_xiao) {
     if (!mutex_) mutex_ = xSemaphoreCreateRecursiveMutex();
 
     status_.boot_id = boot_id;
@@ -76,10 +112,20 @@ void FirmwareInstaller::begin(uint32_t boot_id) {
     const auto *running = esp_ota_get_running_partition();
     if (running) status_.running_partition = running->label;
     esp_ota_mark_app_valid_cancel_rollback();
+
+    // Only a candidate. Validate the actual chip, bootloader and entire
+    // partition table after the normal OTA preparation has completed.
+    status_.expansion_pending = migrate_xiao && running && running->size == 0x3f0000 &&
+                                expansion_allowed_on_boot();
 }
 
-void FirmwareInstaller::poll(bool reboot_allowed, bool therapy_active) {
+void FirmwareInstaller::poll(bool reboot_allowed, bool therapy_active, bool migration_allowed) {
     if (!lock()) return;
+
+    if (status_.expansion_pending && migration_allowed && !therapy_active &&
+        !source_blocked_locked()) {
+        queue_partition_locked(PartitionOperation::Expand16MiB, true);
+    }
 
     const uint32_t now = millis();
     if (status_.source == FirmwareInstallSource::PartitionTable) {
@@ -90,7 +136,7 @@ void FirmwareInstaller::poll(bool reboot_allowed, bool therapy_active) {
                        kPreparedTtlMs) {
             abort("partition_prepare_timeout");
         } else if (status_.prepared) {
-            install_coredump_partition();
+            poll_partition_update();
         }
     }
 
@@ -154,8 +200,8 @@ void FirmwareInstaller::poll(bool reboot_allowed, bool therapy_active) {
     }
 }
 
-bool FirmwareInstaller::request_coredump_partition(bool &already_exists,
-                                                   bool inspect_only) {
+bool FirmwareInstaller::request_partition(PartitionOperation operation,
+                                          bool &already_exists) {
     already_exists = false;
     if (!lock()) return false;
 
@@ -165,12 +211,9 @@ bool FirmwareInstaller::request_coredump_partition(bool &already_exists,
         return false;
     }
 
-    clear_install_state_locked();
-    status_.upload_id = 0;
-    status_.last_error = "";
     // This uses the SDK's already-loaded table; direct flash reads wait for
     // preparation too, since they also disable cache and enter IPC.
-    already_exists = !inspect_only && esp_partition_find_first(
+    already_exists = operation == PartitionOperation::CreateCoredump && esp_partition_find_first(
         ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_COREDUMP,
         nullptr) != nullptr;
     if (already_exists) {
@@ -178,54 +221,75 @@ bool FirmwareInstaller::request_coredump_partition(bool &already_exists,
         return true;
     }
 
-    status_.source = FirmwareInstallSource::PartitionTable;
+    // Only a new console request supersedes an uncollected console result.
     partition_result_ = {};
     partition_result_ready_ = false;
-    partition_inspect_only_ = inspect_only;
-    status_.prepare_pending = true;
-    status_.partition = "partition_table";
-    prepare_started_ms_ = millis();
-    Log::logf(CAT_GENERAL, LOG_WARN, "[CRASH] partition %s queued\n",
-              inspect_only ? "inspection" : "create; keep power connected");
+    queue_partition_locked(operation, false);
     unlock();
     return true;
 }
 
-void FirmwareInstaller::install_coredump_partition() {
-    status_.prepared = false;
-    partition_update_ = LargeObject::create<CoredumpPartitionUpdate>();
-    const bool inspected = partition_update_ &&
-        partition_update_->prepare();
-    if (partition_inspect_only_) {
-        const char *error = partition_update_ ? partition_update_->error()
-                                             : "no_memory";
-        finish_partition_operation(inspected ? nullptr : error);
-        clear_install_state_locked();
-        if (!inspected) set_error_locked(error);
-        Log::logf(CAT_GENERAL, LOG_INFO,
-                  "[CRASH] partition inspection complete eligible=%u error=%s; "
-                  "no changes\n", inspected, inspected ? "--" : error);
-        return;
+void FirmwareInstaller::queue_partition_locked(PartitionOperation operation, bool automatic) {
+    clear_install_state_locked();
+    partition_operation_ = operation;
+    automatic_expansion_ = automatic;
+    status_.upload_id = 0;
+    status_.last_error = "";
+    status_.source = FirmwareInstallSource::PartitionTable;
+    status_.prepare_pending = true;
+
+    const bool expand = operation == PartitionOperation::Expand16MiB;
+    if (expand) status_.expansion_pending = false;
+    status_.partition = expand ? "flash_expansion" : "partition_table";
+    prepare_started_ms_ = millis();
+    Log::logf(CAT_GENERAL, LOG_INFO, "[FLASH] partition %s queued\n",
+              operation == PartitionOperation::Inspect ? "inspection" :
+              operation == PartitionOperation::Expand16MiB ? "expansion" : "create");
+}
+
+void FirmwareInstaller::poll_partition_update() {
+    if (!partition_update_) {
+        const auto operation = partition_operation_;
+        // Give the existing OTA event time to reach the browser before a
+        // bootloader write, which has no long staging phase of its own.
+        if (operation == PartitionOperation::Expand16MiB &&
+            static_cast<uint32_t>(millis() - prepare_started_ms_) < 3000) return;
+
+        partition_update_ = LargeObject::create<FlashPartitionUpdate>();
+        if (!partition_update_ ||
+            !partition_update_->prepare(operation == PartitionOperation::Expand16MiB)) {
+            abort(partition_update_ ? partition_update_->error() : "no_memory");
+            return;
+        }
+
+        if (operation == PartitionOperation::Inspect || !partition_update_->change_required()) {
+            finish_partition_operation(nullptr);
+            clear_install_state_locked();
+            return;
+        }
+
+        write_buffer_ = static_cast<uint8_t *>(Memory::alloc_dma(ESP_PARTITION_TABLE_SIZE));
+        if (!write_buffer_) {
+            abort("no_memory");
+            return;
+        }
     }
-    if (!inspected) {
-        const char *error = partition_update_ ? partition_update_->error()
-                                             : "no_memory";
-        finish_partition_operation(error);
-        clear_install_state_locked();
-        set_error_locked(error);
-        Log::logf(CAT_GENERAL, LOG_ERROR,
-                  "[CRASH] partition create failed error=%s\n", error);
-        return;
-    }
-    if (partition_update_->exists()) {
-        finish_partition_operation(nullptr);
-        clear_install_state_locked();
-        Log::logf(CAT_GENERAL, LOG_INFO,
-                  "[CRASH] partition already exists; no changes\n");
+
+    // Stage at most one sector per poll while normal OTA admission stays held.
+    if (partition_update_->staging()) {
+        if (!partition_update_->stage_sector(write_buffer_)) {
+            abort(partition_update_->error());
+            return;
+        }
+        prepared_at_ms_ = millis();
         return;
     }
 
-    const bool installed = partition_update_->apply();
+    status_.prepared = false;
+    const bool installed = partition_update_->apply(write_buffer_);
+    Memory::free(write_buffer_);
+    write_buffer_ = nullptr;
+
     if (!installed) {
         const char *error = partition_update_->error();
         const bool safe = partition_update_->safe_to_reboot();
@@ -238,25 +302,44 @@ void FirmwareInstaller::install_coredump_partition() {
         }
         set_error_locked(error);
         Log::logf(CAT_GENERAL, LOG_ERROR,
-                  "[CRASH] partition create failed error=%s\n", error);
+                  "[FLASH] partition update failed error=%s\n", error);
         return;
     }
 
+    const bool bootloader = partition_update_->updating_bootloader();
     finish_partition_operation(nullptr, true);
     status_.ready = true;
     status_.progress_percent = 100;
     status_.last_error = "";
-    Log::logf(CAT_GENERAL, LOG_INFO,
-              "[CRASH] partition created; reboot scheduled\n");
+    Log::logf(CAT_GENERAL, LOG_INFO, "[FLASH] %s updated; reboot scheduled\n",
+              bootloader ? "bootloader" : "partition table");
     schedule_reboot(2000);
 }
 
 void FirmwareInstaller::finish_partition_operation(const char *error,
                                                    bool created) {
-    partition_result_.created = created;
+    const bool bootloader = created && partition_update_->updating_bootloader();
+    if (automatic_expansion_) {
+        automatic_expansion_ = false;
+        if (error && !strcmp(error, "therapy_active")) {
+            status_.expansion_pending = true;
+        } else if (error && partition_update_ && strcmp(error, "no_memory") != 0) {
+            record_expansion_failure(true);
+        }
+
+        // No console session will take this result.
+        LargeObject::destroy(partition_update_);
+        partition_update_ = nullptr;
+        return;
+    }
+
+    if (bootloader) record_expansion_failure(false);
+    partition_result_.operation = partition_operation_;
+    partition_result_.created = created && !bootloader;
+    partition_result_.bootloader_updated = bootloader;
     partition_result_.error = error ? error : "";
     partition_result_.inspection.reset(
-        partition_update_, LargeObject::destroy<CoredumpPartitionUpdate>);
+        partition_update_, LargeObject::destroy<FlashPartitionUpdate>);
     partition_update_ = nullptr;
     partition_result_ready_ = true;
 }
@@ -987,6 +1070,12 @@ void FirmwareInstaller::abort(const char *reason, bool log_error) {
     if (!lock()) return;
 
     const FirmwareInstallSource source = status_.source;
+    if (source == FirmwareInstallSource::PartitionTable &&
+        (status_.ready || status_.source_reserved)) {
+        // Neither the committed table nor a failed restore can be cancelled.
+        unlock();
+        return;
+    }
     if (log_error) {
         const uint32_t idle_ms = status_.writing
             ? static_cast<uint32_t>(millis() - write_last_activity_ms_) : 0;
@@ -1050,7 +1139,8 @@ bool FirmwareInstaller::schedule_reboot(uint32_t delay_ms, bool force) {
     }
     if (!lock()) return false;
     // Never accelerate a pending format or reboot an unsafe partition table.
-    if (force && (reboot_preparation_ || status_.source == FirmwareInstallSource::PartitionTable)) {
+    if ((force && reboot_preparation_) ||
+        (status_.source == FirmwareInstallSource::PartitionTable && (force || !status_.ready))) {
         unlock();
         return false;
     }
@@ -1237,7 +1327,6 @@ void FirmwareInstaller::clear_install_state_locked() {
     reset_zlib_decoder();
     Memory::free(write_buffer_);
     write_buffer_ = nullptr;
-    partition_inspect_only_ = false;
     ota_handle_ = 0;
     partition_ = nullptr;
     prepared_image_size_ = 0;

@@ -1077,6 +1077,7 @@
   "ota.resmed_timeout": "Upłynął czas aktualizacji OTA ResMed",
   "ota.resolving": "Sprawdzanie adresu firmware...",
   "ota.boot_confirmed": "Aktualizacja potwierdzona. AirCANnect działa w wersji {version}.",
+  "ota.flash_expansion": "AirCANnect przygotowuje większe partycje aktualizacji. Nie odłączaj zasilania do zakończenia migracji.",
   "ota.previous_image": "AirCANnect uruchomił się z poprzednim oprogramowaniem.",
   "ota.restarting": "Aktualizacja zainstalowana. Ponowne uruchamianie...",
   "ota.restarting_resmed": "Ponowne uruchamianie ResMed",

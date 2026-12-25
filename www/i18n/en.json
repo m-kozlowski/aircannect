@@ -1073,6 +1073,7 @@
   "ota.resmed_timeout": "ResMed OTA timeout",
   "ota.resolving": "Resolving firmware URL...",
   "ota.boot_confirmed": "Update confirmed. AirCANnect is running {version}.",
+  "ota.flash_expansion": "AirCANnect is expanding the firmware partitions. Keep power connected until migration is complete.",
   "ota.previous_image": "AirCANnect restarted with the previous firmware.",
   "ota.restarting": "Update installed. Restarting...",
   "ota.restarting_resmed": "Restarting ResMed",

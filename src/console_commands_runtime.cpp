@@ -1,7 +1,7 @@
 #include "console_commands.h"
 
 #include "crash_diagnostics.h"
-#include "coredump_partition_update.h"
+#include "flash_partition_update.h"
 #include "firmware_installer.h"
 #include "management_console_format.h"
 #include "management_console_utils.h"
@@ -78,11 +78,21 @@ bool CoreDiagnosticsConsoleCommands::execute(
     const String &rest_arg,
     Print &out,
     ConsoleCommandSession &session) {
-    if (command != "crash") return false;
+    if (command != "crash" && command != "flash") return false;
 
     String rest = rest_arg;
     trim_inplace(rest);
     to_lower_inplace(rest);
+
+    const bool expand = command == "flash" && rest == "expand 16mb confirm";
+    if (command == "flash" && !expand) {
+        if (rest != "status" && rest.length()) {
+            out.println("[FLASH] flash status | flash expand 16mb confirm");
+            out.println("[FLASH] Keep power connected. An interrupted flash write may require USB recovery.");
+            return true;
+        }
+        rest = "partition";
+    }
 
     if (!rest.length() || rest == "status" || rest == "summary") {
         CrashDiagnosticsSnapshot snapshot;
@@ -176,19 +186,22 @@ bool CoreDiagnosticsConsoleCommands::execute(
         return true;
     }
 
-    if (rest == "partition" || rest == "partition create") {
+    if (expand || rest == "partition" || rest == "partition create") {
         if (partition_session_id_) {
-            out.println("[CRASH] partition operation busy");
+            out.println("[FLASH] partition operation busy");
             return true;
         }
 
         bool exists = false;
-        const bool inspect = rest == "partition";
-        const bool accepted = installer_.request_coredump_partition(exists, inspect);
+        const auto operation = expand ? PartitionOperation::Expand16MiB :
+            rest == "partition" ? PartitionOperation::Inspect : PartitionOperation::CreateCoredump;
+        const bool accepted = installer_.request_partition(operation, exists);
         if (!accepted) {
-            out.print("[CRASH] partition request rejected error=");
+            out.print("[FLASH] partition request rejected error=");
             out.println(installer_.status().last_error);
-        } else if (inspect) {
+        } else if (expand) {
+            out.println("[FLASH] expansion queued; keep power connected until restart");
+        } else if (operation == PartitionOperation::Inspect) {
             out.println("[CRASH] partition inspection queued; no changes");
         } else if (exists) {
             out.println("[CRASH] partition already exists; no changes");
@@ -198,7 +211,6 @@ bool CoreDiagnosticsConsoleCommands::execute(
         }
         if (accepted && !exists) {
             partition_session_id_ = session.id;
-            partition_inspect_only_ = inspect;
         }
         return true;
     }
@@ -244,12 +256,26 @@ void CoreDiagnosticsConsoleCommands::poll_pending(
     PartitionOperationResult result;
     if (!installer_.take_partition_result(result)) return;
 
+    if (result.operation == PartitionOperation::Expand16MiB) {
+        if (result.error.length()) {
+            out.print("[FLASH] expansion failed error=");
+            out.println(result.error);
+        } else if (result.bootloader_updated) {
+            out.println("[FLASH] bootloader updated; expansion continues after restart");
+        } else {
+            out.println(result.created ? "[FLASH] expanded to 16 MiB; reboot scheduled"
+                                       : "[FLASH] already using 16 MiB; no changes");
+        }
+        cancel_pending(session);
+        return;
+    }
+
     if (result.error.length()) {
-        out.print(partition_inspect_only_
+        out.print(result.operation == PartitionOperation::Inspect
                       ? "[CRASH] partition inspection: not eligible error="
                       : "[CRASH] partition create failed error=");
         out.println(result.error);
-    } else if (partition_inspect_only_) {
+    } else if (result.operation == PartitionOperation::Inspect) {
         out.println("[CRASH] partition inspection complete; no changes");
     } else {
         out.println(result.created
@@ -259,6 +285,10 @@ void CoreDiagnosticsConsoleCommands::poll_pending(
 
     if (result.inspection) {
         const auto &layout = result.inspection->layout();
+        out.printf("[FLASH] physical=%u MiB layout=%u MiB configured=%u MiB\n",
+                   static_cast<unsigned>(layout.physical_size / (1024 * 1024)),
+                   static_cast<unsigned>(layout.layout_size / (1024 * 1024)),
+                   static_cast<unsigned>(layout.flash_size / (1024 * 1024)));
         out.printf("[CRASH] flash=%u MiB table=0x8000 entries=%d\n",
                    static_cast<unsigned>(layout.flash_size / (1024 * 1024)),
                    layout.entry_count);

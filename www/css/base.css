@@ -244,6 +244,11 @@
       align-items: center;
     }
 
+    #otaExpansion {
+      flex-basis: 100%;
+      margin: 0;
+    }
+
     .topbar > div:first-child {
       display: flex;
       flex-wrap: wrap;

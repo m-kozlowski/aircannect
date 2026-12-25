@@ -27,7 +27,7 @@ class As11SettingsManager;
 class CanDriver;
 class ConfigService;
 class CrashDiagnostics;
-class CoredumpPartitionUpdate;
+class FlashPartitionUpdate;
 class EdfRecorderManager;
 class EventBroker;
 class ExportCoordinator;
@@ -139,8 +139,7 @@ private:
     CrashDiagnostics &crash_;
     FirmwareInstaller &installer_;
     uint32_t partition_session_id_ = 0;
-    bool partition_inspect_only_ = false;
-    std::shared_ptr<const CoredumpPartitionUpdate> partition_inspection_;
+    std::shared_ptr<const FlashPartitionUpdate> partition_inspection_;
     int partition_entry_ = 0;
 };
 

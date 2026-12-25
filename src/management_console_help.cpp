@@ -16,6 +16,7 @@ void ManagementConsole::print_help(Print &out, const String &topic_arg) {
         out.println("  stats             CAN, RPC, event, and stream counters");
         out.println("  memory            heap and PSRAM status");
         out.println("  crash             retained panic diagnostics");
+        out.println("  flash             flash layout and OTA slot expansion");
         out.println("  version           AirCANnect firmware version");
         out.println("  restart [force]   restart AirCANnect");
 #if AC_CAN_ENABLED
@@ -255,6 +256,14 @@ void ManagementConsole::print_help(Print &out, const String &topic_arg) {
         out.println("  crash partition           inspect flash layout without changing it");
         out.println("  crash partition create    add missing core dump partition; restarts device");
         out.println("  GET /api/crash/dump       download the retained core dump");
+        return;
+    }
+
+    if (topic == "flash") {
+        out.println("[HELP flash]");
+        out.println("  flash status                inspect the current partition table");
+        out.println("  flash expand 16mb confirm   retry OTA slot expansion (up to two restarts)");
+        out.println("  Keep power connected. An interrupted flash write may require USB recovery.");
         return;
     }
 

@@ -408,7 +408,7 @@ static const char *restart_aircannect(void *, ActionInvocation) {
     return nullptr;
 }
 
-static const char *factory_reset_blocked() {
+static const char *esp_maintenance_blocked() {
     if (session_manager.status().state == SessionState::Active ||
         as11_device_service.state().therapy_state() == As11TherapyState::Running ||
         edf_recorder_manager.status().active) return "therapy_active";
@@ -417,6 +417,28 @@ static const char *factory_reset_blocked() {
     if (resmed_ota_manager.active()) return "resmed_ota_active";
     if (as11_service_manager.exclusive_requested()) return "resmed_service_active";
     return nullptr;
+}
+
+static bool flash_expansion_allowed(uint32_t now_ms, bool rpc_available,
+                                    const ReportTaskControlSnapshot &reports) {
+    // At startup a session is idle even before the first therapy status.
+    const auto &device = as11_device_service.state();
+    if (now_ms < AC_RUNTIME_STARTUP_IDLE_GRACE_MS || !rpc_available ||
+        !device.available() || device.therapy_state() != As11TherapyState::Standby ||
+        device.therapy_command_pending() || rpc_quiesce_coordinator.requested() ||
+        !session_manager.idle_for(now_ms, AC_RUNTIME_STARTUP_IDLE_GRACE_MS) ||
+        esp_maintenance_blocked()) return false;
+
+    if (edf_recorder_manager.finalization_pending() || reports.foreground_active ||
+        reports.background_active || reports.post_therapy_settle_pending ||
+        export_coordinator.post_therapy_pending() || export_coordinator.endpoint_work_claimed() ||
+        update_checker.active() || resmed_firmware_preparer.active() ||
+        as11_settings_manager.write_active() || settings_backup_service.busy()) return false;
+
+    if (!Storage::mounted()) return true;
+    const auto storage = StorageService::workload_snapshot();
+    return storage.valid && !storage.busy && !storage.maintenance_active &&
+           !storage.edf_queued && !storage.open_file_count;
 }
 
 static const char *trigger_export_sync(void *, ActionInvocation) {
@@ -1337,7 +1359,7 @@ void setup() {
         for (;;) delay(1000);
     }
 
-    FactoryReset::begin(firmware_installer, factory_reset_blocked);
+    FactoryReset::begin(firmware_installer, esp_maintenance_blocked);
     Log::bind_file_log_sink(StorageService::file_log_port());
 
     const bool tls_allocator_ready = TlsMemory::begin();
@@ -1728,7 +1750,11 @@ void setup() {
                             as11_device_service);
     time_sync_service.set_history_transfer_activity_callback(
         history_transfer_active, &edf_recorder_manager);
+#if defined(ARDUINO_XIAO_ESP32S3)
+    firmware_installer.begin(boot_id, true);
+#else
     firmware_installer.begin(boot_id);
+#endif
     firmware_url_source.begin();
     update_checker.begin(config_service.data(), export_task, [](const String &url) {
         ConfigTransactionResult result;
@@ -2110,7 +2136,9 @@ void loop() {
                         "runtime_busy",
                         session_manager.idle_for(now_ms, 60 * 1000) &&
                             !export_coordinator.post_therapy_pending());
-    firmware_installer.poll(esp_reboot_allowed, therapy_active);
+    const bool expand = install_status.expansion_pending &&
+                        flash_expansion_allowed(now_ms, as11_rpc_available, report_status);
+    firmware_installer.poll(esp_reboot_allowed, therapy_active, expand);
 
     drain_can_rx();
 

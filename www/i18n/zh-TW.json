@@ -1038,6 +1038,7 @@
   "ota.resmed_timeout": "ResMed OTA 逾時",
   "ota.resolving": "正在解析韌體 URL...",
   "ota.boot_confirmed": "更新已確認。AirCANnect 正在執行 {version}。",
+  "ota.flash_expansion": "AirCANnect 正在擴大韌體更新分割區。移轉完成前請勿中斷電源。",
   "ota.previous_image": "AirCANnect 重新啟動後仍在執行先前的韌體。",
   "ota.restarting": "更新已安裝。正在重新啟動...",
   "ota.restarting_resmed": "正在重新啟動 ResMed",

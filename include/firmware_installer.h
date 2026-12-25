@@ -38,6 +38,7 @@ struct FirmwareInstallStatus {
     bool writing = false;
     bool ready = false;
     bool reboot_pending = false;
+    bool expansion_pending = false;
     size_t bytes = 0;
     size_t total_size = 0;
     size_t wire_bytes = 0;
@@ -49,12 +50,20 @@ struct FirmwareInstallStatus {
     String last_error;
 };
 
-class CoredumpPartitionUpdate;
+class FlashPartitionUpdate;
+
+enum class PartitionOperation : uint8_t {
+    Inspect,
+    CreateCoredump,
+    Expand16MiB,
+};
 
 struct PartitionOperationResult {
+    PartitionOperation operation = PartitionOperation::Inspect;
     bool created = false;
+    bool bootloader_updated = false;
     String error;
-    std::shared_ptr<const CoredumpPartitionUpdate> inspection;
+    std::shared_ptr<const FlashPartitionUpdate> inspection;
 };
 
 class FirmwareInstaller {
@@ -62,12 +71,12 @@ public:
     using RebootPreparation = bool (*)(void *context);
     static constexpr uint32_t WriteIdleTimeoutSeconds = 60;
 
-    void begin(uint32_t boot_id);
-    void poll(bool reboot_allowed = true, bool therapy_active = false);
+    void begin(uint32_t boot_id, bool migrate_xiao = false);
+    void poll(bool reboot_allowed = true, bool therapy_active = false,
+              bool migration_allowed = false);
 
-    // Explicit maintenance of the known AirCANnect flash layout.
-    bool request_coredump_partition(bool &already_exists,
-                                   bool inspect_only = false);
+    // Console requests share the same writer as automatic expansion.
+    bool request_partition(PartitionOperation operation, bool &already_exists);
     bool take_partition_result(PartitionOperationResult &result);
 
     // Source admission
@@ -112,7 +121,8 @@ private:
     bool erase_partition_step();
     bool begin_zlib_decoder();
     void reset_zlib_decoder();
-    void install_coredump_partition();
+    void queue_partition_locked(PartitionOperation operation, bool automatic);
+    void poll_partition_update();
     void finish_partition_operation(const char *error, bool created = false);
     bool write_auto(size_t index, const uint8_t *data, size_t len);
     bool resolve_encoding(const uint8_t header[2]);
@@ -163,8 +173,9 @@ private:
     bool zlib_finished_ = false;
     bool image_magic_checked_ = false;
 
-    CoredumpPartitionUpdate *partition_update_ = nullptr;
-    bool partition_inspect_only_ = false;
+    FlashPartitionUpdate *partition_update_ = nullptr;
+    PartitionOperation partition_operation_ = PartitionOperation::Inspect;
+    bool automatic_expansion_ = false;
     bool partition_result_ready_ = false;
     PartitionOperationResult partition_result_;
 };

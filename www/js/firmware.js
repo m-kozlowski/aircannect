@@ -211,7 +211,10 @@
 
     function renderOta(data) {
       AirCANnect.ui.text("otaVersion", data.version || "--");
-      const active = data.http_prepare_pending || data.http_prepared ||
+      const expanding = data.method === "partition_table" && data.partition === "flash_expansion";
+      document.getElementById("otaExpansion")?.classList.toggle("warn", expanding);
+
+      const active = expanding || data.http_prepare_pending || data.http_prepared ||
         data.http_active || data.http_ready || data.url_active ||
         data.update_check_active || data.reboot_pending ||
         data.method === "http" || data.method === "http_prepare" ||
@@ -257,14 +260,14 @@
 
       const progress = document.getElementById("otaUploadProgress");
       const bar = document.getElementById("otaUploadBar");
-      const transfer = data.http_prepare_pending || data.http_prepared ||
-        data.http_active || data.http_ready || data.url_active;
+      const transfer = !expanding && (data.http_prepare_pending || data.http_prepared ||
+        data.http_active || data.http_ready || data.url_active);
       if (progress && bar) {
         progress.style.display = transfer ? "block" : "none";
         bar.style.width = (transfer ? Math.min(100, data.progress || 0) : 0) + "%";
       }
 
-      if (!transfer && !(data.bytes || data.progress)) {
+      if (expanding || (!transfer && !(data.bytes || data.progress))) {
         AirCANnect.ui.text("otaProgress", "--");
         return;
       }
