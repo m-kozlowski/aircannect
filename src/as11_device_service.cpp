@@ -799,7 +799,11 @@ void As11DeviceService::complete_therapy(
 void As11DeviceService::complete_clock_write(
     const RpcRequestCompletion &completion) {
     clock_write_result_.succeeded = completion_succeeded(completion);
+    clock_write_result_.dispatch_window_expired =
+        completion.cause == RpcCompletionCause::DispatchFailure &&
+        completion.reason == RpcDispatchWindow::ExpiredReason;
     clock_write_result_.rpc_error_code = 0;
+
     const RpcPayloadView payload = rpc_payload_view(completion.payload);
     if (completion.response_error) {
         (void)json_extract_rpc_error_code(

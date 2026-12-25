@@ -438,8 +438,12 @@ void TimeSyncService::poll_resmed_push_result(uint32_t now_ms) {
     }
 
     if (app_config_ && app_config_->resmed_time_sync_enabled) {
-        next_resmed_push_ms_ = now_ms + TIME_SYNC_RESMED_PUSH_INTERVAL_MS;
+        const uint32_t delay_ms = result.dispatch_window_expired
+            ? TIME_SYNC_RETRY_MS
+            : TIME_SYNC_RESMED_PUSH_INTERVAL_MS;
+        next_resmed_push_ms_ = now_ms + delay_ms;
     }
+
     last_status_ = result.rpc_error_code
         ? "esp_to_resmed_rpc_error_" +
               std::to_string(result.rpc_error_code)

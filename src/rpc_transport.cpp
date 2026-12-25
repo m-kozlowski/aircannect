@@ -823,7 +823,7 @@ void RpcTransport::dispatch_next_request() {
         }
         if (static_cast<int32_t>(
                 now - request.dispatch_window.deadline_ms) > 0) {
-            cancel_queued_request(request, "dispatch_window_expired",
+            cancel_queued_request(request, RpcDispatchWindow::ExpiredReason,
                                   RpcCompletionCause::DispatchFailure);
             if (from_retry) {
                 dispatch_retry_ = {};

@@ -16,6 +16,7 @@ enum class As11ResetMode : uint8_t {
 
 struct As11ClockWriteResult {
     bool succeeded = false;
+    bool dispatch_window_expired = false;
     int32_t rpc_error_code = 0;
 };
 

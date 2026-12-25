@@ -23,6 +23,8 @@ enum class RpcSource : uint8_t {
 };
 
 struct RpcDispatchWindow {
+    static constexpr const char *ExpiredReason = "dispatch_window_expired";
+
     bool enabled = false;
     uint32_t not_before_ms = 0;
     uint32_t deadline_ms = 0;
