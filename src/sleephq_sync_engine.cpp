@@ -23,19 +23,6 @@
 namespace aircannect {
 namespace {
 
-// Sum per-file digests so listing order cannot change the night fingerprint.
-uint64_t night_file_digest(const char *path, const char *content_hash) {
-    uint64_t digest = UINT64_C(14695981039346656037);
-    for (const char *field : {path, content_hash}) {
-        const size_t length = strlen(field) + 1;
-        for (size_t i = 0; i < length; ++i) {
-            digest ^= static_cast<unsigned char>(field[i]);
-            digest *= UINT64_C(1099511628211);
-        }
-    }
-    return digest;
-}
-
 static constexpr uint32_t SLEEPHQ_IMPORT_POLL_INTERVAL_MS = 2000;
 static constexpr uint32_t SLEEPHQ_IDLE_RECHECK_MS = 5000;
 // SleepHQ import processing is asynchronous server-side work. Per-day EDF
@@ -1322,9 +1309,7 @@ bool SleepHqSyncEngine::identify_submission_day_locked() {
 }
 
 bool SleepHqSyncEngine::set_submission_key_locked(uint64_t digest, const char *firmware) {
-    const int n = snprintf(submission_key_, sizeof(submission_key_), "%016llx/%s",
-                           static_cast<unsigned long long>(digest), firmware);
-    return n > 0 && size_t(n) < sizeof(submission_key_);
+    return StorageDayReceipt::submission_key(submission_key_, digest, firmware);
 }
 
 bool SleepHqSyncEngine::ensure_submission_key_locked() {
@@ -1339,7 +1324,7 @@ bool SleepHqSyncEngine::ensure_submission_key_locked() {
     for (size_t i = 0; i < staged_count_; ++i) {
         char day[9]{};
         if (oximetry_source_ || storage_export_datalog_day_from_descendant(staged_[i].path, day, sizeof(day)))
-            digest += night_file_digest(staged_[i].path, staged_[i].content_hash);
+            digest += StorageDayReceipt::file_digest(staged_[i].path, staged_[i].content_hash);
     }
 
     return set_submission_key_locked(digest, legacy);
@@ -1347,7 +1332,7 @@ bool SleepHqSyncEngine::ensure_submission_key_locked() {
 
 bool SleepHqSyncEngine::update_file_warning(
     FileWarnings &warnings, const char *path, const char *day) try {
-    const uint64_t digest = night_file_digest(path, "");
+    const uint64_t digest = StorageDayReceipt::file_digest(path, "");
     const auto found = std::find_if(warnings.begin(), warnings.end(),
         [digest](const FileWarning &warning) { return warning.path_digest == digest; });
 
@@ -1770,7 +1755,7 @@ ExportStep SleepHqSyncEngine::step_fingerprint_day_locked() {
             probed_inventory_ = day;
         }
         if (fingerprint_index_ < probed_hashes_.size()) {
-            fingerprint_ += night_file_digest(entry.path, probed_hashes_[fingerprint_index_].data());
+            fingerprint_ += StorageDayReceipt::file_digest(entry.path, probed_hashes_[fingerprint_index_].data());
             ++fingerprint_index_;
             return ExportStep::Working;
         }
@@ -3414,7 +3399,7 @@ ExportStep SleepHqSyncEngine::step_resolve_remote_file_locked() {
     if (oximetry_source_) {
         const auto &day = inventory_session_.datalog_day();
         const char *rejected = day ? day->rejected_file_key(file.path) : nullptr;
-        const uint64_t digest = night_file_digest(file.path, file.content_hash);
+        const uint64_t digest = StorageDayReceipt::file_digest(file.path, file.content_hash);
         if (rejected && !set_submission_key_locked(digest, aircannect_version())) {
             fail_locked("submission_key_invalid");
             return ExportStep::Idle;
@@ -3709,7 +3694,7 @@ void SleepHqSyncEngine::execute_blocking_phase(WorkPhase phase,
                 char bytes[OximetryCsv::MaxHeader];
                 const size_t length = std::min<uint64_t>(sizeof(bytes), current_file_.state().size);
                 size_t read = 0;
-                SleepHqSyncFile::UploadReader reader(current_file_, operation);
+                auto reader = current_file_.upload_reader(operation);
                 result.ok = reader.read(reinterpret_cast<uint8_t *>(bytes), length, read);
                 OximetryCsv::Header header;
                 const auto &r = *ring_header_check_;
@@ -3791,8 +3776,7 @@ void SleepHqSyncEngine::execute_blocking_phase(WorkPhase phase,
 
         case WorkPhase::UploadFile: {
             const SleepHqSyncFileState &file = current_file_.state();
-            SleepHqSyncFile::UploadReader upload_reader(current_file_,
-                                                         operation);
+            auto upload_reader = current_file_.upload_reader(operation);
             operation.timeout_ms = sleep_hq_upload_timeout_ms(file.size);
             operation.started_ms = millis();
 
@@ -3834,8 +3818,8 @@ void SleepHqSyncEngine::execute_blocking_phase(WorkPhase phase,
                     ? file.content_hash
                     : nullptr;
                 request.size = file.size;
-                request.read = &SleepHqSyncFile::UploadReader::read_callback;
-                request.reset = &SleepHqSyncFile::UploadReader::reset_callback;
+                request.read = &ExportUploadReader::read_callback;
+                request.reset = &ExportUploadReader::reset_callback;
                 request.ctx = &upload_reader;
                 request.operation = &operation;
                 if (!client_.upload_file(request, result.upload)) {
@@ -4176,7 +4160,7 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
                     fail_locked("fingerprint_alloc");
                     return ExportStep::Idle;
                 }
-                fingerprint_ += night_file_digest(current_file_.state().path, result.content_hash);
+                fingerprint_ += StorageDayReceipt::file_digest(current_file_.state().path, result.content_hash);
                 ++fingerprint_index_;
                 clear_current_file_locked();
                 phase_ = WorkPhase::FingerprintDay;

@@ -733,7 +733,7 @@ void StorageExportInventoryLoader::parse_state_line() {
         }
         if (oximetry_ && !strcmp(state_line_, "split")) {
             inventory_->split_import_ = true;
-        } else if (oximetry_ && !strncmp(state_line_, "failed_file\t", 12)) {
+        } else if (!strncmp(state_line_, "failed_file\t", 12)) {
             char *key = state_line_ + 12;
             char *path = strchr(key, '\t');
             size_t index = 0;

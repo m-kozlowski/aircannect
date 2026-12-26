@@ -57,6 +57,9 @@ enum class ReceiptPart : uint8_t { Directory, State, Done };
 
 struct StorageDayReceipt {
     static constexpr size_t SubmissionKeySize = 96;
+    static uint64_t file_digest(const char *path, const char *content_hash);
+    static bool submission_key(char (&out)[SubmissionKeySize], uint64_t digest,
+                               const char *firmware);
     static bool valid_submission_key(const char *key);
 
     char day[9]{};

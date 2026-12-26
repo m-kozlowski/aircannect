@@ -25,10 +25,11 @@ constexpr ExportOperationRule FILE_RULES[] = {
      {ExportPriority::Maintenance, true, true}},
 };
 
-constexpr ExportOperationRule ACCOUNT_CHECKS[] = {
+constexpr ExportOperationRule AERIVUE_RULES[] = {
     TEST_CONNECTION,
     STARTUP_CHECK,
     MANUAL_CHECK,
+    {ExportOperation::Sync, ExportReason::IdleBackfill},
 };
 
 constexpr ExportOperationRule SLEEPHQ_RULES[] = {
@@ -79,6 +80,7 @@ bool request_engine(SleepHqSyncEngine &engine, const ExportRequest &request) {
 }
 
 bool request_engine(AerivueSyncEngine &engine, const ExportRequest &request) {
+    if (request.reason == ExportReason::IdleBackfill) return engine.request_import();
     return request.operation == ExportOperation::Check && engine.request_check();
 }
 
@@ -129,6 +131,7 @@ ExportEndpointStatus engine_status(SleepHqSyncEngine &engine) {
 ExportEndpointStatus engine_status(AerivueSyncEngine &engine) {
     const auto &source = engine.status();
     auto out = common_status(source);
+    out.durable_state_pending = source.durable_state_pending;
     out.ready_generation = source.completed_check_generation;
     return out;
 }
@@ -183,7 +186,7 @@ const ExportBackendDefinition SLEEPHQ_EXPORT_DEFINITION = {
 };
 
 const ExportBackendDefinition AERIVUE_EXPORT_DEFINITION = {
-    ExportEndpoint::Aerivue, ACCOUNT_CHECKS, std::size(ACCOUNT_CHECKS),
+    ExportEndpoint::Aerivue, AERIVUE_RULES, std::size(AERIVUE_RULES),
 };
 
 ExportBackend make_export_backend(StorageSyncEngine &engine,

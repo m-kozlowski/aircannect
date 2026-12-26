@@ -99,14 +99,39 @@ StorageExportInventorySession::poll_datalog_day(
     StorageExportPlanner &planner,
     char *error_out,
     size_t error_out_size) {
-    if (!requested_day_[0]) {
+    const auto result = poll_saved_day(state_dir, oximetry_source, requested_day_,
+                                       error_out, error_out_size);
+    if (result != StorageExportInventoryLoadResult::Ready) return result;
+
+    requested_day_[0] = '\0';
+    char pending_day[9] = {};
+    if (planner.pending_datalog_day_inventory(pending_day,
+                                              sizeof(pending_day)) &&
+        (strcmp(pending_day, datalog_day_->loaded_datalog_day()) != 0 ||
+         !planner.provide_datalog_day_inventory(
+             datalog_day_, error_out, error_out_size))) {
+        if (!error_out || !error_out[0]) {
+            copy_cstr(error_out,
+                      error_out_size,
+                      "planner_day_inventory_failed");
+        }
+        return StorageExportInventoryLoadResult::Error;
+    }
+
+    return StorageExportInventoryLoadResult::Ready;
+}
+
+StorageExportInventoryLoadResult StorageExportInventorySession::poll_saved_day(
+    const char *state_dir, const char *oximetry_source, const char *day,
+    char *error_out, size_t error_out_size) {
+    if (!day || !*day) {
         copy_cstr(error_out, error_out_size, "export_day_missing");
         return StorageExportInventoryLoadResult::Error;
     }
 
     if (!day_requested_) {
         const OperationAdmission admission = loader_.request_datalog_day(
-            state_dir, oximetry_source, requested_day_, next_generation_);
+            state_dir, oximetry_source, day, next_generation_);
         if (admission == OperationAdmission::Busy) {
             return StorageExportInventoryLoadResult::Waiting;
         }
@@ -126,29 +151,14 @@ StorageExportInventorySession::poll_datalog_day(
 
     datalog_day_ = loader_.snapshot();
     if (!datalog_day_ ||
-        strcmp(datalog_day_->loaded_datalog_day(), requested_day_) != 0) {
+        strcmp(datalog_day_->loaded_datalog_day(), day) != 0) {
         copy_cstr(error_out,
                   error_out_size,
                   "export_day_inventory_missing");
         return StorageExportInventoryLoadResult::Error;
     }
 
-    char pending_day[9] = {};
-    if (planner.pending_datalog_day_inventory(pending_day,
-                                              sizeof(pending_day)) &&
-        (strcmp(pending_day, requested_day_) != 0 ||
-         !planner.provide_datalog_day_inventory(
-             datalog_day_, error_out, error_out_size))) {
-        if (!error_out || !error_out[0]) {
-            copy_cstr(error_out,
-                      error_out_size,
-                      "planner_day_inventory_failed");
-        }
-        return StorageExportInventoryLoadResult::Error;
-    }
-
     day_requested_ = false;
-    requested_day_[0] = '\0';
     return StorageExportInventoryLoadResult::Ready;
 }
 

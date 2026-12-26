@@ -37,6 +37,11 @@ public:
         char *error_out,
         size_t error_out_size);
 
+    // A resumed import already knows its day and does not advance a planner.
+    StorageExportInventoryLoadResult poll_saved_day(
+        const char *state_dir, const char *source, const char *day,
+        char *error_out, size_t error_out_size);
+
     const std::shared_ptr<const StorageExportInventory> &catalog() const {
         return catalog_;
     }

@@ -141,6 +141,17 @@ OperationAdmission StorageFileClient::request_replace(
 
 OperationAdmission StorageFileClient::request_remove(const char *path,
                                                      uint32_t generation) {
+    return request_mutation(path, nullptr, generation);
+}
+
+OperationAdmission StorageFileClient::request_move(
+    const char *path, const char *destination, uint32_t generation) {
+    if (!destination || !*destination) return OperationAdmission::Rejected;
+    return request_mutation(path, destination, generation);
+}
+
+OperationAdmission StorageFileClient::request_mutation(
+    const char *path, const char *destination, uint32_t generation) {
     if (active()) return OperationAdmission::Busy;
     reset();
     if (!path_port_ || !path || !path[0] || generation == 0) {
@@ -148,14 +159,15 @@ OperationAdmission StorageFileClient::request_remove(const char *path,
     }
 
     StoragePathCommand command;
-    command.operation = StoragePathOperation::Remove;
+    command.operation = destination ? StoragePathOperation::Move : StoragePathOperation::Remove;
+    if (destination) command.destination = destination;
     command.source = path;
     command.generation = generation;
     const OperationSubmission submission = path_port_->request(command);
     if (!submission.accepted()) return submission.admission;
 
-    operation_ = Operation::Remove;
-    phase_ = Phase::WaitRemove;
+    operation_ = destination ? Operation::Move : Operation::Remove;
+    phase_ = Phase::WaitMutation;
     ticket_ = submission.ticket;
     generation_ = generation;
     path_ = path;
@@ -255,7 +267,7 @@ StorageFileClientResult StorageFileClient::poll_write() {
     return StorageFileClientResult::Ready;
 }
 
-StorageFileClientResult StorageFileClient::poll_remove() {
+StorageFileClientResult StorageFileClient::poll_mutation() {
     StoragePathCompletion completion;
     if (!path_port_->take_completion(ticket_, completion)) {
         return StorageFileClientResult::Waiting;
@@ -263,8 +275,8 @@ StorageFileClientResult StorageFileClient::poll_remove() {
 
     ticket_ = {};
     if (completion.outcome.disposition != OperationDisposition::Succeeded) {
-        return fail(completion.error[0] ? completion.error
-                                        : "storage_remove_failed");
+        const char *error = operation_ == Operation::Move ? "storage_move_failed" : "storage_remove_failed";
+        return fail(completion.error[0] ? completion.error : error);
     }
 
     phase_ = Phase::Ready;
@@ -278,7 +290,7 @@ StorageFileClientResult StorageFileClient::poll() {
         case Phase::SubmitRead: return submit_read();
         case Phase::WaitRead: return poll_read();
         case Phase::WaitWrite: return poll_write();
-        case Phase::WaitRemove: return poll_remove();
+        case Phase::WaitMutation: return poll_mutation();
         case Phase::Ready: return StorageFileClientResult::Ready;
         case Phase::Error: return StorageFileClientResult::Error;
     }
@@ -295,7 +307,7 @@ StoragePreparedFile StorageFileClient::take_file() {
 
 void StorageFileClient::reset() {
     if (ticket_.valid()) {
-        if ((phase_ == Phase::WaitStat || phase_ == Phase::WaitRemove) &&
+        if ((phase_ == Phase::WaitStat || phase_ == Phase::WaitMutation) &&
             path_port_) {
             (void)path_port_->abandon(ticket_);
         } else if (phase_ == Phase::WaitRead && read_port_) {

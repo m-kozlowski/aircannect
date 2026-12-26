@@ -74,6 +74,7 @@ bool ExportTask::begin(const ExportEndpointConfig &config,
 
     runtime_->sleephq.begin(config.sleephq, scan_port, read_port, stream_port,
                             write_port, path_port);
+    runtime_->aerivue.begin(scan_port, read_port, stream_port, write_port, path_port);
     runtime_->aerivue.configure(config.aerivue, runtime_->inputs.aerivue_generation);
     applied_config_generation_ = runtime_->inputs.config_generation;
 

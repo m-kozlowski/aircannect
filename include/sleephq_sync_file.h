@@ -7,7 +7,7 @@
 #include "sleephq_protocol.h"
 #include "storage_export_plan.h"
 #include "storage_path.h"
-#include "storage_stream_reader.h"
+#include "export_upload_reader.h"
 
 namespace aircannect {
 
@@ -26,24 +26,6 @@ struct SleepHqSyncFileState {
 
 class SleepHqSyncFile {
 public:
-    class UploadReader {
-    public:
-        UploadReader(SleepHqSyncFile &file,
-                     const BackgroundOperationControl &operation)
-            : file_(file), operation_(operation) {}
-
-        bool open();
-        bool read(uint8_t *out, size_t length, size_t &read);
-        bool rewind();
-
-        static bool read_callback(void *ctx, uint8_t *out, size_t length, size_t &read);
-        static bool reset_callback(void *ctx);
-
-    private:
-        SleepHqSyncFile &file_;
-        const BackgroundOperationControl &operation_;
-    };
-
     SleepHqSyncFile() = default;
     ~SleepHqSyncFile();
     SleepHqSyncFile(const SleepHqSyncFile &) = delete;
@@ -69,6 +51,10 @@ public:
               char *error_out,
               size_t error_out_size);
     void close(bool complete = false);
+    ExportUploadReader upload_reader(const BackgroundOperationControl &operation) {
+        return ExportUploadReader(reader_, operation);
+    }
+
     bool compute_content_hash(char *out,
                               size_t out_size,
                               const BackgroundOperationControl &operation,

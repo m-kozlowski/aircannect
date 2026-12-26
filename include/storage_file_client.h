@@ -73,6 +73,7 @@ public:
         std::shared_ptr<const LargeByteBuffer> bytes,
         uint32_t generation);
     OperationAdmission request_remove(const char *path, uint32_t generation);
+    OperationAdmission request_move(const char *path, const char *destination, uint32_t generation);
 
     StorageFileClientResult poll();
     void reset();
@@ -89,6 +90,7 @@ private:
         Read,
         Replace,
         Remove,
+        Move,
     };
 
     enum class Phase : uint8_t {
@@ -97,7 +99,7 @@ private:
         SubmitRead,
         WaitRead,
         WaitWrite,
-        WaitRemove,
+        WaitMutation,
         Ready,
         Error,
     };
@@ -106,11 +108,13 @@ private:
                                          size_t max_length,
                                          uint32_t generation,
                                          Operation operation);
+    OperationAdmission request_mutation(const char *path, const char *destination,
+                                        uint32_t generation);
     StorageFileClientResult poll_stat();
     StorageFileClientResult submit_read();
     StorageFileClientResult poll_read();
     StorageFileClientResult poll_write();
-    StorageFileClientResult poll_remove();
+    StorageFileClientResult poll_mutation();
     StorageFileClientResult fail(const char *error);
 
     StorageReadPort *read_port_ = nullptr;

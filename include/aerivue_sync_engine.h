@@ -2,10 +2,12 @@
 
 #include <atomic>
 
-#include "aerivue_client.h"
+#include "aerivue_import.h"
 #include "export_endpoint.h"
 #include "export_endpoint_config.h"
 #include "export_step.h"
+#include "storage_export_inventory_session.h"
+#include "storage_stream_reader.h"
 
 namespace aircannect {
 
@@ -15,6 +17,7 @@ struct AerivueSyncStatus {
     bool configured = false;
     bool network_available = false;
     bool pending = false;
+    bool durable_state_pending = false;
     uint32_t config_generation = 0;
     uint32_t completed_check_generation = 0;
     uint64_t last_check_epoch = 0;
@@ -24,6 +27,9 @@ struct AerivueSyncStatus {
 
 class AerivueSyncEngine {
 public:
+    void begin(StorageScanPort &scan, StorageReadPort &read, StorageStreamPort &stream,
+               StorageAtomicWritePort &write, StoragePathPort &path);
+
     // These two signals can arrive while the export worker is in TLS.
     uint32_t invalidate_account();
     void set_runtime_blocked(bool blocked) { blocked_.store(blocked); }
@@ -35,21 +41,77 @@ public:
 
     bool request_check();
     ExportStep test_connection(ExportConnectionTest &test);
+    // Always recover the previous import first. An empty selection only recovers.
+    bool request_import(AerivueBatch selection = {});
     ExportStep step();
     bool release_media();
 
 private:
-    bool account_check_current() const;
-    bool check(AerivueClient &client, const char *key, AerivueAccount &account,
-               bool draft);
-    void fail_check(const AerivueClient &client);
+    enum class Work {
+        Check, Read, Decode, Quarantine, Select, Catalog, Day, Inspect,
+        Create, Upload, Process, Status, VerifyMissing, Receipts, Remove
+    };
+
+    bool current() const;
+    BackgroundOperationControl operation(bool draft = false);
+    bool take_request();
+    ExportStep check_account();
+    ExportStep next(Work work);
+    ExportStep fail(const char *error, uint32_t delay = 0);
+    ExportStep remote_failure();
+    ExportStep complete();
+    void reset_run();
+
+    ExportStep load();
+    ExportStep decode();
+    ExportStep checkpoint(Work next);
+    ExportStep persist();
+    ExportStep select();
+    ExportStep inventory();
+    ExportStep inspect();
+    const StorageExportInventory &owner(const AerivueBatch::File &file) const;
+    void configure_stream(StorageStreamReader &reader, const AerivueBatch::File &file);
+    bool hash_file(const AerivueBatch::File &file, char (&hash)[33]);
+    ExportStep upload();
+    ExportStep remote_status();
+    ExportStep verify_missing();
+    ExportStep receipts();
 
     std::atomic<uint32_t> requested_generation_{1};
     std::atomic<bool> blocked_{true};
     AerivueExportConfig config_;
     AerivueAccount account_;
     AerivueSyncStatus status_;
+    AerivueClient client_;
+    Work work_ = Work::Check;
+    bool resume_after_check_ = false;
     uint8_t retry_attempt_ = 0;
+    uint32_t last_budget_ms_ = 0;
+    uint32_t request_debt_ms_ = 0;
+    uint32_t poll_due_ = 0;
+    uint32_t poll_started_ = 0;
+
+    // Storage operations are serialized with the network step that needs them.
+    StorageStreamPort *stream_ = nullptr;
+    StorageExportInventorySession inventory_;
+    StorageFileClient io_;
+    StoragePreparedFile prepared_;
+    std::unique_ptr<LargeByteBuffer> reading_;
+    size_t cursor_ = 0;
+    char account_dir_[AC_STORAGE_PATH_MAX]{};
+    char journal_path_[AC_STORAGE_PATH_MAX]{};
+    char state_dir_[AC_STORAGE_PATH_MAX]{};
+    char error_[AC_STORAGE_ERROR_MAX]{};
+
+    AerivueBatch selection_;
+    AerivueImport journal_;
+    bool saved_ = false;
+    bool selected_ = false;
+    bool preparing_ = false;
+    bool changed_ = false;
+    bool deferred_ = false;
+    std::shared_ptr<const LargeByteBuffer> writing_;
+    char receipt_path_[AC_STORAGE_PATH_MAX]{};
 };
 
 }  // namespace aircannect

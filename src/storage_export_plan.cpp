@@ -183,6 +183,26 @@ bool storage_export_datalog_day_from_descendant(const char *path,
     return storage_export_is_datalog_day_name(out);
 }
 
+// Sum per-file digests so listing order cannot change the night fingerprint.
+uint64_t StorageDayReceipt::file_digest(const char *path, const char *content_hash) {
+    uint64_t digest = UINT64_C(14695981039346656037);
+    for (const char *field : {path, content_hash}) {
+        const size_t length = strlen(field) + 1;
+        for (size_t i = 0; i < length; ++i) {
+            digest ^= static_cast<unsigned char>(field[i]);
+            digest *= UINT64_C(1099511628211);
+        }
+    }
+    return digest;
+}
+
+bool StorageDayReceipt::submission_key(char (&out)[SubmissionKeySize],
+                                       uint64_t digest, const char *firmware) {
+    const int n = snprintf(out, sizeof(out), "%016llx/%s",
+                           static_cast<unsigned long long>(digest), firmware);
+    return n > 0 && size_t(n) < sizeof(out);
+}
+
 bool StorageDayReceipt::valid_submission_key(const char *key) {
     if (!key || strlen(key) >= SubmissionKeySize ||
         strspn(key, "0123456789abcdef") != 16 || key[16] != '/' || !key[17]) return false;
