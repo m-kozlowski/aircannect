@@ -13,6 +13,11 @@
 
 namespace aircannect {
 
+struct AerivueRefusal {
+    char day[9]{};
+    char reason[192]{};
+};
+
 struct AerivueSyncStatus {
     ExportState state = ExportState::Disabled;
     bool enabled = false;
@@ -22,9 +27,23 @@ struct AerivueSyncStatus {
     bool durable_state_pending = false;
     uint32_t config_generation = 0;
     uint32_t completed_check_generation = 0;
+
+    bool checking = false;
+    uint32_t started_ms = 0;
+    uint32_t updated_ms = 0;
     uint64_t last_check_epoch = 0;
+    uint64_t last_sync_epoch = 0;
+    uint64_t last_failure_epoch = 0;
     uint32_t retry_due_ms = 0;
     char last_error[96] = {};
+
+    char current_path[AC_STORAGE_PATH_MAX]{};
+    uint32_t files_uploaded = 0;
+    uint64_t bytes_uploaded = 0;
+    uint32_t last_sync_files_uploaded = 0;
+    uint64_t last_sync_bytes_uploaded = 0;
+    AerivueRefusal cpap_refusal;
+    AerivueRefusal oximetry_refusal;
 
     uint32_t oximetry_generation = 0;
     bool prefer_oximetry_bin = false;
@@ -71,6 +90,9 @@ private:
     ExportStep fail(const char *error, uint32_t delay = 0);
     ExportStep remote_failure();
     ExportStep complete();
+    ExportStep finish_sync();
+    void note_refusal(const char *reason);
+    void note_saved_refusal(const StorageExportInventory::RejectedFile &file);
     void reset_run();
 
     ExportStep load();
@@ -140,6 +162,7 @@ private:
     bool preparing_ = false;
     bool changed_ = false;
     bool deferred_ = false;
+    bool saw_refusal_ = false;
     std::shared_ptr<const LargeByteBuffer> writing_;
     char receipt_path_[AC_STORAGE_PATH_MAX]{};
 };

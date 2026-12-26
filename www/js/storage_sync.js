@@ -23,7 +23,7 @@
     let storageUploadOperation = null;
 
     function exportCard(id, name, prefix, base) {
-      const account = id === "sleephq";
+      const account = id === "sleephq" || id === "aerivue";
       const status = id === "smb" ? "edfSync" : prefix;
       const template = document.getElementById("edfExportCard");
       const card = template.content.firstElementChild.cloneNode(true);
@@ -49,6 +49,7 @@
       smb: exportCard("smb", "SMB", "edfSmb", "/api/storage/sync/"),
       nfs: exportCard("nfs", "NFS", "edfNfs", "/api/nfs/sync/"),
       sleephq: exportCard("sleephq", "SleepHQ", "edfSleepHq", "/api/sleephq/sync/"),
+      aerivue: exportCard("aerivue", "Aerivue", "edfAerivue", "/api/aerivue/sync/"),
     };
 
     const storageErrorText = AirCANnect.http.responseError;
@@ -157,7 +158,9 @@
         if (button) button.disabled = storageUsbState !== "local" || unavailable;
       }
       for (const target of Object.values(destinations)) {
-        target.start.disabled = target.verify.disabled = endpointBusy || !target.configured;
+        const blocked = endpointBusy || !target.configured;
+        target.start.disabled = blocked || target.waitForCheck;
+        target.verify.disabled = blocked || target.rateLimited;
       }
       document.querySelectorAll("[data-storage-action]").forEach((button) => {
         button.disabled = storageJobBusy ||
@@ -526,6 +529,10 @@
         AirCANnect.format.duration(Math.ceil((value - current) / 1000))});
     }
 
+    function syncDay(date) {
+      return String(date || "--").replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3");
+    }
+
     function syncLastText(data, configured) {
       if (!data || data.ok === false || !configured) return "--";
       const seen = Number(data.last_sync_files_seen) || 0;
@@ -534,12 +541,11 @@
       const bytes = Number(data.last_sync_bytes_uploaded) || 0;
       const when = AirCANnect.format.modified(data.last_sync_epoch);
       const warnings = data.rejected_days || data.failed_oximetry_files || data.invalid_journals;
-      if (!when && !seen && !warnings) return "--";
+      if (!when && !seen && !uploaded && !warnings) return "--";
       const parts = [when || i18n.message("storage.completed")];
       function datedWarning(key, count, date) {
         if (!count) return;
-        const day = String(date).replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3");
-        parts.push(i18n.message(key, {count, day}));
+        parts.push(i18n.message(key, {count, day: syncDay(date)}));
       }
 
       datedWarning("storage.rejected_days", data.rejected_days, data.first_rejected_day);
@@ -581,6 +587,7 @@
       if (state === "pending") return i18n.message("status.queued");
       if (state === "error") return i18n.message("storage.error");
       if (state === "disabled") return i18n.message("ui.off");
+      if (data.rejected_reason || data.rejected_oximetry_reason) return i18n.message("storage.rejections");
       return i18n.message("status.ready");
     }
 
@@ -588,7 +595,8 @@
       const state = data && data.state ? data.state : "unknown";
       if (data?.enabled === false) return "badge";
       if (state === "error") return "badge bad";
-      if (!configured || state === "working" || state === "pending") {
+      if (!configured || state === "working" || state === "pending" ||
+          data.rejected_reason || data.rejected_oximetry_reason) {
         return "badge warn";
       }
       return "badge good";
@@ -597,7 +605,7 @@
     async function queueSyncAction(target, checking) {
       const {name, msg, account} = target;
       const action = checking ? (account ? "check" : "verify") : "start";
-      const message = checking ? (account ? "storage.shq_checking" : "storage.file_checking") :
+      const message = checking ? (account ? "storage.account_checking" : "storage.file_checking") :
         "storage.export_starting";
       target.checking = checking;
       target.busy = true;
@@ -746,36 +754,37 @@
       return text;
     }
 
-    function sleepHqEndpointText(data) {
+    function accountEndpointText(data, name) {
       if (!data || data.ok === false) return "--";
-      if (!data.configured && data.enabled !== false) return i18n.message("storage.configure_shq");
+      if (!data.configured && data.enabled !== false) return i18n.message("storage.configure_account", {name});
       const team = data.team_id || data.configured_team_id;
-      return team ? i18n.message("storage.team", {team: String(team)}) : i18n.message("storage.shq_account");
+      return team ? i18n.message("storage.team", {team: String(team)}) : i18n.message("storage.account", {name});
     }
 
-    function sleepHqFriendlyError(error) {
+    function accountFriendlyError(error) {
       const text = String(error || "");
       if (!text) return i18n.message("storage.sync_failed");
       if (/tls_heap|heap/i.test(text)) return i18n.message("storage.tls_heap");
-      if (/auth|unauthor|token/i.test(text)) return i18n.message("storage.authentication_failed");
+      if (/auth|unauthor|token|http_40[13]/i.test(text)) return i18n.message("storage.authentication_failed");
       if (/connect|timed out|timeout/i.test(text)) return i18n.message("storage.connection_failed");
       if (/team/i.test(text)) return i18n.message("storage.team_not_found");
       return text.replace(/^[a-z_]+:/i, "");
     }
 
-    function sleepHqSyncResultText(data) {
+    function accountSyncResultText(data, name) {
       if (!data || data.ok === false) return i18n.message("status.unavailable");
-      if (!data.configured) return i18n.message("storage.configure_shq");
+      if (!data.configured) return i18n.message("storage.configure_account", {name});
       const state = data.state || "unknown";
       const seen = Number(data.files_seen) || 0;
       const uploaded = Number(data.files_uploaded) || 0;
       const failed = Number(data.files_failed) || 0;
+      if (data.checking) return i18n.message("storage.account_checking", {name});
       if (state === "working") {
         if (uploaded) {
           return i18n.message("storage.uploading", {count: uploaded});
         }
         return seen ? i18n.message("storage.checking_files", {count: seen}) :
-          i18n.message("storage.connecting_shq");
+          i18n.message("storage.connecting_account", {name});
       }
       if (state === "pending") {
         return data.network_available ? i18n.message("storage.waiting_sync") :
@@ -785,8 +794,18 @@
         const age = runtimeAgeText(data.updated_ms);
         const retry = retryInText(data.retry_due_ms);
         return i18n.message("storage.last_failed", {
-          age, error: sleepHqFriendlyError(data.error), retry,
+          age, error: accountFriendlyError(data.error), retry,
         });
+      }
+      if (data.rejected_reason || data.rejected_oximetry_reason) {
+        const refusals = [];
+        if (data.rejected_reason) refusals.push(i18n.message("storage.cpap_refused", {
+          day: syncDay(data.rejected_day), reason: data.rejected_reason,
+        }));
+        if (data.rejected_oximetry_reason) refusals.push(i18n.message("storage.oximetry_refused", {
+          day: syncDay(data.rejected_oximetry_day), reason: data.rejected_oximetry_reason,
+        }));
+        return i18n.join(refusals, " ");
       }
       if (!data.started_ms && !data.last_check_epoch) return i18n.message("storage.not_checked");
       if (failed) {
@@ -802,13 +821,13 @@
       return i18n.message("status.ready");
     }
 
-    function sleepHqSyncCheckText(data) {
+    function accountSyncCheckText(data) {
       if (!data || data.ok === false || !data.configured) return "--";
       const when = AirCANnect.format.modified(data.last_check_epoch);
       return when || "--";
     }
 
-    function sleepHqSyncNowText(data) {
+    function accountSyncNowText(data) {
       if (!data || data.ok === false || !data.configured) return "--";
       const state = data.state || "unknown";
       if (state === "working") {
@@ -830,17 +849,19 @@
       const wasBusy = target.busy;
       target.busy = syncStatusActive(data);
       target.configured = !!data?.configured && data.enabled !== false;
+      target.waitForCheck = data?.ready === false || (id === "aerivue" && data?.state === "error");
+      target.rateLimited = id === "aerivue" && data?.error === "http_429" && !!data.retry_due_ms;
       if (target.busy && !wasBusy) {
-        target.checking = data.pending_reason === "startup_check" ||
+        target.checking = data.checking || data.pending_reason === "startup_check" ||
           checkingShare(data) || data.last_run_verify;
       }
 
-      const result = account ? sleepHqSyncResultText(data) : fileSyncResultText(data, id);
-      AirCANnect.ui.text(status + "Endpoint", account ? sleepHqEndpointText(data) : data?.endpoint || "--");
+      const result = account ? accountSyncResultText(data, name) : fileSyncResultText(data, id);
+      AirCANnect.ui.text(status + "Endpoint", account ? accountEndpointText(data, name) : data?.endpoint || "--");
       AirCANnect.ui.text(status + "Result", data?.enabled === false ? i18n.message("ui.off") : result);
       AirCANnect.ui.text(status + "Last", syncLastText(data, target.configured));
-      AirCANnect.ui.text(status + "Check", account ? sleepHqSyncCheckText(data) : fileSyncCheckText(data));
-      AirCANnect.ui.text(status + "Current", account ? sleepHqSyncNowText(data) : fileSyncNowText(data));
+      AirCANnect.ui.text(status + "Check", account ? accountSyncCheckText(data) : fileSyncCheckText(data));
+      AirCANnect.ui.text(status + "Current", account ? accountSyncNowText(data) : fileSyncNowText(data));
 
       const badge = document.getElementById(status + "Badge");
       i18n.text(badge, syncBadgeText(data, target.configured));
@@ -853,8 +874,10 @@
       } else if (!target.busy && data.masks_error) {
         AirCANnect.ui.message(msg, i18n.message(
           "storage.mask_error", {error: i18n.error(data.masks_error)}), false, true);
+      } else if (!target.busy && (data.rejected_reason || data.rejected_oximetry_reason) && !target.checking) {
+        AirCANnect.ui.clearMessage(msg);
       } else if (wasBusy && !target.busy && data.state === "idle") {
-        const key = target.checking ? (account ? "storage.shq_checked" : "storage.file_checked") :
+        const key = target.checking ? (account ? "storage.account_checked" : "storage.file_checked") :
           "storage.export_complete";
         AirCANnect.ui.message(msg, i18n.message(key, {name}), true, false);
       }

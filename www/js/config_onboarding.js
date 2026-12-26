@@ -345,7 +345,7 @@
       }
 
       let control;
-      if (field.key === "shq_oxi") {
+      if (field.key === "shq_oxi" || field.key === "aer_oxi") {
         control = document.createElement("select");
         const selected = String(data[field.key] || "");
         for (const [value, key] of [["", "ui.off"], ["auto", "config.oxi.auto"], ["udp", null]]) {
@@ -356,7 +356,7 @@
         if (selected && !Array.from(control.options).some(o => o.value === selected))
           control.add(new Option(selected, selected));
         control.value = selected;
-        AirCANnect.http.requestOk("/api/sleephq/sync/status?sources=1")
+        AirCANnect.http.requestOk("/api/" + section.id + "/sync/status?sources=1")
           .then(r => r.json()).then(status => {
             for (const {id, name} of status.oximetry_sources || []) {
               const existing = Array.from(control.options).find(o => o.value === id);
@@ -1121,6 +1121,7 @@
       smb: exportConfigPanel("smb", "edfSmb"),
       nfs: exportConfigPanel("nfs", "edfNfs"),
       sleephq: exportConfigPanel("sleephq", "edfSleepHq"),
+      aerivue: exportConfigPanel("aerivue", "edfAerivue"),
     };
 
     async function editEndpointConfig(id, saving) {
@@ -1181,6 +1182,7 @@
       {id: "smb", title: AirCANnect.i18n.message("onboarding.smb")},
       {id: "nfs", title: AirCANnect.i18n.message("config.field.nfs_en.label")},
       {id: "sleephq", title: AirCANnect.i18n.message("onboarding.shq")},
+      {id: "aerivue", title: AirCANnect.i18n.message("config.field.aer_en.label")},
     ];
     let onboardingSteps = onboardingSetupSteps;
     let onboardingStep = 0;
@@ -1377,11 +1379,11 @@
       root.appendChild(choices);
     }
 
-    function onboardingTestError(error) {
+    function onboardingTestError(error, section) {
       const code = error.message || String(error);
-      if (/http_40[01]|logon|authentication/i.test(code))
+      if (/http_40[01]|logon|authentication/i.test(code) || (section === "aerivue" && code === "http_403"))
         return AirCANnect.i18n.message("storage.authentication_failed");
-      if (/http_40[34]|team_id/.test(code))
+      if (section === "sleephq" && /http_40[34]|team_id/.test(code))
         return AirCANnect.i18n.message("onboarding.team_denied");
       if (/3ERR_(ACCES|PERM|ROFS)/.test(code)) return AirCANnect.i18n.message("storage.nfs_denied");
       if (/3ERR_NOENT|nfs_directory_missing|nfs_not_directory/.test(code))
@@ -1417,9 +1419,12 @@
         if (section === "nfs" && (!draft.nfs_host?.trim() || !draft.nfs_export?.trim()))
           missing = "storage.configure_nfs";
         if (section === "sleephq" && (!draft.shq_id?.trim() || !draft.shq_secret?.trim()))
-          missing = "storage.configure_shq";
+          missing = "storage.configure_account";
+        if (section === "aerivue" && !draft.aer_key?.trim())
+          missing = "error.aerivue_key_required";
         if (missing) {
-          AirCANnect.ui.message(msg, AirCANnect.i18n.message(missing), false);
+          const name = AirCANnect.i18n.message("config.section." + section);
+          AirCANnect.ui.message(msg, AirCANnect.i18n.message(missing, {name}), false);
           return;
         }
         if (!validateConfigChanges(draft, msg)) return;
@@ -1439,11 +1444,11 @@
 
           const message = section === "sleephq" ?
             AirCANnect.i18n.message("onboarding.shq_ok", {team: String(result.test.team_id)}) :
-            AirCANnect.i18n.message("onboarding.write_ok");
+            AirCANnect.i18n.message(section === "aerivue" ? "onboarding.aerivue_ok" : "onboarding.write_ok");
           AirCANnect.ui.message(msg, message, true, true);
         } catch (error) {
           if (button.isConnected && edit === testedEdit)
-            AirCANnect.ui.message(msg, onboardingTestError(error), false, true);
+            AirCANnect.ui.message(msg, onboardingTestError(error, section), false, true);
         } finally {
           button.disabled = false;
         }
@@ -1472,10 +1477,12 @@
         onboardingSectionFields(root, step.id);
         onboardingConnectionTest(root, step.id);
       }
-      if (step.id === "sleephq") {
-        onboardingNote(root,
-          AirCANnect.i18n.message("onboarding.shq_hint"));
-        onboardingRenderConfigFields(root, ["shq_en", "shq_id", "shq_secret"]);
+      if (step.id === "sleephq" || step.id === "aerivue") {
+        const aerivue = step.id === "aerivue";
+        onboardingNote(root, AirCANnect.i18n.message(
+          aerivue ? "config.field.aer_key.help" : "onboarding.shq_hint"));
+        onboardingRenderConfigFields(root, aerivue ? ["aer_en", "aer_key"] :
+          ["shq_en", "shq_id", "shq_secret"]);
         onboardingConnectionTest(root, step.id);
       }
     }

@@ -17,225 +17,230 @@ void print_uint64(Print &out, uint64_t value) {
     out.print(buffer);
 }
 
-void handle_file_sync(Print &out, String rest, ExportCoordinator &exports,
-                      ExportEndpoint endpoint) {
-    const bool nfs = endpoint == ExportEndpoint::Nfs;
-    const char *tag = nfs ? "[NFS] " : "[SMB] ";
-    trim_inplace(rest);
-    to_lower_inplace(rest);
-
-    if (!rest.length() || rest == "status") {
-        const auto status = exports.file_status(endpoint);
-        out.print(tag);
-        out.print("state=");
-        out.print(export_state_name(status.state));
-        out.print(" configured=");
-        out.print(status.configured ? "yes" : "no");
-        out.print(" network=");
-        out.print(status.network_available ? "yes" : "no");
-        out.print(" pending=");
-        out.print(status.pending ? "yes" : "no");
-        out.print(" reason=");
-        out.print(status.pending_reason[0] ? status.pending_reason : "--");
-        if (const char *reason = exports.reconcile_block_reason()) {
-            out.print(" verify_unavailable=");
-            out.print(reason);
-        }
-        out.print(" endpoint=");
-        out.print(status.endpoint[0] ? "set" : "--");
-        if (!nfs) {
-            out.print(" user=");
-            out.print(status.user_set ? "set" : "--");
-        }
-
-        out.print(" last_verify=");
-        print_uint64(out, status.last_verify_epoch);
-        out.print(" last_sync=");
-        print_uint64(out, status.last_sync_epoch);
-        out.print(" last_failure=");
-        print_uint64(out, status.last_failure_epoch);
-        out.print(" error=");
-        if (status.last_error[0]) {
-            out.print(status.last_error);
-        } else if (status.last_failure_error[0]) {
-            out.print(status.last_failure_error);
-        } else {
-            out.print("--");
-        }
-        out.print(" files=");
-        out.print(static_cast<unsigned>(status.files_uploaded));
-        out.print("/");
-        out.print(static_cast<unsigned>(status.files_seen));
-        out.print(" skipped=");
-        out.print(static_cast<unsigned>(status.files_skipped));
-        out.print(" failed=");
-        out.print(static_cast<unsigned>(status.files_failed));
-        out.print(" bytes=");
-        print_uint64(out, status.bytes_uploaded);
-        out.print(" current=");
-        out.print(status.current_path[0] ? status.current_path : "--");
-        out.println();
-        return;
-    }
-
-    const bool verify = rest == "verify" || rest == "check";
-    if (verify || rest == "run") {
-        const auto operation = verify ? ExportOperation::Reconcile : ExportOperation::Sync;
-        const char *error = nullptr;
-        const bool queued = exports.request({endpoint, operation, ExportReason::Manual}, &error);
-
-        out.print(tag);
-        out.print(verify ? "verify " : "sync ");
-        out.println(queued ? "queued" : error ? error : "rejected");
-        return;
-    }
-
-    print_unknown_command(out, nfs ? "NFS" : "SMB",
-                          nfs ? "sync nfs status, sync nfs verify, sync nfs run"
-                              : "sync smb status, sync smb verify, sync smb run");
+template <class Status>
+void print_state(Print &out, const Status &status) {
+    out.print("state=");
+    out.print(export_state_name(status.state));
+    out.print(" configured=");
+    out.print(status.configured ? "yes" : "no");
+    out.print(" network=");
+    out.print(status.network_available ? "yes" : "no");
+    out.print(" pending=");
+    out.print(status.pending ? "yes" : "no");
 }
 
-void handle_sleephq(Print &out,
-                    String rest,
-                    ExportCoordinator &exports) {
-    trim_inplace(rest);
-    to_lower_inplace(rest);
+template <class Status>
+void print_account_times(Print &out, const Status &status) {
+    out.print(" last_check=");
+    print_uint64(out, status.last_check_epoch);
+    out.print(" last_sync=");
+    print_uint64(out, status.last_sync_epoch);
+    out.print(" last_failure=");
+    print_uint64(out, status.last_failure_epoch);
+    out.print(" error=");
+    out.print(status.last_error[0] ? status.last_error : "--");
+}
 
-    if (!rest.length() || rest == "status") {
-        const auto status = exports.sleephq_snapshot().sync;
-        out.print("[SLEEPHQ] state=");
-        out.print(export_state_name(status.state));
-        out.print(" configured=");
-        out.print(status.configured ? "yes" : "no");
-        out.print(" network=");
-        out.print(status.network_available ? "yes" : "no");
-        out.print(" pending=");
-        out.print(status.pending ? "yes" : "no");
+template <class Status>
+void print_transfer(Print &out, const Status &status) {
+    out.print(" bytes=");
+    print_uint64(out, status.bytes_uploaded);
+    out.print(" current=");
+    out.print(status.current_path[0] ? status.current_path : "--");
+    out.println();
+}
+
+void print_file_status(Print &out, ExportCoordinator &exports, ExportEndpoint endpoint) {
+    const auto status = exports.file_status(endpoint);
+    print_state(out, status);
+
+    out.print(" reason=");
+    out.print(status.pending_reason[0] ? status.pending_reason : "--");
+    if (const char *reason = exports.reconcile_block_reason()) {
+        out.print(" verify_unavailable=");
+        out.print(reason);
+    }
+    out.print(" endpoint=");
+    out.print(status.endpoint[0] ? "set" : "--");
+    if (endpoint == ExportEndpoint::Smb) {
+        out.print(" user=");
+        out.print(status.user_set ? "set" : "--");
+    }
+
+    out.print(" last_verify=");
+    print_uint64(out, status.last_verify_epoch);
+    out.print(" last_sync=");
+    print_uint64(out, status.last_sync_epoch);
+    out.print(" last_failure=");
+    print_uint64(out, status.last_failure_epoch);
+    out.print(" error=");
+    if (status.last_error[0]) {
+        out.print(status.last_error);
+    } else if (status.last_failure_error[0]) {
+        out.print(status.last_failure_error);
+    } else {
+        out.print("--");
+    }
+    out.print(" files=");
+    out.print(static_cast<unsigned>(status.files_uploaded));
+    out.print("/");
+    out.print(static_cast<unsigned>(status.files_seen));
+    out.print(" skipped=");
+    out.print(static_cast<unsigned>(status.files_skipped));
+    out.print(" failed=");
+    out.print(static_cast<unsigned>(status.files_failed));
+    print_transfer(out, status);
+}
+
+void print_sleephq_status(Print &out, ExportCoordinator &exports) {
+    const auto status = exports.sleephq_snapshot().sync;
+    print_state(out, status);
+
+    out.print(" reason=");
+    out.print(status.pending_reason[0] ? status.pending_reason : "--");
+    out.print(" team_id=");
+    if (status.team_id) {
+        out.print(static_cast<unsigned long>(status.team_id));
+    } else {
+        out.print("--");
+    }
+    print_account_times(out, status);
+
+    out.print(" rejected_days=");
+    out.print(status.rejected_days);
+    out.print(" first_rejected_day=");
+    out.print(status.first_rejected_day);
+    out.print(" failed_oximetry_files=");
+    out.print(status.failed_oximetry_files);
+    out.print(" first_failed_oximetry_day=");
+    out.print(status.first_failed_oximetry_day);
+    out.print(" invalid_journals=");
+    out.print(status.invalid_journals);
+    out.print(" first_invalid_day=");
+    out.print(status.first_invalid_day);
+    out.print(" undated_journals=");
+    out.print(status.undated_journals);
+    out.print(" import=");
+    if (status.import_id) {
+        out.print(static_cast<unsigned long>(status.import_id));
+    } else {
+        out.print("--");
+    }
+    out.print(" files=");
+    out.print(static_cast<unsigned>(status.files_uploaded));
+    out.print("/");
+    out.print(static_cast<unsigned>(status.files_seen));
+    out.print(" skipped=");
+    out.print(static_cast<unsigned>(status.files_skipped));
+    print_transfer(out, status);
+}
+
+void print_aerivue_status(Print &out, ExportCoordinator &exports) {
+    const auto status = exports.aerivue_status();
+    print_state(out, status);
+    print_account_times(out, status);
+
+    const auto refusal = [&](const char *name, const AerivueRefusal &record) {
+        if (!record.reason[0]) return;
+        out.print(name);
+        out.print(record.day[0] ? record.day : "--");
         out.print(" reason=");
-        out.print(status.pending_reason[0] ? status.pending_reason : "--");
-        out.print(" team_id=");
-        if (status.team_id) {
-            out.print(static_cast<unsigned long>(status.team_id));
-        } else {
-            out.print("--");
+        out.print(record.reason);
+    };
+
+    refusal(" rejected_cpap=", status.cpap_refusal);
+    refusal(" rejected_oximetry=", status.oximetry_refusal);
+    out.print(" files=");
+    out.print(static_cast<unsigned>(status.files_uploaded));
+    print_transfer(out, status);
+}
+
+struct SyncCommand {
+    ExportEndpoint endpoint;
+    const char *name;
+    const char *tag;
+    ExportOperation verify;
+};
+
+constexpr SyncCommand destinations[] = {
+    {ExportEndpoint::Smb, "smb", "SMB", ExportOperation::Reconcile},
+    {ExportEndpoint::Nfs, "nfs", "NFS", ExportOperation::Reconcile},
+    {ExportEndpoint::SleepHq, "sleephq", "SLEEPHQ", ExportOperation::Check},
+    {ExportEndpoint::Aerivue, "aerivue", "AERIVUE", ExportOperation::Check},
+};
+
+void handle_destination(Print &out, const SyncCommand &target, const String &action,
+                        ExportCoordinator &exports) {
+    out.print("[");
+    out.print(target.tag);
+    out.print("] ");
+
+    if (!action.length() || action == "status") {
+        switch (target.endpoint) {
+            case ExportEndpoint::Smb:
+            case ExportEndpoint::Nfs:
+                return print_file_status(out, exports, target.endpoint);
+            case ExportEndpoint::SleepHq:
+                return print_sleephq_status(out, exports);
+            case ExportEndpoint::Aerivue:
+                return print_aerivue_status(out, exports);
         }
-        out.print(" last_check=");
-        print_uint64(out, status.last_check_epoch);
-        out.print(" last_sync=");
-        print_uint64(out, status.last_sync_epoch);
-        out.print(" last_failure=");
-        print_uint64(out, status.last_failure_epoch);
-        out.print(" error=");
-        out.print(status.last_error[0] ? status.last_error : "--");
-        out.print(" rejected_days=");
-        out.print(status.rejected_days);
-        out.print(" first_rejected_day=");
-        out.print(status.first_rejected_day);
-        out.print(" failed_oximetry_files=");
-        out.print(status.failed_oximetry_files);
-        out.print(" first_failed_oximetry_day=");
-        out.print(status.first_failed_oximetry_day);
-        out.print(" invalid_journals=");
-        out.print(status.invalid_journals);
-        out.print(" first_invalid_day=");
-        out.print(status.first_invalid_day);
-        out.print(" undated_journals=");
-        out.print(status.undated_journals);
-        out.print(" import=");
-        if (status.import_id) {
-            out.print(static_cast<unsigned long>(status.import_id));
-        } else {
-            out.print("--");
-        }
-        out.print(" files=");
-        out.print(static_cast<unsigned>(status.files_uploaded));
-        out.print("/");
-        out.print(static_cast<unsigned>(status.files_seen));
-        out.print(" skipped=");
-        out.print(static_cast<unsigned>(status.files_skipped));
-        out.print(" bytes=");
-        print_uint64(out, status.bytes_uploaded);
-        out.print(" current=");
-        out.print(status.current_path[0] ? status.current_path : "--");
-        out.println();
-        return;
     }
 
-    if (rest == "check" || rest == "verify") {
-        const bool queued = exports.request(
-            {ExportEndpoint::SleepHq, ExportOperation::Check, ExportReason::Manual});
+    ExportRequest request{target.endpoint, ExportOperation::Sync, ExportReason::Manual};
+    const bool account = target.verify == ExportOperation::Check;
 
-        out.print("[SLEEPHQ] check ");
-        out.println(queued ? "queued" : "rejected");
-        return;
-    }
-
-    if (rest == "run") {
-        const bool queued = exports.request(
-            {ExportEndpoint::SleepHq, ExportOperation::Sync, ExportReason::Manual});
-
-        out.print("[SLEEPHQ] sync ");
-        out.println(queued ? "queued" : "rejected");
-        return;
-    }
-
-    if (rest.startsWith("run ")) {
-        String day = rest.substring(4);
+    if (action == "check" || action == "verify") {
+        request.operation = target.verify;
+        out.print(account ? "check " : "verify ");
+    } else if (action == "run") {
+        out.print("sync ");
+    } else if (account && action.startsWith("run ")) {
+        String day = action.substring(4);
         trim_inplace(day);
+
         if (!storage_export_is_datalog_day_name(day.c_str())) {
-            out.println("[SLEEPHQ] bad day; use YYYYMMDD");
+            out.println("bad day; use YYYYMMDD");
             return;
         }
 
-        ExportRequest request{ExportEndpoint::SleepHq, ExportOperation::Sync,
-                              ExportReason::Manual};
-
         copy_cstr(request.day, sizeof(request.day), day.c_str());
-        const bool queued = exports.request(request);
-
-        out.print("[SLEEPHQ] sync day=");
+        out.print("sync day=");
         out.print(day);
         out.print(" ");
-        out.println(queued ? "queued" : "rejected");
+    } else {
+        out.println(account ? "use status, check or run [YYYYMMDD]"
+                            : "use status, verify or run");
         return;
     }
 
-    print_unknown_command(
-        out, "SLEEPHQ",
-        "sync sleephq status, sync sleephq check, sync sleephq run, "
-        "sync sleephq run YYYYMMDD");
+    const char *error = nullptr;
+    const bool queued = exports.request(request, &error);
+    out.println(queued ? "queued" : error ? error : "rejected");
 }
 
 void handle_sync(Print &out, String rest, ExportCoordinator &exports) {
     trim_inplace(rest);
+    to_lower_inplace(rest);
 
-    if (!rest.length() || rest.equalsIgnoreCase("status")) {
-        handle_file_sync(out, "status", exports, ExportEndpoint::Smb);
-        handle_file_sync(out, "status", exports, ExportEndpoint::Nfs);
-        handle_sleephq(out, "status", exports);
+    if (!rest.length() || rest == "status") {
+        for (const auto &target : destinations) handle_destination(out, target, rest, exports);
         return;
     }
 
     int position = 0;
     String endpoint;
     if (!parse_console_arg(rest, position, endpoint)) return;
-    endpoint.toLowerCase();
 
     String action = rest.substring(position);
     trim_inplace(action);
 
-    if (endpoint == "smb" || endpoint == "nfs") {
-        handle_file_sync(out, action, exports,
-                         endpoint == "nfs" ? ExportEndpoint::Nfs : ExportEndpoint::Smb);
-        return;
-    }
-    if (endpoint == "sleephq") {
-        handle_sleephq(out, action, exports);
-        return;
+    for (const auto &target : destinations) {
+        if (endpoint == target.name) return handle_destination(out, target, action, exports);
     }
 
-    print_unknown_command(out, "SYNC",
-                          "sync status, sync smb ..., sync nfs ..., sync sleephq ...");
+    print_unknown_command(out, "SYNC", "sync status, sync smb ..., sync nfs ..., "
+                                       "sync sleephq ..., sync aerivue ...");
 }
 
 }  // namespace

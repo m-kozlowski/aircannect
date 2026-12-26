@@ -59,6 +59,7 @@ struct DisplaySnapshot {
     DisplayExportState smb = DisplayExportState::Disabled;
     DisplayExportState nfs = DisplayExportState::Disabled;
     DisplayExportState sleephq = DisplayExportState::Disabled;
+    DisplayExportState aerivue = DisplayExportState::Disabled;
 
     bool storage_low_space = false;
     uint32_t storage_free_mib = 0;

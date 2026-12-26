@@ -77,11 +77,11 @@ size_t StorageExportInventory::source_size() const {
     return source_count_;
 }
 
-const char *StorageExportInventory::rejected_file_key(const char *path) const {
+const StorageExportInventory::RejectedFile *StorageExportInventory::rejected_file(const char *path) const {
     size_t index = 0;
     if (rejected_files_.empty() || !find_source_index(path, index)) return nullptr;
     for (const auto &file : rejected_files_) {
-        if (file.source_index == index) return file.key;
+        if (file.source_index == index) return &file;
     }
     return nullptr;
 }

@@ -15,71 +15,60 @@
 namespace aircannect {
 namespace {
 
-static constexpr size_t FILE_STATUS_JSON_RESERVE = 1536;
-static constexpr size_t SLEEPHQ_STATUS_JSON_RESERVE = 1024;
-
-void append_file_sync_json(LargeTextBuffer &json,
-                           const StorageSyncStatus &status) {
+template <class Status>
+void append_sync_json(LargeTextBuffer &json, const Status &status, bool enabled) {
     json_add_bool(json, "ok", true, false);
     json_add_string(json, "state", export_state_name(status.state));
-    json_add_bool(json, "enabled", status.enabled);
+    json_add_bool(json, "enabled", enabled);
     json_add_bool(json, "configured", status.configured);
-    json_add_string(json, "endpoint", status.endpoint);
     json_add_bool(json, "network_available", status.network_available);
     json_add_bool(json, "pending", status.pending);
-    json_add_bool(json, "last_run_verify", status.last_run_verify);
-    json_add_bool(json, "last_run_reconcile", status.last_run_reconcile);
-    json_add_string(json, "pending_reason", status.pending_reason);
     json_add_string(json, "error", status.last_error);
     json_add_string(json, "current_path", status.current_path);
-    json_add_int(json, "files_seen", static_cast<long>(status.files_seen));
-    json_add_int(json, "files_uploaded",
-                 static_cast<long>(status.files_uploaded));
-    json_add_int(json, "files_skipped",
-                 static_cast<long>(status.files_skipped));
-    json_add_int(json, "files_failed",
-                 static_cast<long>(status.files_failed));
+
+    json_add_uint64(json, "started_ms", status.started_ms);
+    json_add_uint64(json, "updated_ms", status.updated_ms);
+    json_add_uint64(json, "retry_due_ms", status.retry_due_ms);
+    json_add_uint64(json, "last_failure_epoch", status.last_failure_epoch);
+
+    json_add_uint64(json, "files_uploaded", status.files_uploaded);
     json_add_uint64(json, "bytes_uploaded", status.bytes_uploaded);
     json_add_uint64(json, "last_sync_epoch", status.last_sync_epoch);
-    json_add_int(json, "last_sync_files_seen",
-                 static_cast<long>(status.last_sync_files_seen));
-    json_add_int(json, "last_sync_files_uploaded",
-                 static_cast<long>(status.last_sync_files_uploaded));
-    json_add_int(json, "last_sync_files_skipped",
-                 static_cast<long>(status.last_sync_files_skipped));
-    json_add_int(json, "last_sync_files_failed",
-                 static_cast<long>(status.last_sync_files_failed));
-    json_add_uint64(json, "last_sync_bytes_uploaded",
-                    status.last_sync_bytes_uploaded);
+    json_add_uint64(json, "last_sync_files_uploaded", status.last_sync_files_uploaded);
+    json_add_uint64(json, "last_sync_bytes_uploaded", status.last_sync_bytes_uploaded);
+}
+
+template <class Status>
+void append_file_counts(LargeTextBuffer &json, const Status &status) {
+    json_add_uint64(json, "files_seen", status.files_seen);
+    json_add_uint64(json, "files_skipped", status.files_skipped);
+    json_add_uint64(json, "files_failed", status.files_failed);
+    json_add_uint64(json, "last_sync_files_seen", status.last_sync_files_seen);
+    json_add_uint64(json, "last_sync_files_failed", status.last_sync_files_failed);
+    json_add_uint64(json, "retry_attempt", status.retry_attempt);
+    json_add_string(json, "pending_reason", status.pending_reason);
+}
+
+void append_file_sync_json(LargeTextBuffer &json, const StorageSyncStatus &status) {
+    append_sync_json(json, status, status.enabled);
+    append_file_counts(json, status);
+    json_add_string(json, "endpoint", status.endpoint);
+    json_add_bool(json, "last_run_verify", status.last_run_verify);
+    json_add_bool(json, "last_run_reconcile", status.last_run_reconcile);
+    json_add_uint64(json, "last_sync_files_skipped", status.last_sync_files_skipped);
     json_add_uint64(json, "last_verify_epoch", status.last_verify_epoch);
-    json_add_int(json, "last_verify_files_seen",
-                 static_cast<long>(status.last_verify_files_seen));
-    json_add_uint64(json, "last_reconcile_epoch",
-                    status.last_reconcile_epoch);
-    json_add_int(json, "last_reconcile_files_seen",
-                 static_cast<long>(status.last_reconcile_files_seen));
-    json_add_uint64(json, "last_failure_epoch", status.last_failure_epoch);
+    json_add_uint64(json, "last_verify_files_seen", status.last_verify_files_seen);
+    json_add_uint64(json, "last_reconcile_epoch", status.last_reconcile_epoch);
+    json_add_uint64(json, "last_reconcile_files_seen", status.last_reconcile_files_seen);
     json_add_string(json, "last_failure_error", status.last_failure_error);
-    json_add_int(json, "started_ms", static_cast<long>(status.started_ms));
-    json_add_int(json, "updated_ms", static_cast<long>(status.updated_ms));
-    json_add_int(json, "retry_due_ms",
-                 static_cast<long>(status.retry_due_ms));
-    json_add_int(json, "retry_attempt",
-                 static_cast<long>(status.retry_attempt));
 }
 
 void append_sleephq_sync_json(LargeTextBuffer &json,
                               const ExportSleepHqStatusSnapshot &snapshot) {
     const auto &status = snapshot.sync;
-    json_add_bool(json, "ok", true, false);
-    json_add_string(json, "state", export_state_name(status.state));
-    json_add_bool(json, "enabled", snapshot.enabled);
-    json_add_bool(json, "configured", status.configured);
-    json_add_bool(json, "network_available", status.network_available);
-    json_add_bool(json, "pending", status.pending);
-    json_add_string(json, "pending_reason", status.pending_reason);
-    json_add_string(json, "error", status.last_error);
-    json_add_string(json, "current_path", status.current_path);
+    append_sync_json(json, status, snapshot.enabled);
+    append_file_counts(json, status);
+    json_add_uint64(json, "last_check_epoch", status.last_check_epoch);
     json_add_string(json, "configured_team_id", snapshot.sleephq_team_id);
     json_add_string(json, "device_id", snapshot.sleephq_device_id);
     json_add_string(json, "masks_error", status.masks ? status.masks->error : "");
@@ -110,44 +99,19 @@ void append_sleephq_sync_json(LargeTextBuffer &json,
     json_add_int(json, "invalid_journals", status.invalid_journals);
     json_add_int(json, "first_invalid_day", status.first_invalid_day);
     json_add_int(json, "undated_journals", status.undated_journals);
-    json_add_int(json, "files_seen", static_cast<long>(status.files_seen));
-    json_add_int(json, "files_uploaded",
-                 static_cast<long>(status.files_uploaded));
-    json_add_int(json, "files_skipped",
-                 static_cast<long>(status.files_skipped));
-    json_add_int(json, "files_failed",
-                 static_cast<long>(status.files_failed));
-    json_add_uint64(json, "bytes_uploaded", status.bytes_uploaded);
-    json_add_uint64(json, "last_check_epoch", status.last_check_epoch);
-    json_add_uint64(json, "last_sync_epoch", status.last_sync_epoch);
-    json_add_int(json, "last_sync_files_seen",
-                 static_cast<long>(status.last_sync_files_seen));
-    json_add_int(json, "last_sync_files_uploaded",
-                 static_cast<long>(status.last_sync_files_uploaded));
-    json_add_int(json, "last_sync_files_failed",
-                 static_cast<long>(status.last_sync_files_failed));
-    json_add_uint64(json, "last_sync_bytes_uploaded",
-                    status.last_sync_bytes_uploaded);
-    json_add_uint64(json, "last_failure_epoch", status.last_failure_epoch);
-    json_add_int(json, "retry_due_ms",
-                 static_cast<long>(status.retry_due_ms));
-    json_add_int(json, "retry_attempt",
-                 static_cast<long>(status.retry_attempt));
-    json_add_int(json, "started_ms", static_cast<long>(status.started_ms));
-    json_add_int(json, "updated_ms", static_cast<long>(status.updated_ms));
 }
 
 void append_aerivue_json(LargeTextBuffer &json, const AerivueSyncStatus &status) {
-    json_add_string(json, "state", export_state_name(status.state), false);
-    json_add_bool(json, "enabled", status.enabled);
-    json_add_bool(json, "configured", status.configured);
-    json_add_bool(json, "network_available", status.network_available);
-    json_add_bool(json, "pending", status.pending);
+    append_sync_json(json, status, status.enabled);
     json_add_bool(json, "ready", status.config_generation &&
                   status.completed_check_generation == status.config_generation);
-    json_add_string(json, "error", status.last_error);
+    json_add_bool(json, "checking", status.checking);
     json_add_uint64(json, "last_check_epoch", status.last_check_epoch);
-    json_add_uint64(json, "retry_due_ms", status.retry_due_ms);
+
+    json_add_string(json, "rejected_day", status.cpap_refusal.day);
+    json_add_string(json, "rejected_reason", status.cpap_refusal.reason);
+    json_add_string(json, "rejected_oximetry_day", status.oximetry_refusal.day);
+    json_add_string(json, "rejected_oximetry_reason", status.oximetry_refusal.reason);
 }
 
 bool send_status_json(AsyncWebServerRequest *request, LargeTextBuffer &json) {
@@ -178,14 +142,14 @@ bool ExportHttpController::begin(ExportCoordinator &coordinator, ReportTask &rep
 }
 
 void ExportHttpController::register_routes(HttpRouteRegistry &server) {
-    const auto register_sync = [&](const String &base, ExportEndpoint endpoint) {
+    const auto register_sync = [&](const String &base, ExportEndpoint endpoint,
+                                   ExportOperation verify) {
         server.on(AsyncURIMatcher::exact(base + "/start"), HTTP_POST,
                   [this, endpoint](AsyncWebServerRequest *request) {
             send_request(request, endpoint, ExportOperation::Sync);
         });
 
-        const bool account = endpoint == ExportEndpoint::SleepHq;
-        const auto verify = account ? ExportOperation::Check : ExportOperation::Reconcile;
+        const bool account = verify == ExportOperation::Check;
 
         server.on(AsyncURIMatcher::exact(base + (account ? "/check" : "/verify")), HTTP_POST,
                   [this, endpoint, verify](AsyncWebServerRequest *request) {
@@ -193,15 +157,15 @@ void ExportHttpController::register_routes(HttpRouteRegistry &server) {
         });
 
         server.on(AsyncURIMatcher::exact(base + "/status"), HTTP_GET,
-                  [this, endpoint](AsyncWebServerRequest *request) {
-            if (endpoint == ExportEndpoint::SleepHq) send_sleephq_sync_status(request);
-            else send_file_status(request, endpoint);
+                  [this, endpoint, account](AsyncWebServerRequest *request) {
+            send_status(request, endpoint, account);
         });
     };
 
-    register_sync("/api/storage/sync", ExportEndpoint::Smb);
-    register_sync("/api/nfs/sync", ExportEndpoint::Nfs);
-    register_sync("/api/sleephq/sync", ExportEndpoint::SleepHq);
+    register_sync("/api/storage/sync", ExportEndpoint::Smb, ExportOperation::Reconcile);
+    register_sync("/api/nfs/sync", ExportEndpoint::Nfs, ExportOperation::Reconcile);
+    register_sync("/api/sleephq/sync", ExportEndpoint::SleepHq, ExportOperation::Check);
+    register_sync("/api/aerivue/sync", ExportEndpoint::Aerivue, ExportOperation::Check);
 }
 
 bool ExportHttpController::build_status_snapshot(LargeTextBuffer &json) {
@@ -254,8 +218,8 @@ void ExportHttpController::send_request(AsyncWebServerRequest *request,
                   "{\"ok\":true,\"queued\":true}");
 }
 
-void ExportHttpController::send_file_status(AsyncWebServerRequest *request,
-                                            ExportEndpoint endpoint) const {
+void ExportHttpController::send_status(AsyncWebServerRequest *request, ExportEndpoint endpoint,
+                                       bool account) const {
     if (!coordinator_) {
         request->send(503, "application/json",
                       "{\"ok\":false,\"error\":\"sync_unavailable\"}");
@@ -263,58 +227,50 @@ void ExportHttpController::send_file_status(AsyncWebServerRequest *request,
     }
 
     LargeTextBuffer json;
-    json.reserve(FILE_STATUS_JSON_RESERVE);
+    json.reserve(1536);
     json = "{";
-    append_file_sync_json(json, coordinator_->file_status(endpoint));
-    json += '}';
+    if (endpoint == ExportEndpoint::SleepHq) {
+        append_sleephq_sync_json(json, coordinator_->sleephq_snapshot());
+    } else if (endpoint == ExportEndpoint::Aerivue) {
+        append_aerivue_json(json, coordinator_->aerivue_status());
+    } else {
+        append_file_sync_json(json, coordinator_->file_status(endpoint));
+    }
 
+    if (account && request->hasParam("sources") && !append_oximetry_sources(json)) {
+        request->send(503);
+        return;
+    }
+    json += '}';
     (void)send_status_json(request, json);
 }
 
-void ExportHttpController::send_sleephq_sync_status(
-    AsyncWebServerRequest *request) const {
-    if (!coordinator_) {
-        request->send(503, "application/json",
-                      "{\"ok\":false,\"error\":\"sleephq_unavailable\"}");
-        return;
+bool ExportHttpController::append_oximetry_sources(LargeTextBuffer &json) const {
+    json += ",\"oximetry_sources\":[";
+    OximetrySensorDevice known[AC_OXIMETRY_SENSOR_MAX_KNOWN];
+    const size_t count = sensors_->known_sensors(known, AC_OXIMETRY_SENSOR_MAX_KNOWN);
+    std::vector<std::string, LargeAllocator<std::string>> ids;
+    auto add = [&](const char *id, const char *label) {
+        if (strcmp(id, "udp") == 0 || std::find(ids.begin(), ids.end(), id) != ids.end()) return;
+        if (!ids.empty()) json += ',';
+        ids.emplace_back(id);
+        json += '{';
+        json_add_string(json, "id", id, false);
+        json_add_string(json, "name", label[0] ? label : id);
+        json += '}';
+    };
+    try {
+        char id[17];
+        for (size_t i = 0; i < count; ++i)
+            if (oximetry_ble_source(known[i].addr, id)) add(id, known[i].name);
+        const auto devices = reports_->oximetry_devices();
+        if (devices) for (const auto &entry : devices->entries)
+            add(entry.device, entry.serial);
+    } catch (const std::bad_alloc &) {
+        return false;
     }
-
-    const ExportSleepHqStatusSnapshot snapshot =
-        coordinator_->sleephq_snapshot();
-    LargeTextBuffer json;
-    json.reserve(SLEEPHQ_STATUS_JSON_RESERVE);
-    json = "{";
-    append_sleephq_sync_json(json, snapshot);
-    if (request->hasParam("sources")) {
-        json += ",\"oximetry_sources\":[";
-        OximetrySensorDevice known[AC_OXIMETRY_SENSOR_MAX_KNOWN];
-        const size_t count = sensors_->known_sensors(known, AC_OXIMETRY_SENSOR_MAX_KNOWN);
-        std::vector<std::string, LargeAllocator<std::string>> ids;
-        auto add = [&](const char *id, const char *label) {
-            if (strcmp(id, "udp") == 0 || std::find(ids.begin(), ids.end(), id) != ids.end()) return;
-            if (!ids.empty()) json += ',';
-            ids.emplace_back(id);
-            json += '{';
-            json_add_string(json, "id", id, false);
-            json_add_string(json, "name", label[0] ? label : id);
-            json += '}';
-        };
-        try {
-            char id[17];
-            for (size_t i = 0; i < count; ++i)
-                if (oximetry_ble_source(known[i].addr, id)) add(id, known[i].name);
-            const auto devices = reports_->oximetry_devices();
-            if (devices) for (const auto &entry : devices->entries)
-                add(entry.device, entry.serial);
-        } catch (const std::bad_alloc &) {
-            request->send(503);
-            return;
-        }
-        json += ']';
-    }
-    json += '}';
-
-    (void)send_status_json(request, json);
+    json += ']';
+    return true;
 }
 
 }  // namespace aircannect

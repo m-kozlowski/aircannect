@@ -7,6 +7,7 @@
 #include "export_upload_reader.h"
 #include "hex_util.h"
 #include "json_util.h"
+#include "large_json_allocator.h"
 #include "runtime_clock.h"
 #include "storage_export_state_batch.h"
 #include "string_util.h"
@@ -77,6 +78,7 @@ void AerivueSyncEngine::rearm_oximetry() {
     status_.oximetry_generation = originals_ && config_.oximetry_source[0] ? oximetry_generation_ : 0;
     status_.prefer_oximetry_bin = config_.prefer_oximetry_bin;
     status_.oximetry_deadline = 0;
+    if (!status_.oximetry_generation) status_.oximetry_refusal = {};
 }
 
 bool AerivueSyncEngine::current() const {
@@ -149,6 +151,7 @@ bool AerivueSyncEngine::request_check() {
 
     status_.pending = true;
     status_.state = ExportState::Pending;
+    status_.checking = true;
     status_.retry_due_ms = 0;
     return true;
 }
@@ -210,6 +213,7 @@ ExportStep AerivueSyncEngine::check_account() {
 
     status_.completed_check_generation = status_.config_generation;
     status_.last_check_epoch = storage_export_current_epoch_seconds_or_zero();
+    status_.checking = false;
     Log::logf(CAT_EXPORT, LOG_INFO, "[AERIVUE] check ok\n");
 
     if (resume_after_check_) {
@@ -221,6 +225,12 @@ ExportStep AerivueSyncEngine::check_account() {
 
 ExportStep AerivueSyncEngine::next(Work work) {
     work_ = work;
+    if (work == Work::Upload) {
+        const auto &files = journal_.batch.files;
+        while (cursor_ < files.size() && files[cursor_].outcome != Outcome::Pending) ++cursor_;
+        copy_cstr(status_.current_path, sizeof(status_.current_path),
+                  cursor_ < files.size() ? files[cursor_].path : "");
+    }
     return ExportStep::Working;
 }
 
@@ -234,6 +244,7 @@ void AerivueSyncEngine::reset_run() {
     reading_.reset();
     writing_.reset();
     status_.durable_state_pending = false;
+    status_.current_path[0] = 0;
     receipt_path_[0] = 0;
 
     journal_ = {};
@@ -259,13 +270,65 @@ ExportStep AerivueSyncEngine::complete() {
     sync_.reset();
     retry_attempt_ = 0;
     status_.last_error[0] = 0;
+    status_.updated_ms = millis();
+    status_.checking = false;
     status_.pending = false;
     status_.state = ExportState::Idle;
     return ExportStep::Idle;
 }
 
+ExportStep AerivueSyncEngine::finish_sync() {
+    status_.last_sync_epoch = storage_export_current_epoch_seconds_or_zero();
+    status_.last_sync_files_uploaded = status_.files_uploaded;
+    status_.last_sync_bytes_uploaded = status_.bytes_uploaded;
+
+    // Checks, interrupted runs and work for another day cannot clear a refusal.
+    if (sync_ && !saw_refusal_) {
+        auto &refusal = sync_->reason == ExportReason::Oximetry
+            ? status_.oximetry_refusal : status_.cpap_refusal;
+        const auto &days = sync_->session_days;
+        const bool covered = sync_->reason == ExportReason::PostTherapy
+            ? days && std::find(days->begin(), days->end(), refusal.day) != days->end()
+            : !*sync_->day || !strcmp(sync_->day, refusal.day);
+
+        if (covered) refusal = {};
+    }
+    return complete();
+}
+
+void AerivueSyncEngine::note_refusal(const char *reason) {
+    const auto &batch = journal_.batch;
+    auto &refusal = batch.oximetry() ? status_.oximetry_refusal : status_.cpap_refusal;
+    if (sync_ && (sync_->reason == ExportReason::Oximetry) == batch.oximetry()) saw_refusal_ = true;
+    copy_cstr(refusal.day, sizeof(refusal.day), batch.day);
+
+    // Keep the full explanation in the receipt. The status also goes to
+    // the console and SSE, so omit account details and bound the excerpt.
+    if (!reason || !*reason || strchr(reason, '@') || strstr(reason, "avu_") ||
+        (*config_.key && strstr(reason, config_.key))) {
+        reason = "refused";
+    }
+    size_t n = std::min(strlen(reason), sizeof(refusal.reason) - 1);
+    while (n && (reason[n] & 0xc0) == 0x80) --n;
+    for (size_t i = 0; i < n; ++i) {
+        refusal.reason[i] = static_cast<unsigned char>(reason[i]) < 32 ? ' ' : reason[i];
+    }
+    refusal.reason[n] = 0;
+}
+
+void AerivueSyncEngine::note_saved_refusal(const StorageExportInventory::RejectedFile &file) {
+    const char *details = strchr(file.record.c_str(), '\n');
+    LargeJsonAllocator allocator;
+    JsonDocument doc(&allocator);
+    const bool parsed = details && !deserializeJson(doc, details + 1);
+    note_refusal(parsed ? doc["reason"].as<const char *>() : nullptr);
+}
+
 ExportStep AerivueSyncEngine::fail(const char *error, uint32_t delay) {
     copy_cstr(status_.last_error, sizeof(status_.last_error), error);
+    status_.last_failure_epoch = storage_export_current_epoch_seconds_or_zero();
+    status_.updated_ms = millis();
+    status_.checking = false;
     const bool denied = !strcmp(error, "http_401") || !strcmp(error, "http_403");
     if (work_ == Work::Check || denied) status_.completed_check_generation = 0;
 
@@ -337,6 +400,11 @@ ExportStep AerivueSyncEngine::step() try {
 
     if (status_.state == ExportState::Pending) {
         status_.state = ExportState::Working;
+        status_.checking = work_ == Work::Check;
+        status_.started_ms = millis();
+        status_.files_uploaded = 0;
+        status_.bytes_uploaded = 0;
+        saw_refusal_ = false;
         if (sync_) {
             const auto reason = sync_->reason == ExportReason::PostTherapy ? "post_therapy"
                 : sync_->reason == ExportReason::IdleBackfill ? "idle_backfill"
@@ -460,7 +528,7 @@ ExportStep AerivueSyncEngine::checkpoint(Work after) {
     if (!writing_) return fail("journal_encode_failed");
 
     receipt_path_[0] = 0;
-    work_ = after;
+    next(after);
     return persist();
 }
 
@@ -539,7 +607,7 @@ ExportStep AerivueSyncEngine::select() {
 
     if (selected_ || selection_.files.empty()) {
         selection_ = {};
-        return complete();
+        return selected_ ? finish_sync() : complete();
     }
 
     selected_ = preparing_ = true;
@@ -607,7 +675,7 @@ ExportStep AerivueSyncEngine::plan() {
             if (!batch.add(item.path)) return fail("invalid_import_path");
             return ExportStep::Working;
         case Result::Done:
-            if (batch.files.empty()) return complete();
+            if (batch.files.empty()) return finish_sync();
             break;
     }
 
@@ -631,7 +699,7 @@ ExportStep AerivueSyncEngine::oximetry_day() {
 
     // A single publication cannot discharge another day's noon deadline.
     if (!oximetry_ && !*sync_->day) status_.oximetry_deadline = 0;
-    if (day->rows.empty() && !*day->sweep_day) return complete();
+    if (day->rows.empty() && !*day->sweep_day) return finish_sync();
 
     oximetry_.emplace().begin(std::move(*day), config_.prefer_oximetry_bin);
     return next(Work::OximetrySource);
@@ -652,7 +720,7 @@ ExportStep AerivueSyncEngine::oximetry_source() {
         auto &deadline = status_.oximetry_deadline;
         if (due && (!deadline || due < deadline)) deadline = due;
 
-        return *plan.sweep_day() ? next(Work::OximetryDay) : complete();
+        return *plan.sweep_day() ? next(Work::OximetryDay) : finish_sync();
     }
 
     if (!journal_.batch.select(plan.inventory_day(), source)) return fail("invalid_recording_day");
@@ -811,8 +879,11 @@ ExportStep AerivueSyncEngine::inspect() {
         const auto key = journal_.rejection_key();
         if (key.empty()) return fail("submission_key_invalid");
         for (const auto &file : files) {
-            const auto *rejected = owner(file).rejected_file_key(file.path);
-            if (rejected && key == rejected) return next(saved_ ? Work::Remove : Work::Select);
+            const auto *rejected = owner(file).rejected_file(file.path);
+            if (rejected && key == rejected->key) {
+                note_saved_refusal(*rejected);
+                return next(saved_ ? Work::Remove : Work::Select);
+            }
         }
 
         preparing_ = false;
@@ -866,8 +937,11 @@ ExportStep AerivueSyncEngine::inspect() {
         return fail(error_);
     }
 
-    const auto *rejected = snapshot.rejected_file_key(file.path);
-    if (rejected && journal_.rejection_key(&file) == rejected) return ExportStep::Working;
+    const auto *rejected = snapshot.rejected_file(file.path);
+    if (rejected && journal_.rejection_key(&file) == rejected->key) {
+        note_saved_refusal(*rejected);
+        return ExportStep::Working;
+    }
 
     file.included = true;
     changed_ |= !entry.local_state_complete;
@@ -882,7 +956,6 @@ ExportStep AerivueSyncEngine::inspect() {
 
 ExportStep AerivueSyncEngine::upload() {
     auto &files = journal_.batch.files;
-    while (cursor_ < files.size() && files[cursor_].outcome != Outcome::Pending) ++cursor_;
     if (cursor_ == files.size()) {
         const bool stored = std::any_of(files.begin(), files.end(),
                                        [](const File &f) { return f.outcome == Outcome::Stored; });
@@ -1021,6 +1094,8 @@ ExportStep AerivueSyncEngine::receipts() {
             if (!batch.add(receipt_path_, file.path, file.size, file.modified)) {
                 return fail("receipt_alloc_failed");
             }
+            ++status_.files_uploaded;
+            status_.bytes_uploaded += file.size - file.offset;
             continue;
         }
 
@@ -1028,6 +1103,7 @@ ExportStep AerivueSyncEngine::receipts() {
             deferred_ = true;
             header += "deferred\t";
         } else {
+            note_refusal(file.reason.c_str());
             header += "failed_file\t";
             header += file.outcome == Outcome::ImportFailed
                 ? failed_import.c_str() : journal_.rejection_key(&file).c_str();

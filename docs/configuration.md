@@ -195,16 +195,14 @@ to the Wi-Fi gateway and retries with backoff.
 | `shq_oxi` | Empty, `auto`, `udp`, or an oximeter source ID | `auto` | Oximetry to upload separately from CPAP. Empty disables it. |
 | `shq_oxi_format` | `csv`, `bin` | `csv` | CSV uses corrected time. BIN keeps the oximeter's clock and statistics. In BIN mode, oximeters with recording downloads enabled send only BIN; other sources use CSV if no BIN is available. |
 
-## Aerivue
-
-This build checks account access only. It does not upload recordings.
+## Aerivue Sync
 
 | Key | Values | Default | Description |
 | --- | --- | --- | --- |
-| `aer_en` | boolean | `off` | Check the account at startup. Requires an upload key. |
+| `aer_en` | boolean | `off` | Upload nights to Aerivue. Requires an upload key. |
 | `aer_key` | Upload key | empty | Create a key under **Connections** in Aerivue. |
 | `aer_oxi` | Empty, `auto`, `udp`, or an oximeter source ID | `auto` | Oximetry source. Empty disables oximetry. |
-| `aer_oxi_format` | `csv`, `bin` | `csv` | CSV uses corrected time. BIN keeps the oximeter's clock. |
+| `aer_oxi_format` | `csv`, `bin` | `csv` | CSV uses corrected time. BIN keeps the oximeter's clock. In BIN mode, devices with recording downloads enabled wait for the original BIN. Other sources can send CSV. |
 
 ## Logging
 

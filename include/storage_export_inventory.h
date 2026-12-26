@@ -79,7 +79,11 @@ public:
     const char *str_content_hash() const { return str_content_hash_; }
     const char *rejected_submission() const { return rejected_submission_; }
     const auto &rejected_files() const { return rejected_files_; }
-    const char *rejected_file_key(const char *path) const;
+    const RejectedFile *rejected_file(const char *path) const;
+    const char *rejected_file_key(const char *path) const {
+        const auto *file = rejected_file(path);
+        return file ? file->key : nullptr;
+    }
     bool separate_imports() const { return split_import_ || !rejected_files_.empty(); }
     bool receipt_path(const char *logical, char *out, size_t capacity) const;
 

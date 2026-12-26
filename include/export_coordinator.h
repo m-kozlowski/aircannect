@@ -38,6 +38,7 @@ public:
     bool endpoint_status_snapshot(ExportStatusSnapshot &out) const;
     StorageSyncStatus file_status(ExportEndpoint endpoint) const;
     ExportSleepHqStatusSnapshot sleephq_snapshot() const;
+    AerivueSyncStatus aerivue_status() const;
 
     // external requests
     static const char *reconcile_block_reason();

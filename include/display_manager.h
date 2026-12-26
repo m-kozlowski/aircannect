@@ -63,7 +63,7 @@ private:
     void draw_page_indicator(uint8_t page, uint8_t count);
     void draw_status_page(const char *title, uint16_t title_color,
                           uint8_t title_size, const StatusRow *rows,
-                          uint8_t count, uint8_t part);
+                          uint8_t count, uint8_t part, bool pair_exports = false);
 
     Field &next_field();
     void flush_fields(bool full);

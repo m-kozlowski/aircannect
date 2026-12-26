@@ -461,7 +461,7 @@ static constexpr AppConfigFieldDescriptor CONFIG_FIELDS[] = {
 
     {"aer_en", AppConfigFieldId::AerivueEnabled, AppConfigGroup::Aerivue, 10,
      AppConfigFieldType::Bool, PROVISIONABLE, AC_CONFIG_DIRTY_AERIVUE_SYNC,
-     "Aerivue", "Check the Aerivue account at startup.", nullptr, 0, -1,
+     "Aerivue export", "Upload data to Aerivue.", nullptr, 0, -1,
      AC_CFG_OFFSET(aerivue_enabled)},
     {"aer_key", AppConfigFieldId::AerivueKey, AppConfigGroup::Aerivue, 20,
      AppConfigFieldType::Secret, SECRET_PROVISIONABLE, AC_CONFIG_DIRTY_AERIVUE_SYNC,

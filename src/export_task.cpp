@@ -594,25 +594,29 @@ bool ExportTask::status_snapshot(ExportStatusSnapshot &out) const {
     return true;
 }
 
-StorageSyncStatus ExportTask::file_status(ExportEndpoint endpoint) const {
-    StorageSyncStatus out;
+template <class Status>
+Status ExportTask::published_status(Status ExportStatusSnapshot::*member) const {
+    Status out;
     if (runtime_ && status_lock_ &&
         xSemaphoreTake(status_lock_, pdMS_TO_TICKS(20)) == pdTRUE) {
-        if (endpoint == ExportEndpoint::Smb) out = runtime_->published.smb;
-        if (endpoint == ExportEndpoint::Nfs) out = runtime_->published.nfs;
+        out = runtime_->published.*member;
         xSemaphoreGive(status_lock_);
     }
     return out;
 }
 
+StorageSyncStatus ExportTask::file_status(ExportEndpoint endpoint) const {
+    if (endpoint == ExportEndpoint::Smb) return published_status(&ExportStatusSnapshot::smb);
+    if (endpoint == ExportEndpoint::Nfs) return published_status(&ExportStatusSnapshot::nfs);
+    return {};
+}
+
 ExportSleepHqStatusSnapshot ExportTask::sleephq_status() const {
-    ExportSleepHqStatusSnapshot out;
-    if (runtime_ && status_lock_ &&
-        xSemaphoreTake(status_lock_, pdMS_TO_TICKS(20)) == pdTRUE) {
-        out = runtime_->published.sleephq;
-        xSemaphoreGive(status_lock_);
-    }
-    return out;
+    return published_status(&ExportStatusSnapshot::sleephq);
+}
+
+AerivueSyncStatus ExportTask::aerivue_status() const {
+    return published_status(&ExportStatusSnapshot::aerivue);
 }
 
 #if AC_STACK_PROFILE_ENABLED

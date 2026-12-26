@@ -31,7 +31,7 @@ void ManagementConsole::print_help(Print &out, const String &topic_arg) {
         out.println("  oxi               oximetry source and BLE injector status");
         out.println("  report            therapy report preparation and catalog");
         out.println("  storage           persistent storage and file operations");
-        out.println("  sync              SMB, NFS and SleepHQ export operations");
+        out.println("  sync              SMB, NFS, SleepHQ and Aerivue exports");
         out.println("  ota               AirCANnect firmware OTA status");
         out.println("  resmed-ota        AS11 firmware upload/apply workflow");
         return;
@@ -147,7 +147,7 @@ void ManagementConsole::print_help(Print &out, const String &topic_arg) {
 
     if (topic == "sync") {
         out.println("[HELP sync]");
-        out.println("  sync                      show SMB, NFS and SleepHQ status");
+        out.println("  sync                      show status of all exports");
         out.println("  sync smb [status]         show SMB sync status");
         out.println("  sync smb verify           verify the SMB destination");
         out.println("  sync smb run              queue an SMB sync");
@@ -158,6 +158,10 @@ void ManagementConsole::print_help(Print &out, const String &topic_arg) {
         out.println("  sync sleephq check        check SleepHQ connectivity");
         out.println("  sync sleephq run          queue a SleepHQ sync");
         out.println("  sync sleephq run YYYYMMDD sync one DATALOG day");
+        out.println("  sync aerivue [status]     show Aerivue sync status");
+        out.println("  sync aerivue check        check the saved Aerivue key");
+        out.println("  sync aerivue run          queue an Aerivue sync");
+        out.println("  sync aerivue run YYYYMMDD sync one DATALOG day");
         return;
     }
 

@@ -116,6 +116,7 @@ public:
     bool status_snapshot(ExportStatusSnapshot &out) const;
     StorageSyncStatus file_status(ExportEndpoint endpoint) const;
     ExportSleepHqStatusSnapshot sleephq_status() const;
+    AerivueSyncStatus aerivue_status() const;
 #if AC_STACK_PROFILE_ENABLED
     uint32_t stack_high_water_bytes() const;
 #endif
@@ -173,6 +174,8 @@ private:
     // status publication
     bool publish_work_claim();
     void publish_status();
+    template <class Status>
+    Status published_status(Status ExportStatusSnapshot::*member) const;
 
     Runtime *runtime_ = nullptr;
     TaskHandle_t task_ = nullptr;

@@ -25,8 +25,9 @@ public:
 private:
     void send_request(AsyncWebServerRequest *request, ExportEndpoint endpoint,
                       ExportOperation operation) const;
-    void send_file_status(AsyncWebServerRequest *request, ExportEndpoint endpoint) const;
-    void send_sleephq_sync_status(AsyncWebServerRequest *request) const;
+    void send_status(AsyncWebServerRequest *request, ExportEndpoint endpoint,
+                     bool account) const;
+    bool append_oximetry_sources(LargeTextBuffer &json) const;
 
     // Main loop only. Keep the combined SSE snapshot off its stack.
     std::unique_ptr<ExportStatusSnapshot, decltype(&LargeObject::destroy<ExportStatusSnapshot>)>

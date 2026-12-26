@@ -2,7 +2,7 @@
 # AirCANnect
 
 ESP32 bridge for ResMed AirSense 11 / AirCurve 11 / AirMini CPAP.
-Gets every night's therapy and oximetry data into OSCAR and SleepHQ
+Gets every night's therapy and oximetry data into OSCAR, SleepHQ and Aerivue
 automatically.
 
 Using an AirSense 10? See [AirBridge](https://github.com/m-kozlowski/airbridge).
@@ -35,13 +35,13 @@ See [hardware](docs/hardware.md) for supported boards.
   - record therapy and oximetry to ResMed-style EDF files on SD card
   - automatically copy each night to an SMB or NFS share on your PC, Mac,
     or NAS, ready to import into OSCAR
-  - automatically upload each night to SleepHQ
+  - automatically upload each night to SleepHQ, Aerivue or both
   - browse and download the recorded files in the Web UI
 - **Oximetry**
   - Bluetooth oximeters: O2Ring, O2Ring-S, SHQO2Pro, Checkme O2, Checkme O2 Max,
     Nonin 3150, POD-1W, S5W, ACCARE WS20A, standard PLX/HR sensors
   - other sources over [UDP](docs/udp_oximetry.md)
-  - SpO2 and pulse reach OSCAR, SleepHQ, and night reports together with the
+  - SpO2 and pulse reach OSCAR, SleepHQ, Aerivue and night reports with the
     therapy data, time-synchronized
   - download overnight recordings from O2Ring and Checkme O2 family oximeters,
     with their timestamps corrected to match the therapy data

@@ -563,27 +563,30 @@ uint8_t DisplayManager::idle_page_count() const {
 
 void DisplayManager::render_idle_dashboard(
     const DisplaySnapshot &snapshot, uint8_t part) {
+    const auto destination = [](const char *name, DisplayExportState state) {
+        StatusRow row{name, {}, export_state_color(state)};
+        snprintf(row.value, sizeof(row.value), "%s", export_state_text(state));
+        return row;
+    };
+
     StatusRow rows[] = {
         {"AIR11", {}, air11_state_color(snapshot.air11)},
         {snapshot.wifi == DisplayWifiState::SoftAp ? "WI-FI AP" : "WI-FI",
          {}, snapshot.wifi == DisplayWifiState::Offline ? COLOR_ERROR : COLOR_TEXT},
-        {"SMB", {}, export_state_color(snapshot.smb)},
-        {"NFS", {}, export_state_color(snapshot.nfs)},
-        {"SLEEPHQ", {}, export_state_color(snapshot.sleephq)},
+        destination("SMB", snapshot.smb),
+        destination("NFS", snapshot.nfs),
+        destination("SLEEPHQ", snapshot.sleephq),
+        destination("AERIVUE", snapshot.aerivue),
     };
+
     snprintf(rows[0].value, sizeof(rows[0].value), "%s",
              air11_state_text(snapshot.air11));
     snprintf(rows[1].value, sizeof(rows[1].value), "%s",
              snapshot.wifi_value[0] ? snapshot.wifi_value : "--");
-    snprintf(rows[2].value, sizeof(rows[2].value), "%s",
-             export_state_text(snapshot.smb));
-    snprintf(rows[3].value, sizeof(rows[3].value), "%s",
-             export_state_text(snapshot.nfs));
-    snprintf(rows[4].value, sizeof(rows[4].value), "%s",
-             export_state_text(snapshot.sleephq));
 
-    draw_status_page(snapshot.local_time, COLOR_TEXT,
-                     device_->width() >= 220 ? 5 : 4, rows, std::size(rows), part);
+    const bool wide = device_->width() >= 220;
+    draw_status_page(snapshot.local_time, COLOR_TEXT, wide ? 5 : 4,
+                     rows, std::size(rows), part, wide);
 }
 
 void DisplayManager::render_idle_latest(const DisplaySnapshot &snapshot,
@@ -661,25 +664,37 @@ void DisplayManager::render_idle_period(const DisplaySnapshot &snapshot,
 
 void DisplayManager::draw_status_page(const char *title, uint16_t title_color,
                                       uint8_t title_size, const StatusRow *rows,
-                                      uint8_t count, uint8_t part) {
-    // Compact displays keep the first two rows on one page and the
-    // remaining rows together on the next, including all three exports.
+                                      uint8_t count, uint8_t part, bool pair_exports) {
+    // Compact displays keep the first two fields on a separate page.
     const uint8_t first = part ? 2 : 0;
-    const uint8_t row_count = compact_layout_ && !part ? 2 : count - first;
+    const uint8_t end = compact_layout_ && !part ? 2 : count;
+    const uint8_t full_width = pair_exports ? 2 : end;
+    const uint8_t lines = full_width - first + (end - full_width + 1) / 2;
+
     const int16_t height = device_->height();
     const int16_t margin = device_->width() / 20;
-    const int16_t header_height = compact_layout_
-        ? (row_count == 3 ? 24 : 32) : height / (title_size >= 4 ? 4 : 5);
+    const int16_t header_height = compact_layout_ ? 32 : height / (title_size >= 4 ? 4 : 5);
     const int16_t footer = compact_layout_ ? 12 : margin;
-    const int16_t row_height = (height - header_height - footer) / row_count;
+    const int16_t row_height = (height - header_height - footer) / lines;
 
     draw_centered(compact_layout_ ? 6 : margin, title, title_color,
                   compact_layout_ ? 2 : title_size);
 
-    for (uint8_t i = 0; i < row_count; ++i) {
-        const StatusRow &row = rows[first + i];
-        draw_status_row(header_height + i * row_height, row_height,
+    for (uint8_t i = first; i < full_width; ++i) {
+        const StatusRow &row = rows[i];
+        draw_status_row(header_height + (i - first) * row_height, row_height,
                         row.label, row.value, row.color);
+    }
+
+    const int16_t column = device_->width() / 2 - margin;
+    for (uint8_t i = full_width; i < end; ++i) {
+        const StatusRow &row = rows[i];
+        const uint8_t pos = i - full_width;
+        const int16_t x = margin + (pos % 2) * (column + 2);
+        const int16_t y = header_height + (full_width - first + pos / 2) * row_height;
+
+        draw_panel(x, y + 2, column - 2, row_height - 4,
+                   row.label, row.value, row.color, 2);
     }
 }
 
