@@ -1120,11 +1120,12 @@ bool StorageSyncEngine::plan_file_locked(const StorageExportPlannerItem &item) {
         fail_locked("remote_path_failed");
         return false;
     }
-    if (run_kind_is_reconcile(current_run_kind_)) {
-        phase_ = WorkPhase::ResolveRemoteFile;
-        return true;
-    }
-    phase_ = WorkPhase::EnsureRemoteDir;
+
+    // A matching remote size cannot confirm a newer local revision.
+    phase_ = run_kind_is_reconcile(current_run_kind_) && !item.force_export
+        ? WorkPhase::ResolveRemoteFile
+        : WorkPhase::EnsureRemoteDir;
+
     return true;
 }
 

@@ -251,7 +251,7 @@ StorageExportPlannerResult StorageExportPlanner::next_full_card(
                 if (!day_inventory_->entry(source_index, entry)) continue;
                 if (build_file_item(entry,
                                     day_name_,
-                                    false,
+                                    entry.local_state_stale,
                                     out,
                                     error_out,
                                     error_out_size)) {
@@ -306,7 +306,7 @@ StorageExportPlannerResult StorageExportPlanner::next_full_card(
             if (!catalog_->entry(source_index, entry)) continue;
             if (build_file_item(entry,
                                 nullptr,
-                                false,
+                                entry.local_state_stale,
                                 out,
                                 error_out,
                                 error_out_size)) {
