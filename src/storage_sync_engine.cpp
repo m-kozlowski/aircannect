@@ -2160,20 +2160,31 @@ ExportStep StorageSyncEngine::step() {
 
 StorageSyncStatus StorageSyncEngine::status() const {
     StorageSyncStatus out;
+    bool saving_result;
+
     if (lock(20)) {
         out = status_;
+        saving_result = metadata_save_pending_;
         out.retry_due_ms = retry_due_ms_;
         out.retry_attempt = retry_attempt_;
         out.network_available = network_available_.load();
         unlock();
     } else {
         const StorageSyncRuntimeStatus runtime = runtime_status();
+        saving_result = runtime.durable_state_pending;
         out.state = runtime.state;
         out.pending = runtime.pending;
         out.enabled = runtime.enabled;
         out.configured = runtime.configured;
         out.network_available = runtime.network_available;
     }
+
+    // ExportTask still blocks other exports until the meta.state write finishes.
+    if (saving_result) {
+        out.pending = true;
+        if (out.state == StorageSyncState::Idle) out.state = StorageSyncState::Working;
+    }
+
     if (out.last_sync_epoch != 0 &&
         out.last_sync_epoch > out.last_verify_epoch) {
         out.last_verify_epoch = out.last_sync_epoch;
