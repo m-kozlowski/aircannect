@@ -77,8 +77,12 @@ private:
         Mkdir,
         TestWrite,
         Open,
+        RemovePartial,
+        Reopen,
         Write,
+        Flush,
         Close,
+        Publish,
         Disconnect,
     };
 
@@ -102,6 +106,11 @@ private:
         char *error_out,
         size_t error_out_size);
     void clear_operation();
+
+    StorageRemoteResult step_file_action(
+        OperationKind kind, char *error, size_t size,
+        const BackgroundOperationControl *control);
+
     StorageRemoteResult step_mkdir(
         const char *remote_path,
         char *error_out,
@@ -136,8 +145,6 @@ private:
     char resolved_server_[AC_STORAGE_REMOTE_HOST_MAX] = {};
 
     smb2_context *ctx_ = nullptr;
-    struct smb2fh *writer_ = nullptr;
-    struct smb2fh *closing_writer_ = nullptr;
     StorageSmbPendingOperation *operation_ = nullptr;
     OperationKind operation_kind_ = OperationKind::None;
     int configured_socket_ = -1;
@@ -149,6 +156,9 @@ private:
     size_t ensure_cursor_ = 0;
     EnsureDirectoryPhase ensure_phase_ = EnsureDirectoryPhase::Idle;
 
+    struct smb2fh *writer_ = nullptr;
+    char temporary_[AC_STORAGE_REMOTE_PATH_MAX + sizeof(".aircannect-smb-000000000000.part")] = {};
+    char destination_[AC_STORAGE_REMOTE_PATH_MAX] = {};
     const uint8_t *write_data_ = nullptr;
     size_t write_size_ = 0;
     size_t write_offset_ = 0;

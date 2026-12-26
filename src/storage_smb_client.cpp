@@ -1,6 +1,7 @@
 #include "storage_smb_client.h"
 
 #include <Arduino.h>
+#include <esp_mac.h>
 #include <esp_random.h>
 
 #include <errno.h>
@@ -29,14 +30,13 @@ namespace aircannect {
 
 struct StorageSmbAsyncResult {
     bool finished = false;
-    bool orphaned = false;
     int status = 0;
     void *result = nullptr;
 };
 
 struct StorageSmbPendingOperation {
     StorageSmbAsyncResult callback;
-    uint32_t create_status = 0;
+    uint32_t compound_error = 0;
     smb2_stat_64 stat = {};
     uint32_t started_ms = 0;
 };
@@ -53,26 +53,12 @@ void smb_generic_cb(struct smb2_context *,
     cb->status = status;
     cb->result = command_data;
     cb->finished = true;
-    if (cb->orphaned) delete cb;
 }
 
-StorageSmbAsyncResult *smb_alloc_cb() {
-    return new (std::nothrow) StorageSmbAsyncResult();
-}
-
-bool smb_queue_close_for_destroy(struct smb2_context *ctx, struct smb2fh *fh) {
-    // destroy_context invokes queued PDU callbacks with SHUTDOWN; queue close
-    // first so libsmb2's close_cb frees the file handle without a network wait.
-    StorageSmbAsyncResult *cb = smb_alloc_cb();
-    if (!cb) return false;
-    cb->orphaned = true;
-    const int rc = smb2_close_async(ctx, fh, smb_generic_cb, cb);
-    if (rc < 0) {
-        cb->orphaned = false;
-        delete cb;
-        return false;
-    }
-    return true;
+void smb_compound_cb(smb2_context *, int status, void *, void *data) {
+    // CLOSE completes the request, but cannot undo an earlier failure.
+    auto &error = static_cast<StorageSmbPendingOperation *>(data)->compound_error;
+    if (!error) error = status;
 }
 
 bool is_path_not_found_error(const char *error) {
@@ -871,30 +857,64 @@ StorageRemoteResult StorageSmbClient::step_test_write(char *error, size_t error_
         if (connected != Result::Ready) return connected;
     }
 
-    if (!operation_) {
-        char name[48];
-        char path[AC_STORAGE_REMOTE_PATH_MAX];
-        snprintf(name, sizeof(name), "/.aircannect-test-%08lx.tmp",
-                 static_cast<unsigned long>(esp_random()));
-        if (!make_remote_path(name, path, sizeof(path))) {
-            set_error(error, error_size, "remote_path_failed");
-            return Result::Error;
-        }
-        if (!begin_operation(OperationKind::TestWrite, error, error_size)) return Result::Error;
+    return step_file_action(OperationKind::TestWrite, error, error_size, nullptr);
+}
 
-        // Never open an existing file. The server deletes the empty probe
-        // when its handle closes, even if the client loses the connection.
+StorageRemoteResult StorageSmbClient::step_file_action(
+    OperationKind kind, char *error, size_t size,
+    const BackgroundOperationControl *control) {
+    using Result = StorageRemoteResult;
+    const bool test = kind == OperationKind::TestWrite;
+    const bool publish = kind == OperationKind::Publish;
+
+    if (!operation_) {
+        char probe[AC_STORAGE_REMOTE_PATH_MAX];
+        if (test) {
+            char name[48];
+            snprintf(name, sizeof(name), "/.aircannect-test-%08lx.tmp",
+                     static_cast<unsigned long>(esp_random()));
+
+            if (!make_remote_path(name, probe, sizeof(probe))) {
+                set_error(error, size, "remote_path_failed");
+                return Result::Error;
+            }
+        }
+
+        if (!begin_operation(kind, error, size)) return Result::Error;
+
+        // Only the wizard creates a file here. Cleanup and publication
+        // must fail if the temporary file isn't there.
         smb2_create_request create = {};
         create.impersonation_level = SMB2_IMPERSONATION_IMPERSONATION;
-        create.desired_access = SMB2_FILE_WRITE_DATA | SMB2_DELETE;
+        create.desired_access = SMB2_DELETE | (test ? SMB2_FILE_WRITE_DATA : 0);
         create.file_attributes = SMB2_FILE_ATTRIBUTE_NORMAL;
-        create.create_disposition = SMB2_FILE_CREATE;
-        create.create_options = SMB2_FILE_NON_DIRECTORY_FILE | SMB2_FILE_DELETE_ON_CLOSE;
-        create.name = path;
-        auto *open = smb2_cmd_create_async(ctx_, &create,
-            [](smb2_context *, int status, void *, void *data) {
-                static_cast<StorageSmbPendingOperation *>(data)->create_status = status;
-            }, operation_);
+        create.create_disposition = test ? SMB2_FILE_CREATE : SMB2_FILE_OPEN;
+        create.create_options = SMB2_FILE_NON_DIRECTORY_FILE;
+        if (!test) create.create_options |= SMB2_FILE_OPEN_REPARSE_POINT;
+        if (!publish) create.create_options |= SMB2_FILE_DELETE_ON_CLOSE;
+        create.name = test ? probe : temporary_;
+
+        auto *open = smb2_cmd_create_async(ctx_, &create, smb_compound_cb, operation_);
+        if (open && publish) {
+            // libsmb2's smb2_rename_async always sets ReplaceIfExists to zero.
+            smb2_file_rename_info rename = {};
+            rename.replace_if_exist = 1;
+            rename.file_name = reinterpret_cast<const uint8_t *>(destination_);
+
+            smb2_set_info_request info = {};
+            info.info_type = SMB2_0_INFO_FILE;
+            info.file_info_class = SMB2_FILE_RENAME_INFORMATION;
+            memcpy(info.file_id, compound_file_id, SMB2_FD_SIZE);
+            info.input_data = &rename;
+
+            auto *replace = smb2_cmd_set_info_async(ctx_, &info, smb_compound_cb, operation_);
+            if (!replace) {
+                smb2_free_pdu(ctx_, open);
+                open = nullptr;
+            } else {
+                smb2_add_compound_pdu(ctx_, open, replace);
+            }
+        }
 
         smb2_close_request close = {};
         memcpy(close.file_id, compound_file_id, SMB2_FD_SIZE);
@@ -902,26 +922,32 @@ StorageRemoteResult StorageSmbClient::step_test_write(char *error, size_t error_
                                                 &operation_->callback) : nullptr;
         if (!end) {
             if (open) smb2_free_pdu(ctx_, open);
-            set_error(error, error_size, "request_alloc_failed");
+            clear_operation();
+            set_error(error, size, "request_alloc_failed");
             return Result::Error;
         }
+
         smb2_add_compound_pdu(ctx_, open, end);
         smb2_queue_pdu(ctx_, open);
+        return Result::Waiting;
     }
 
     int status = 0;
-    const auto result = poll_operation(OperationKind::TestWrite, status, nullptr,
-                                       error, error_size);
+    const auto result = poll_operation(kind, status, control, error, size);
     if (result != Result::Ready) return result;
 
-    const uint32_t failure = operation_->create_status ? operation_->create_status : status;
+    const uint32_t failure = operation_->compound_error ? operation_->compound_error : status;
     clear_operation();
     if (!failure) return Result::Ready;
 
     const char *reason = nterror_to_str(failure);
-    if (is_path_not_found_status(failure)) reason = "path_not_found";
-    if (failure == SMB2_STATUS_ACCESS_DENIED) reason = "write_denied";
-    set_error(error, error_size, reason);
+    if (test) {
+        if (is_path_not_found_status(failure)) reason = "path_not_found";
+        if (failure == SMB2_STATUS_ACCESS_DENIED) reason = "write_denied";
+        set_error(error, size, reason);
+    } else if (error && size) {
+        snprintf(error, size, "%s:%s", publish ? "rename" : "remove_partial", reason);
+    }
     return Result::Error;
 }
 
@@ -943,26 +969,66 @@ StorageRemoteResult StorageSmbClient::step_open_writer(
         return StorageRemoteResult::Error;
     }
 
+    using Result = StorageRemoteResult;
+    const bool retry = operation_kind_ == OperationKind::RemovePartial ||
+                       operation_kind_ == OperationKind::Reopen;
+    const auto kind = retry ? OperationKind::Reopen : OperationKind::Open;
+
+    if (operation_kind_ == OperationKind::RemovePartial) {
+        const auto result = step_file_action(operation_kind_, error_out, error_out_size, control);
+        if (result != Result::Ready) return result;
+    }
+
     if (!operation_) {
-        if (!begin_operation(OperationKind::Open,
-                             error_out, error_out_size)) {
-            return StorageRemoteResult::Error;
+        // One private name per device and directory, distinct from NFS
+        // even when both clients point at the same NAS directory.
+        uint8_t mac[6];
+        if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK) {
+            set_error(error_out, error_out_size, "smb_device_id");
+            return Result::Error;
         }
 
-        const int rc = smb2_open_async(
-            ctx_, remote_path, O_WRONLY | O_CREAT | O_TRUNC,
-            smb_generic_cb, &operation_->callback);
-        if (rc < 0) {
-            operation_->callback.status = rc;
-            operation_->callback.finished = true;
+        const char *slash = strrchr(remote_path, '/');
+        const int prefix = slash ? static_cast<int>(slash + 1 - remote_path) : 0;
+        const int n = snprintf(temporary_, sizeof(temporary_),
+                               "%.*s.aircannect-smb-%02x%02x%02x%02x%02x%02x.part",
+                               prefix, remote_path, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+
+        if (n < 0 || static_cast<size_t>(n) >= sizeof(temporary_) ||
+            strlen(remote_path) >= sizeof(destination_) || !strcasecmp(temporary_, remote_path)) {
+            set_error(error_out, error_out_size, "bad_remote_path");
+            return Result::Error;
         }
+
+        copy_cstr(destination_, sizeof(destination_), remote_path);
+        for (char *p = destination_; *p; ++p) {
+            if (*p == '/') *p = '\\';
+        }
+
+        if (!begin_operation(kind, error_out, error_out_size)) return Result::Error;
+
+        const int rc = smb2_open_async(
+            ctx_, temporary_, O_WRONLY | O_CREAT | O_EXCL,
+            smb_generic_cb, &operation_->callback);
+
+        if (rc < 0) {
+            set_smb_error(error_out, error_out_size, "open", rc);
+            clear_operation();
+            return Result::Error;
+        }
+        return Result::Waiting;
     }
 
     int status = 0;
-    const StorageRemoteResult result = poll_operation(
-        OperationKind::Open, status, control,
-        error_out, error_out_size);
-    if (result != StorageRemoteResult::Ready) return result;
+    const auto result = poll_operation(kind, status, control, error_out, error_out_size);
+    if (result != Result::Ready) return result;
+
+    // Never truncate an existing path. Remove a leftover from a previous
+    // connection and try an exclusive create just once more.
+    if (!retry && status == -EEXIST) {
+        clear_operation();
+        return step_file_action(OperationKind::RemovePartial, error_out, error_out_size, control);
+    }
 
     struct smb2fh *opened = static_cast<struct smb2fh *>(
         operation_->callback.result);
@@ -1072,47 +1138,53 @@ StorageRemoteResult StorageSmbClient::step_close_writer(
     char *error_out,
     size_t error_out_size,
     const BackgroundOperationControl *control) {
-    if (!writer_ && !closing_writer_) {
-        set_error(error_out, error_out_size, "");
-        return StorageRemoteResult::Ready;
+    using Result = StorageRemoteResult;
+    if (operation_kind_ == OperationKind::Publish) {
+        return step_file_action(operation_kind_, error_out, error_out_size, control);
     }
-    if (!ctx_) {
-        set_error(error_out, error_out_size, "not_connected");
-        return StorageRemoteResult::Error;
+    if (!ctx_ || !writer_ || write_size_) {
+        set_error(error_out, error_out_size, write_size_ ? "incomplete_write" : "writer_not_open");
+        return Result::Error;
     }
 
     if (!operation_) {
-        if (!begin_operation(OperationKind::Close,
-                             error_out, error_out_size)) {
-            return StorageRemoteResult::Error;
-        }
+        if (!begin_operation(OperationKind::Flush, error_out, error_out_size)) return Result::Error;
 
-        closing_writer_ = writer_;
-        writer_ = nullptr;
-        const int rc = smb2_close_async(
-            ctx_, closing_writer_, smb_generic_cb,
-            &operation_->callback);
+        const int rc = smb2_fsync_async(ctx_, writer_, smb_generic_cb, &operation_->callback);
         if (rc < 0) {
-            operation_->callback.status = rc;
-            operation_->callback.finished = true;
+            set_smb_error(error_out, error_out_size, "flush", rc);
+            clear_operation();
+            return Result::Error;
         }
+        return Result::Waiting;
     }
 
+    const bool closing = operation_kind_ == OperationKind::Close;
+    const auto kind = closing ? OperationKind::Close : OperationKind::Flush;
     int status = 0;
-    const StorageRemoteResult result = poll_operation(
-        OperationKind::Close, status, control,
-        error_out, error_out_size);
-    if (result != StorageRemoteResult::Ready) return result;
+    const auto result = poll_operation(kind, status, control, error_out, error_out_size);
+    if (result != Result::Ready) return result;
 
-    closing_writer_ = nullptr;
+    if (closing) writer_ = nullptr;
     clear_operation();
     if (status < 0) {
-        set_smb_error(error_out, error_out_size, "close", status);
-        return StorageRemoteResult::Error;
+        set_smb_error(error_out, error_out_size, closing ? "close" : "flush", status);
+        return Result::Error;
     }
 
-    set_error(error_out, error_out_size, "");
-    return StorageRemoteResult::Ready;
+    if (closing) {
+        return step_file_action(OperationKind::Publish, error_out, error_out_size, control);
+    }
+
+    if (!begin_operation(OperationKind::Close, error_out, error_out_size)) return Result::Error;
+
+    const int rc = smb2_close_async(ctx_, writer_, smb_generic_cb, &operation_->callback);
+    if (rc < 0) {
+        set_smb_error(error_out, error_out_size, "close", rc);
+        clear_operation();
+        return Result::Error;
+    }
+    return Result::Waiting;
 }
 
 void StorageSmbClient::abort_connection() {
@@ -1120,32 +1192,12 @@ void StorageSmbClient::abort_connection() {
     memset(user_, 0, sizeof(user_));
     memset(password_, 0, sizeof(password_));
 
-    if (!ctx_) {
-        clear_operation();
-        reset_ensure_directory();
-        connected_ = false;
-        writer_ = nullptr;
-        closing_writer_ = nullptr;
-        write_data_ = nullptr;
-        write_size_ = 0;
-        write_offset_ = 0;
-        write_chunk_size_ = 0;
-        configured_socket_ = -1;
-        return;
-    }
-    if (writer_) {
-        struct smb2fh *fh = writer_;
-        writer_ = nullptr;
-        if (!smb_queue_close_for_destroy(ctx_, fh)) {
-            Log::logf(CAT_EXPORT, LOG_WARN,
-                      "[SMB] failed to queue writer close before abort\n");
-        }
-    }
+    // destroy_context cancels pending requests and frees open handles.
+    // Queuing CLOSE here would replace the callback of an outstanding FLUSH.
+    if (ctx_) smb2_destroy_context(ctx_);
+    ctx_ = nullptr;
     writer_ = nullptr;
     connected_ = false;
-    smb2_destroy_context(ctx_);
-    ctx_ = nullptr;
-    closing_writer_ = nullptr;
     clear_operation();
     reset_ensure_directory();
     write_data_ = nullptr;
