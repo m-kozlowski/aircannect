@@ -11,6 +11,7 @@ namespace aircannect {
 enum class StorageExportPlannerScope : uint8_t {
     FullCard,
     SleepHq,
+    Aerivue,
 };
 
 enum class StorageExportPlannerResult : uint8_t {
@@ -58,6 +59,7 @@ public:
         char *error_out,
         size_t error_out_size);
     void reset();
+    bool started() const { return started_; }
 
     StorageExportPlannerResult next(StorageExportPlannerItem &out,
                                     char *error_out,
@@ -71,7 +73,7 @@ public:
     // Root metadata shared by normal day batches and recovery follow-ups.
     bool sleep_hq_root_changed() const;
     uint32_t sleep_hq_root_file_mask() const;
-    StorageExportPlannerResult next_sleep_hq_root_file(
+    StorageExportPlannerResult next_import_root_file(
         StorageExportPlannerItem &out,
         char *error_out,
         size_t error_out_size);
@@ -123,10 +125,10 @@ private:
                                               char *error_out,
                                               size_t error_out_size,
                                               uint32_t &budget);
-    StorageExportPlannerResult next_sleep_hq(StorageExportPlannerItem &out,
-                                             char *error_out,
-                                             size_t error_out_size,
-                                             uint32_t &budget);
+    StorageExportPlannerResult next_import(StorageExportPlannerItem &out,
+                                          char *error_out,
+                                          size_t error_out_size,
+                                          uint32_t &budget);
     DatalogDaySelection select_next_datalog_day(char *error_out,
                                                 size_t error_out_size);
     void activate_datalog_day(const char *day, bool force_export);

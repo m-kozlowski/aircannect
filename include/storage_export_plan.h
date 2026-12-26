@@ -12,6 +12,14 @@ namespace aircannect {
 static constexpr uint32_t AC_STORAGE_EXPORT_DATALOG_CUTOFF_DAYS = 90;
 static constexpr time_t AC_STORAGE_EXPORT_VALID_TIME_MIN_EPOCH = 1609459200;
 static constexpr const char *AC_STORAGE_EXPORT_DATALOG_PREFIX = "/DATALOG/";
+static constexpr const char *AC_STORAGE_EXPORT_SETTINGS_PREFIX = "/SETTINGS/";
+
+// The order also determines the bits in SleepHQ's saved submission key.
+inline constexpr const char *AC_STORAGE_IMPORT_ROOT_FILES[] = {
+    "/Identification.json",
+    "/Identification.crc",
+    "/STR.edf",
+};
 
 enum class StorageExportStateWriteMode : uint8_t {
     Append,

@@ -2068,7 +2068,7 @@ bool SleepHqSyncEngine::next_deferred_file_locked() {
     StorageExportPlannerItem item;
     char error[AC_SLEEPHQ_ERROR_MAX] = {};
     const StorageExportPlannerResult metadata = oximetry_source_ ? StorageExportPlannerResult::Done
-        : export_planner_.next_sleep_hq_root_file(item, error, sizeof(error));
+        : export_planner_.next_import_root_file(item, error, sizeof(error));
     if (metadata == StorageExportPlannerResult::Item) {
         return plan_file_locked(item);
     }

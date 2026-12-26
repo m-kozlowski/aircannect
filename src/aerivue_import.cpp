@@ -50,8 +50,10 @@ bool belongs_to_batch(const AerivueBatch &batch, const char *path) {
         return !strcmp(batch.day, date) && path[strlen(AC_STORAGE_EXPORT_DATALOG_PREFIX) + 8] == '/';
     }
 
-    return !strcmp(path, "/STR.edf") || !strcmp(path, "/Identification.json") ||
-           !strcmp(path, "/Identification.crc") || !strncmp(path, "/SETTINGS/", 10);
+    for (const char *root : AC_STORAGE_IMPORT_ROOT_FILES) {
+        if (!strcmp(path, root)) return true;
+    }
+    return storage_export_path_starts_with(path, AC_STORAGE_EXPORT_SETTINGS_PREFIX);
 }
 
 }  // namespace

@@ -11,12 +11,6 @@ namespace {
 
 static constexpr uint32_t EXPORT_STEP_BUDGET = 32;
 
-const char *const SLEEPHQ_ROOT_METADATA_FILES[] = {
-    "/Identification.json",
-    "/Identification.crc",
-    "/STR.edf",
-};
-
 void set_error(char *out, size_t out_size, const char *error) {
     copy_cstr(out, out_size, error ? error : "planner_error");
 }
@@ -219,8 +213,8 @@ StorageExportPlannerResult StorageExportPlanner::next(
     if (error_out && error_out_size != 0) error_out[0] = '\0';
 
     uint32_t budget = EXPORT_STEP_BUDGET;
-    if (config_.scope == StorageExportPlannerScope::SleepHq) {
-        return next_sleep_hq(out, error_out, error_out_size, budget);
+    if (config_.scope != StorageExportPlannerScope::FullCard) {
+        return next_import(out, error_out, error_out_size, budget);
     }
     return next_full_card(out, error_out, error_out_size, budget);
 }
@@ -452,7 +446,7 @@ StorageExportPlanner::select_next_datalog_day(char *error_out,
 
 uint32_t StorageExportPlanner::sleep_hq_root_file_mask() const {
     uint32_t mask = 0;
-    for (const char *path : SLEEPHQ_ROOT_METADATA_FILES) {
+    for (const char *path : AC_STORAGE_IMPORT_ROOT_FILES) {
         StorageExportInventoryEntryView entry;
         mask <<= 1;
         if (catalog_ && catalog_->find_file(path, entry)) mask |= 1;
@@ -461,14 +455,14 @@ uint32_t StorageExportPlanner::sleep_hq_root_file_mask() const {
 }
 
 bool StorageExportPlanner::sleep_hq_root_changed() const {
-    for (const char *path : SLEEPHQ_ROOT_METADATA_FILES) {
+    for (const char *path : AC_STORAGE_IMPORT_ROOT_FILES) {
         StorageExportInventoryEntryView entry;
         if (catalog_ && catalog_->find_file(path, entry) && entry.local_state_stale) return true;
     }
     return false;
 }
 
-StorageExportPlannerResult StorageExportPlanner::next_sleep_hq_root_file(
+StorageExportPlannerResult StorageExportPlanner::next_import_root_file(
     StorageExportPlannerItem &out,
     char *error_out,
     size_t error_out_size) {
@@ -478,13 +472,19 @@ StorageExportPlannerResult StorageExportPlanner::next_sleep_hq_root_file(
     }
     if (error_out && error_out_size != 0) error_out[0] = '\0';
 
-    const size_t metadata_count =
-        sizeof(SLEEPHQ_ROOT_METADATA_FILES) /
-        sizeof(SLEEPHQ_ROOT_METADATA_FILES[0]);
-    while (day_metadata_index_ < metadata_count) {
-        const char *path = SLEEPHQ_ROOT_METADATA_FILES[day_metadata_index_++];
+    constexpr size_t roots = std::size(AC_STORAGE_IMPORT_ROOT_FILES);
+    const size_t settings = config_.scope == StorageExportPlannerScope::Aerivue
+        ? catalog_->source_size() : 0;
+
+    while (day_metadata_index_ < roots + settings) {
+        const auto i = day_metadata_index_++;
         StorageExportInventoryEntryView entry;
-        if (!catalog_->find_file(path, entry)) continue;
+        if (i < roots) {
+            if (!catalog_->find_file(AC_STORAGE_IMPORT_ROOT_FILES[i], entry)) continue;
+        } else if (!catalog_->entry(i - roots, entry) ||
+                   !storage_export_path_starts_with(entry.path, AC_STORAGE_EXPORT_SETTINGS_PREFIX)) {
+            continue;
+        }
 
         if (build_file_item(entry, day_name_, true,
                             out, error_out, error_out_size)) {
@@ -497,7 +497,7 @@ StorageExportPlannerResult StorageExportPlanner::next_sleep_hq_root_file(
     return StorageExportPlannerResult::Done;
 }
 
-StorageExportPlannerResult StorageExportPlanner::next_sleep_hq(
+StorageExportPlannerResult StorageExportPlanner::next_import(
     StorageExportPlannerItem &out,
     char *error_out,
     size_t error_out_size,
@@ -519,6 +519,11 @@ StorageExportPlannerResult StorageExportPlanner::next_sleep_hq(
                 case DatalogDaySelection::DecisionRequired:
                     return StorageExportPlannerResult::DecisionRequired;
                 case DatalogDaySelection::Done:
+                    // A selected day exhausts the metadata cursor. With no
+                    // pending day, offer the common files once on their own.
+                    if (config_.scope == StorageExportPlannerScope::Aerivue) {
+                        return next_import_root_file(out, error_out, error_out_size);
+                    }
                     return StorageExportPlannerResult::Done;
                 case DatalogDaySelection::Error:
                     return StorageExportPlannerResult::Error;
@@ -531,7 +536,7 @@ StorageExportPlannerResult StorageExportPlanner::next_sleep_hq(
         }
 
         const StorageExportPlannerResult metadata =
-            next_sleep_hq_root_file(out, error_out, error_out_size);
+            next_import_root_file(out, error_out, error_out_size);
         if (metadata != StorageExportPlannerResult::Done) {
             return metadata;
         }

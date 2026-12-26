@@ -76,6 +76,7 @@ public:
     const char *state_dir() const override { return state_dir_; }
     const char *next_oximetry_source(size_t &cursor) const;
     uint64_t day_revision(const char *day) const;
+    const char *str_content_hash() const { return str_content_hash_; }
     const char *rejected_submission() const { return rejected_submission_; }
     const auto &rejected_files() const { return rejected_files_; }
     const char *rejected_file_key(const char *path) const;
@@ -137,6 +138,7 @@ private:
     uint32_t generation_ = 0;
     StorageExportInventoryKind kind_ = StorageExportInventoryKind::Catalog;
     bool oximetry_ = false;
+    char str_content_hash_[33] = {};
     char rejected_submission_[StorageDayReceipt::SubmissionKeySize] = {};
     std::vector<RejectedFile, LargeAllocator<RejectedFile>> rejected_files_;
     bool split_import_ = false;

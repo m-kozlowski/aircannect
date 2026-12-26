@@ -325,11 +325,11 @@ bool storage_export_build_state_path(const char *state_dir,
             copy_cstr(bucket, sizeof(bucket), "datalog");
         }
         mode = StorageExportStateWriteMode::Append;
-    } else if (storage_export_path_starts_with(local_path, "/SETTINGS/") ||
+    } else if (storage_export_path_starts_with(local_path, AC_STORAGE_EXPORT_SETTINGS_PREFIX) ||
                strcmp(local_path, "/SETTINGS") == 0) {
         const char *settings_path = strcmp(local_path, "/SETTINGS") == 0
             ? "root"
-            : local_path + strlen("/SETTINGS/");
+            : local_path + strlen(AC_STORAGE_EXPORT_SETTINGS_PREFIX);
         if (!build_singleton_state_bucket("settings-",
                                           settings_path,
                                           bucket,

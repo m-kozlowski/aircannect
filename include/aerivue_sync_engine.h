@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <optional>
 
 #include "aerivue_import.h"
 #include "export_endpoint.h"
@@ -30,9 +31,10 @@ public:
     void begin(StorageScanPort &scan, StorageReadPort &read, StorageStreamPort &stream,
                StorageAtomicWritePort &write, StoragePathPort &path);
 
-    // These two signals can arrive while the export worker is in TLS.
+    // These signals can arrive while the export worker is in TLS.
     uint32_t invalidate_account();
     void set_runtime_blocked(bool blocked) { blocked_.store(blocked); }
+    void cancel_automatic_sync() { cancel_automatic_.store(true); }
 
     // Only the export worker accesses the configuration and status.
     void configure(const AerivueExportConfig &config, uint32_t generation);
@@ -41,14 +43,16 @@ public:
 
     bool request_check();
     ExportStep test_connection(ExportConnectionTest &test);
-    // Always recover the previous import first. An empty selection only recovers.
+    bool request_sync(const ExportRequest &request);
+    // An explicit selection follows recovery of the previous import.
     bool request_import(AerivueBatch selection = {});
     ExportStep step();
     bool release_media();
 
 private:
     enum class Work {
-        Check, Read, Decode, Quarantine, Select, Catalog, Day, Inspect,
+        Check, Read, Decode, Quarantine, Select, PlanCatalog, PlanDay, Plan,
+        Catalog, Day, Inspect,
         Create, Upload, Process, Status, VerifyMissing, Receipts, Remove
     };
 
@@ -67,6 +71,8 @@ private:
     ExportStep checkpoint(Work next);
     ExportStep persist();
     ExportStep select();
+    ExportStep load_plan();
+    ExportStep plan();
     ExportStep inventory();
     ExportStep inspect();
     const StorageExportInventory &owner(const AerivueBatch::File &file) const;
@@ -79,6 +85,7 @@ private:
 
     std::atomic<uint32_t> requested_generation_{1};
     std::atomic<bool> blocked_{true};
+    std::atomic<bool> cancel_automatic_{false};
     AerivueExportConfig config_;
     AerivueAccount account_;
     AerivueSyncStatus status_;
@@ -103,6 +110,9 @@ private:
     char state_dir_[AC_STORAGE_PATH_MAX]{};
     char error_[AC_STORAGE_ERROR_MAX]{};
 
+    // The request survives a retry. The planner holds only this run's cursor.
+    std::optional<ExportRequest> sync_;
+    StorageExportPlanner planner_;
     AerivueBatch selection_;
     AerivueImport journal_;
     bool saved_ = false;

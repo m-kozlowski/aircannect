@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "hex_util.h"
 #include "memory_manager.h"
 #include "oximetry_archive.h"
 #include "string_util.h"
@@ -731,7 +732,17 @@ void StorageExportInventoryLoader::parse_state_line() {
             state_line_length_ = 0;
             return;
         }
-        if (oximetry_ && !strcmp(state_line_, "split")) {
+        if (request_kind_ == RequestKind::Catalog && !strncmp(state_line_, "str_hash\t", 9)) {
+            char expected[AC_STORAGE_PATH_MAX];
+            const char *hash = state_line_ + 9;
+
+            if (state_line_length_ == 9 + 32 && hex_text_valid(hash, 32) &&
+                storage_export_build_state_path(state_dir_, "/STR.edf", expected, sizeof(expected)) &&
+                !strcmp(state_path_, expected)) {
+
+                copy_cstr(inventory_->str_content_hash_, sizeof(inventory_->str_content_hash_), hash);
+            }
+        } else if (oximetry_ && !strcmp(state_line_, "split")) {
             inventory_->split_import_ = true;
         } else if (!strncmp(state_line_, "failed_file\t", 12)) {
             char *key = state_line_ + 12;

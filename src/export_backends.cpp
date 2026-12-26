@@ -12,32 +12,31 @@ namespace {
 constexpr ExportOperationRule TEST_CONNECTION{ExportOperation::Check, ExportReason::ConnectionTest};
 constexpr ExportOperationRule STARTUP_CHECK{ExportOperation::Check, ExportReason::Startup};
 constexpr ExportOperationRule MANUAL_CHECK{ExportOperation::Check, ExportReason::Manual};
+constexpr ExportOperationRule MANUAL_IMPORT{
+    ExportOperation::Sync, ExportReason::Manual, ExportScope::OptionalDay};
+constexpr ExportOperationRule IDLE_BACKFILL{ExportOperation::Sync, ExportReason::IdleBackfill};
+constexpr ExportOperationRule POST_THERAPY{ExportOperation::Sync, ExportReason::PostTherapy};
 
 constexpr ExportOperationRule FILE_RULES[] = {
     TEST_CONNECTION,
     {ExportOperation::Sync, ExportReason::Oximetry, ExportScope::SourceDay},
     STARTUP_CHECK,
     {ExportOperation::Sync, ExportReason::Manual},
-    {ExportOperation::Sync, ExportReason::IdleBackfill},
-    {ExportOperation::Sync, ExportReason::PostTherapy},
+    IDLE_BACKFILL, POST_THERAPY,
     {ExportOperation::Reconcile, ExportReason::Manual},
     {ExportOperation::Reconcile, ExportReason::Maintenance, ExportScope::Unscoped,
      {ExportPriority::Maintenance, true, true}},
 };
 
 constexpr ExportOperationRule AERIVUE_RULES[] = {
-    TEST_CONNECTION,
-    STARTUP_CHECK,
-    MANUAL_CHECK,
-    {ExportOperation::Sync, ExportReason::IdleBackfill},
+    TEST_CONNECTION, STARTUP_CHECK, MANUAL_CHECK,
+    MANUAL_IMPORT, IDLE_BACKFILL, POST_THERAPY,
 };
 
 constexpr ExportOperationRule SLEEPHQ_RULES[] = {
     TEST_CONNECTION, STARTUP_CHECK, MANUAL_CHECK,
+    MANUAL_IMPORT, IDLE_BACKFILL, POST_THERAPY,
     {ExportOperation::Sync, ExportReason::Oximetry, ExportScope::OptionalDay},
-    {ExportOperation::Sync, ExportReason::Manual, ExportScope::OptionalDay},
-    {ExportOperation::Sync, ExportReason::IdleBackfill},
-    {ExportOperation::Sync, ExportReason::PostTherapy},
 };
 
 bool request_engine(StorageSyncEngine &engine, const ExportRequest &request) {
@@ -80,8 +79,8 @@ bool request_engine(SleepHqSyncEngine &engine, const ExportRequest &request) {
 }
 
 bool request_engine(AerivueSyncEngine &engine, const ExportRequest &request) {
-    if (request.reason == ExportReason::IdleBackfill) return engine.request_import();
-    return request.operation == ExportOperation::Check && engine.request_check();
+    return request.operation == ExportOperation::Check
+        ? engine.request_check() : engine.request_sync(request);
 }
 
 void cancel_engine(StorageSyncEngine &engine, ExportReason reason) {
@@ -93,7 +92,9 @@ void cancel_engine(SleepHqSyncEngine &engine, ExportReason reason) {
     if (reason == ExportReason::PostTherapy) engine.cancel_post_therapy_sync();
 }
 
-void cancel_engine(AerivueSyncEngine &, ExportReason) {}
+void cancel_engine(AerivueSyncEngine &engine, ExportReason reason) {
+    if (reason == ExportReason::PostTherapy) engine.cancel_automatic_sync();
+}
 
 template <typename Status>
 ExportEndpointStatus common_status(const Status &source) {

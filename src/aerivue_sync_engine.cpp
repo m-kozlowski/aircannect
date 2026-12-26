@@ -43,6 +43,7 @@ void AerivueSyncEngine::configure(const AerivueExportConfig &config, uint32_t ge
     if (generation == status_.config_generation) return;
 
     reset_run();
+    sync_.reset();
     selection_ = {};
     account_ = {};
     resume_after_check_ = false;
@@ -142,6 +143,28 @@ bool AerivueSyncEngine::request_import(AerivueBatch selection) {
     return true;
 }
 
+bool AerivueSyncEngine::request_sync(const ExportRequest &request) {
+    if (!status_.configured || status_.pending) return false;
+
+    // A stop can arrive before startup checks or during a backoff. Do not
+    // hold the shared command slot waiting for this account to become ready.
+    if (status_.state == ExportState::Error) {
+        Log::logf(CAT_EXPORT, LOG_INFO, "[AERIVUE] sync deferred error=%s\n", status_.last_error);
+        return true;
+    }
+
+    // A therapy start before admission applies only to the previous run.
+    cancel_automatic_.store(false);
+    sync_ = request;
+
+    if (status_.completed_check_generation != status_.config_generation) {
+        resume_after_check_ = true;
+        return request_check();
+    }
+
+    return request_import();
+}
+
 ExportStep AerivueSyncEngine::check_account() {
     if (!take_request()) return ExportStep::Waiting;
 
@@ -179,6 +202,7 @@ ExportStep AerivueSyncEngine::next(Work work) {
 
 void AerivueSyncEngine::reset_run() {
     client_.disconnect();
+    planner_.reset();
     inventory_.reset();
     prepared_.reset();
     io_.reset();
@@ -207,6 +231,7 @@ bool AerivueSyncEngine::release_media() {
 
 ExportStep AerivueSyncEngine::complete() {
     reset_run();
+    sync_.reset();
     retry_attempt_ = 0;
     status_.last_error[0] = 0;
     status_.pending = false;
@@ -223,6 +248,9 @@ ExportStep AerivueSyncEngine::fail(const char *error, uint32_t delay) {
         if (!delay) delay = export_retry_backoff_ms(retry_attempt_);
         if (retry_attempt_ < UINT8_MAX) ++retry_attempt_;
         status_.retry_due_ms = nonzero_millis(millis() + delay);
+    } else {
+        sync_.reset();
+        resume_after_check_ = false;
     }
 
     Log::logf(CAT_EXPORT, LOG_WARN,
@@ -254,6 +282,20 @@ ExportStep AerivueSyncEngine::remote_failure() {
 
 ExportStep AerivueSyncEngine::step() try {
     if (status_.durable_state_pending) return persist();
+
+    if (cancel_automatic_.exchange(false) && sync_ && sync_->reason != ExportReason::Manual) {
+        // A new therapy supersedes the old stop and its idle pass. Keep the
+        // journal and any server cooldown. The next stop rearms backfill.
+        sync_.reset();
+        if (work_ == Work::Check) {
+            resume_after_check_ = false;
+        } else if (status_.retry_due_ms) {
+            work_ = Work::Select;
+        } else {
+            return complete();
+        }
+    }
+
     if (millis_deadline_reached(millis(), status_.retry_due_ms)) {
         status_.retry_due_ms = 0;
         status_.pending = true;
@@ -269,6 +311,13 @@ ExportStep AerivueSyncEngine::step() try {
 
     if (status_.state == ExportState::Pending) {
         status_.state = ExportState::Working;
+        if (sync_) {
+            const auto reason = sync_->reason == ExportReason::PostTherapy ? "post_therapy"
+                : sync_->reason == ExportReason::IdleBackfill ? "idle_backfill" : "manual";
+            Log::logf(CAT_EXPORT, LOG_INFO, "[AERIVUE] started reason=%s day=%s session_days=%u\n",
+                      reason, *sync_->day ? sync_->day : "*",
+                      unsigned(sync_->session_days ? sync_->session_days->size() : 0));
+        }
         return ExportStep::Working;
     }
 
@@ -277,6 +326,9 @@ ExportStep AerivueSyncEngine::step() try {
         case Work::Read: return load();
         case Work::Decode: return decode();
         case Work::Select: return select();
+        case Work::PlanCatalog:
+        case Work::PlanDay: return load_plan();
+        case Work::Plan: return plan();
         case Work::Catalog:
         case Work::Day: return inventory();
         case Work::Inspect: return inspect();
@@ -354,6 +406,19 @@ ExportStep AerivueSyncEngine::decode() {
     if (decoded == AerivueImport::Decode::Damaged) return next(Work::Quarantine);
 
     saved_ = true;
+    if (sync_ && sync_->reason == ExportReason::PostTherapy) {
+        const auto &days = sync_->session_days;
+        const auto &batch = journal_.batch;
+        const bool in_session = days && std::find(days->begin(), days->end(), batch.day) != days->end();
+
+        if (batch.oximetry() || (*batch.day && !in_session)) {
+            Log::logf(CAT_EXPORT, LOG_INFO, "[AERIVUE] import day=%s left for idle backfill\n",
+                      batch.day);
+
+            return complete();
+        }
+    }
+
     Log::logf(CAT_EXPORT, LOG_INFO, "[AERIVUE] resume id=%s day=%s phase=%s\n",
               journal_.id.text, journal_.batch.day, journal_.phase_name());
     if (journal_.terminal() || !*journal_.id.text) return next(Work::Catalog);
@@ -421,13 +486,24 @@ ExportStep AerivueSyncEngine::persist() {
 
     saved_ = false;
     if (deferred_) {
-        if (selection_.files.empty()) selection_ = std::move(journal_.batch);
+        if (!sync_ && selection_.files.empty()) selection_ = std::move(journal_.batch);
         return fail("import_deferred");
     }
     return next(Work::Select);
 }
 
 ExportStep AerivueSyncEngine::select() {
+    if (sync_) {
+        // The planner retains its list of days. Receipts loaded before a
+        // completed import are stale, including refusals of common files.
+        if (!planner_.started() || journal_.terminal()) inventory_.reset();
+        journal_ = {};
+        if (planner_.started()) return next(Work::Plan);
+
+        copy_cstr(state_dir_, sizeof(state_dir_), account_dir_);
+        return next(Work::PlanCatalog);
+    }
+
     if (selected_ || selection_.files.empty()) {
         selection_ = {};
         return complete();
@@ -439,6 +515,76 @@ ExportStep AerivueSyncEngine::select() {
     journal_.firmware = aircannect_version();
     inventory_.reset();
     return next(Work::Catalog);
+}
+
+ExportStep AerivueSyncEngine::load_plan() {
+    using Load = StorageExportInventoryLoadResult;
+
+    if (work_ == Work::PlanDay) {
+        const auto result = inventory_.poll_datalog_day(
+            state_dir_, nullptr, planner_, error_, sizeof(error_));
+
+        if (result == Load::Waiting) return ExportStep::Waiting;
+        if (result == Load::Error) return fail(error_);
+        return next(Work::Plan);
+    }
+
+    const StorageScanChildren empty;
+    const auto &days = sync_->session_days ? *sync_->session_days : empty;
+    const auto result = inventory_.poll_catalog(
+        state_dir_, error_, sizeof(error_), nullptr, false, sync_->day,
+        sync_->reason == ExportReason::PostTherapy ? &days : nullptr);
+
+    if (result == Load::Waiting) return ExportStep::Waiting;
+    if (result == Load::Error) return fail(error_);
+
+    StorageExportPlannerConfig config;
+    config.scope = StorageExportPlannerScope::Aerivue;
+    config.state_dir = state_dir_;
+    config.now_epoch = storage_export_current_epoch_seconds_or_zero();
+    config.only_datalog_day = *sync_->day ? sync_->day : nullptr;
+    config.require_pending_datalog_file = true;
+
+    if (!planner_.begin(config, inventory_.catalog(), error_, sizeof(error_))) return fail(error_);
+    return next(Work::Plan);
+}
+
+ExportStep AerivueSyncEngine::plan() {
+    using Result = StorageExportPlannerResult;
+    StorageExportPlannerItem item;
+    auto &batch = journal_.batch;
+
+    switch (planner_.next(item, error_, sizeof(error_))) {
+        case Result::InventoryRequired: {
+            char day[9]{};
+            if (!planner_.pending_datalog_day_inventory(day, sizeof(day))) return fail("export_day_missing");
+
+            const auto request = inventory_.request_datalog_day(day, planner_, error_, sizeof(error_));
+            if (request == StorageExportDayRequestResult::Error) return fail(error_);
+            return next(request == StorageExportDayRequestResult::Queued ? Work::PlanDay : Work::Plan);
+        }
+
+        case Result::Yield: return ExportStep::Working;
+        case Result::DecisionRequired: return fail("unexpected_day_decision");
+        case Result::Error: return fail(error_);
+        case Result::Item:
+            if (item.kind == StorageExportPlannerItemKind::DatalogDayComplete) break;
+            if (item.local_state_complete && !item.force_export) return ExportStep::Working;
+            if (batch.files.empty() && !batch.select(item.datalog_day)) return fail("invalid_import_day");
+            if (!batch.add(item.path)) return fail("invalid_import_path");
+            return ExportStep::Working;
+        case Result::Done:
+            if (batch.files.empty()) return complete();
+            break;
+    }
+
+    // The day is already loaded. Refresh common receipts only when another
+    // batch actually needs them.
+    journal_.firmware = aircannect_version();
+    preparing_ = true;
+    changed_ = false;
+    cursor_ = 0;
+    return next(inventory_.catalog() ? Work::Inspect : Work::Catalog);
 }
 
 ExportStep AerivueSyncEngine::inventory() {
@@ -454,15 +600,15 @@ ExportStep AerivueSyncEngine::inventory() {
             copy_cstr(state_dir_, sizeof(state_dir_), account_dir_);
         }
 
-        // Even a root-only import must never enumerate the DATALOG archive.
+        const bool load_day = *batch.day && !inventory_.datalog_day();
         const StorageScanChildren roots_only;
         const auto result = inventory_.poll_catalog(
-            state_dir_, error_, sizeof(error_), source, false, batch.day,
-            *batch.day ? nullptr : &roots_only);
+            state_dir_, error_, sizeof(error_), source, false,
+            load_day ? batch.day : nullptr, load_day ? nullptr : &roots_only);
 
         if (result == Load::Waiting) return ExportStep::Waiting;
         if (result == Load::Error) return fail(error_);
-        if (*batch.day) return next(Work::Day);
+        if (load_day) return next(Work::Day);
     } else {
         const auto result = inventory_.poll_saved_day(state_dir_, source, batch.day, error_, sizeof(error_));
         if (result == Load::Waiting) return ExportStep::Waiting;
@@ -590,6 +736,12 @@ ExportStep AerivueSyncEngine::inspect() {
 
     file.included = true;
     changed_ |= !entry.local_state_complete;
+
+    // FAT timestamps can hide rewrites. Refresh a receipt without a hash once.
+    if (!strcmp(file.path, "/STR.edf")) {
+        changed_ |= strcmp(file.hash, snapshot.str_content_hash()) != 0;
+    }
+
     return ExportStep::Working;
 }
 
@@ -725,6 +877,12 @@ ExportStep AerivueSyncEngine::receipts() {
         file.included = false;
 
         if (file.outcome == Outcome::Confirmed) {
+            if (!strcmp(file.path, "/STR.edf")) {
+                header += "str_hash\t";
+                header += file.hash;
+                header += '\n';
+            }
+
             if (!batch.add(receipt_path_, file.path, file.size, file.modified)) {
                 return fail("receipt_alloc_failed");
             }
