@@ -11,7 +11,7 @@ ExportEndpointConfig make_export_endpoint_config(
     const AppConfigData &config) {
     ExportEndpointConfig out;
 
-    out.smb.enabled = config.smb_endpoint.length() != 0;
+    out.smb.enabled = config.smb_enabled && config.smb_endpoint.length() != 0;
     copy_cstr(out.smb.endpoint,
               sizeof(out.smb.endpoint),
               config.smb_endpoint.c_str());
@@ -22,6 +22,14 @@ ExportEndpointConfig make_export_endpoint_config(
               sizeof(out.smb.password),
               config.smb_password.c_str());
 
+    out.nfs.enabled = config.nfs_enabled;
+    copy_cstr(out.nfs.host, sizeof(out.nfs.host), config.nfs_host.c_str());
+    copy_cstr(out.nfs.export_path, sizeof(out.nfs.export_path), config.nfs_export.c_str());
+    copy_cstr(out.nfs.directory, sizeof(out.nfs.directory), config.nfs_dir.c_str());
+    out.nfs.uid = config.nfs_uid;
+    out.nfs.gid = config.nfs_gid;
+
+    out.sleephq.enabled = config.sleephq_enabled;
     copy_cstr(out.sleephq.client_id,
               sizeof(out.sleephq.client_id),
               config.sleephq_client_id.c_str());
@@ -60,6 +68,7 @@ bool NfsExportConfig::operator==(const NfsExportConfig &other) const {
 bool export_endpoint_config_equal(const ExportEndpointConfig &left,
                                   const ExportEndpointConfig &right) {
     return left.smb == right.smb && left.nfs == right.nfs &&
+           left.sleephq.enabled == right.sleephq.enabled &&
            strcmp(left.sleephq.client_id, right.sleephq.client_id) == 0 &&
            strcmp(left.sleephq.client_secret,
                   right.sleephq.client_secret) == 0 &&

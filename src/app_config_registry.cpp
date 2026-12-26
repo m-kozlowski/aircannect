@@ -376,6 +376,10 @@ static constexpr AppConfigFieldDescriptor CONFIG_FIELDS[] = {
      AC_CFG_OFFSET(alert_audible_volume_percent),
      AC_AUDIO_DRIVER != AC_AUDIO_DRIVER_NONE},
 
+    {"smb_en", AppConfigFieldId::SmbEnabled, AppConfigGroup::Smb, 5,
+     AppConfigFieldType::Bool, PROVISIONABLE, AC_CONFIG_DIRTY_SMB_SYNC,
+     "SMB export", "Export files to the configured SMB share.", nullptr, 0,
+     -1, AC_CFG_OFFSET(smb_enabled)},
     {"smb_ep", AppConfigFieldId::SmbEndpoint, AppConfigGroup::Smb, 10,
      AppConfigFieldType::String, PROVISIONABLE, AC_CONFIG_DIRTY_SMB_SYNC,
      "SMB endpoint", "SMB UNC endpoint.", nullptr, 0, -1,
@@ -389,6 +393,10 @@ static constexpr AppConfigFieldDescriptor CONFIG_FIELDS[] = {
      AC_CONFIG_DIRTY_SMB_SYNC, "SMB password", "SMB password.", nullptr, 0,
      -1, AC_CFG_OFFSET(smb_password)},
 
+    {"shq_en", AppConfigFieldId::SleepHqEnabled, AppConfigGroup::SleepHq,
+     5, AppConfigFieldType::Bool, PROVISIONABLE, AC_CONFIG_DIRTY_SLEEPHQ_SYNC,
+     "SleepHQ export", "Upload data to SleepHQ.", nullptr, 0, -1,
+     AC_CFG_OFFSET(sleephq_enabled)},
     {"shq_id", AppConfigFieldId::SleepHqClientId, AppConfigGroup::SleepHq,
      10, AppConfigFieldType::String, PROVISIONABLE,
      AC_CONFIG_DIRTY_SLEEPHQ_SYNC, "SleepHQ client ID",
@@ -425,6 +433,31 @@ static constexpr AppConfigFieldDescriptor CONFIG_FIELDS[] = {
      "downloads enabled send only BIN; other sources use CSV if no BIN is available.",
      SLEEPHQ_OXIMETRY_FORMATS, std::size(SLEEPHQ_OXIMETRY_FORMATS), -1,
      AC_CFG_OFFSET(sleephq_oximetry_format)},
+
+    {"nfs_en", AppConfigFieldId::NfsEnabled, AppConfigGroup::Nfs, 10,
+     AppConfigFieldType::Bool, PROVISIONABLE, AC_CONFIG_DIRTY_NFS_SYNC,
+     "NFS export", "Export files over NFSv3.", nullptr, 0, -1,
+     AC_CFG_OFFSET(nfs_enabled)},
+    {"nfs_host", AppConfigFieldId::NfsHost, AppConfigGroup::Nfs, 20,
+     AppConfigFieldType::String, PROVISIONABLE, AC_CONFIG_DIRTY_NFS_SYNC,
+     "NFS server", "Server hostname or IP address.", nullptr, 0, -1,
+     AC_CFG_OFFSET(nfs_host)},
+    {"nfs_export", AppConfigFieldId::NfsExport, AppConfigGroup::Nfs, 30,
+     AppConfigFieldType::String, PROVISIONABLE, AC_CONFIG_DIRTY_NFS_SYNC,
+     "Export path", "Absolute path exported by the NFS server.", nullptr, 0,
+     -1, AC_CFG_OFFSET(nfs_export)},
+    {"nfs_dir", AppConfigFieldId::NfsDir, AppConfigGroup::Nfs, 40,
+     AppConfigFieldType::String, PROVISIONABLE, AC_CONFIG_DIRTY_NFS_SYNC,
+     "Subdirectory", "Optional directory relative to the export path.",
+     nullptr, 0, -1, AC_CFG_OFFSET(nfs_dir)},
+    {"nfs_uid", AppConfigFieldId::NfsUid, AppConfigGroup::Nfs, 50,
+     AppConfigFieldType::UInt32, PROVISIONABLE, AC_CONFIG_DIRTY_NFS_SYNC,
+     "NFS UID", "Numeric user ID on the server.", nullptr, 0, -1,
+     AC_CFG_OFFSET(nfs_uid)},
+    {"nfs_gid", AppConfigFieldId::NfsGid, AppConfigGroup::Nfs, 60,
+     AppConfigFieldType::UInt32, PROVISIONABLE, AC_CONFIG_DIRTY_NFS_SYNC,
+     "NFS GID", "Numeric group ID on the server.", nullptr, 0, -1,
+     AC_CFG_OFFSET(nfs_gid)},
 
     AC_SCHEDULE_FIELD(1),
     AC_SCHEDULE_FIELD(2),
@@ -565,6 +598,9 @@ bool raw_value(const AppConfigData &cfg,
             return true;
         case AppConfigFieldType::UInt16:
             append_uint(out, config_field_ref<uint16_t>(cfg, field));
+            return true;
+        case AppConfigFieldType::UInt32:
+            append_uint(out, config_field_ref<uint32_t>(cfg, field));
             return true;
         case AppConfigFieldType::String:
         case AppConfigFieldType::Secret:
@@ -732,6 +768,8 @@ bool AppConfigFieldWriter::set_value(
         case AppConfigFieldId::EdfCaptureEnabled:
             if (!parse_bool_yesno(value, parsed_bool)) return false;
             return config.set_edf_capture_enabled(parsed_bool);
+        case AppConfigFieldId::SmbEnabled:
+            return parse_bool_yesno(value, parsed_bool) && config.set_smb_enabled(parsed_bool);
         case AppConfigFieldId::SmbEndpoint:
             return config.set_smb_credentials(value, cfg.smb_user,
                                               cfg.smb_password);
@@ -741,6 +779,25 @@ bool AppConfigFieldWriter::set_value(
         case AppConfigFieldId::SmbPassword:
             return config.set_smb_credentials(cfg.smb_endpoint, cfg.smb_user,
                                               value);
+        case AppConfigFieldId::NfsEnabled:
+            return parse_bool_yesno(value, parsed_bool) && config.set_nfs_enabled(parsed_bool);
+        case AppConfigFieldId::NfsHost:
+            return config.set_nfs_host(value);
+        case AppConfigFieldId::NfsExport:
+            return config.set_nfs_export(value);
+        case AppConfigFieldId::NfsDir:
+            return config.set_nfs_dir(value);
+        case AppConfigFieldId::NfsUid:
+        case AppConfigFieldId::NfsGid: {
+            uint32_t id = 0;
+            if (!parse_uint32_decimal(value.c_str(), id)) return false;
+
+            return field.id == AppConfigFieldId::NfsUid
+                       ? config.set_nfs_identity(id, cfg.nfs_gid)
+                       : config.set_nfs_identity(cfg.nfs_uid, id);
+        }
+        case AppConfigFieldId::SleepHqEnabled:
+            return parse_bool_yesno(value, parsed_bool) && config.set_sleephq_enabled(parsed_bool);
         case AppConfigFieldId::SleepHqClientId:
             return config.set_sleephq_credentials(
                 value, cfg.sleephq_client_secret, cfg.sleephq_team_id,
@@ -906,6 +963,14 @@ const AppConfigFieldDescriptor *app_config_find_field(const char *key) {
     return nullptr;
 }
 
+bool app_config_loads_field(const AppConfigFieldDescriptor &field, uint32_t stored_schema) {
+    // Older stores can contain a stale smb_en even while SMB is active.
+    // Only schema 25 and later assign meaning to the export switches.
+    return stored_schema >= 25 || (field.group != AppConfigGroup::Nfs &&
+                                   field.id != AppConfigFieldId::SmbEnabled &&
+                                   field.id != AppConfigFieldId::SleepHqEnabled);
+}
+
 const char *app_config_group_id(AppConfigGroup group) {
     switch (group) {
         case AppConfigGroup::Device: return "device";
@@ -918,6 +983,7 @@ const char *app_config_group_id(AppConfigGroup group) {
         case AppConfigGroup::Oximetry: return "oximetry";
         case AppConfigGroup::Alerts: return "alerts";
         case AppConfigGroup::Smb: return "smb";
+        case AppConfigGroup::Nfs: return "nfs";
         case AppConfigGroup::SleepHq: return "sleephq";
         case AppConfigGroup::Keybindings: return "keybindings";
         case AppConfigGroup::Display: return "display";
@@ -940,6 +1006,7 @@ const char *app_config_group_label(AppConfigGroup group) {
         case AppConfigGroup::Oximetry: return "Oximetry";
         case AppConfigGroup::Alerts: return "Alerts";
         case AppConfigGroup::Smb: return "SMB";
+        case AppConfigGroup::Nfs: return "NFS";
         case AppConfigGroup::SleepHq: return "SleepHQ";
         case AppConfigGroup::Keybindings: return "Buttons";
         case AppConfigGroup::Display: return "Display";
@@ -953,7 +1020,8 @@ const char *app_config_group_label(AppConfigGroup group) {
 const char *app_config_field_type_name(AppConfigFieldType type) {
     switch (type) {
         case AppConfigFieldType::Bool: return "bool";
-        case AppConfigFieldType::UInt16: return "number";
+        case AppConfigFieldType::UInt16:
+        case AppConfigFieldType::UInt32: return "number";
         case AppConfigFieldType::String: return "text";
         case AppConfigFieldType::Secret: return "password";
         case AppConfigFieldType::Enum:

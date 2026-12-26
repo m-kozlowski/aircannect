@@ -22,7 +22,7 @@ static constexpr size_t AC_REPORT_TASK_BUILD_CAPACITY = 8;
 static constexpr size_t AC_REPORT_FILE_LOAD_COPY_BYTES = 16 * 1024;
 static constexpr size_t AC_REPORT_FOREGROUND_RECORD_BUDGET = 32;
 
-// SMB and SleepHQ share one background task so their network and storage
+// Exporters share one background task so their network and storage
 // phases cannot overlap. It runs at idle priority: export code crosses TLS,
 // JSON, and filesystem libraries whose internal loops are not under our
 // scheduler control, so no export work may prevent IDLE0 from running.

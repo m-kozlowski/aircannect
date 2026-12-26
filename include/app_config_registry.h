@@ -29,6 +29,7 @@ enum class AppConfigGroup : uint8_t {
     Alerts,
     Smb,
     SleepHq,
+    Nfs,
     Keybindings,
     Display,
     Vpn,
@@ -42,6 +43,7 @@ static constexpr size_t AC_CONFIG_GROUP_COUNT =
 enum class AppConfigFieldType : uint8_t {
     Bool,
     UInt16,
+    UInt32,
     String,
     Secret,
     Enum,
@@ -85,6 +87,7 @@ enum AppConfigDirty : uint32_t {
     AC_CONFIG_DIRTY_VPN = 1UL << 25,
     AC_CONFIG_DIRTY_UI_LANGUAGE = 1UL << 26,
     AC_CONFIG_DIRTY_SCHEDULE = 1UL << 27,
+    AC_CONFIG_DIRTY_NFS_SYNC = 1UL << 28,
 };
 
 static constexpr uint32_t AC_CONFIG_DIRTY_ALL =
@@ -96,6 +99,7 @@ static constexpr uint32_t AC_CONFIG_DIRTY_ALL =
     AC_CONFIG_DIRTY_OXIMETRY | AC_CONFIG_DIRTY_EDF_CAPTURE |
     AC_CONFIG_DIRTY_LOG_LEVELS | AC_CONFIG_DIRTY_SYSLOG |
     AC_CONFIG_DIRTY_SMB_SYNC | AC_CONFIG_DIRTY_SLEEPHQ_SYNC |
+    AC_CONFIG_DIRTY_NFS_SYNC |
     AC_CONFIG_DIRTY_FILE_LOG | AC_CONFIG_DIRTY_UPDATE_URL |
     AC_CONFIG_DIRTY_AS11_TRANSPORT | AC_CONFIG_DIRTY_AS11_OTA_KEY |
     AC_CONFIG_DIRTY_ONBOARDING | AC_CONFIG_DIRTY_KEYBINDINGS |
@@ -129,9 +133,17 @@ enum class AppConfigFieldId : uint8_t {
     AlertAudibleEnabled,
     AlertAudibleVolume,
     EdfCaptureEnabled,
+    SmbEnabled,
     SmbEndpoint,
     SmbUser,
     SmbPassword,
+    NfsEnabled,
+    NfsHost,
+    NfsExport,
+    NfsDir,
+    NfsUid,
+    NfsGid,
+    SleepHqEnabled,
     SleepHqClientId,
     SleepHqClientSecret,
     SleepHqTeamId,
@@ -196,6 +208,7 @@ const AppConfigFieldDescriptor *app_config_all_fields(size_t &count);
 // Runtime configuration exposes only fields and values supported by this build.
 const AppConfigFieldDescriptor *app_config_fields(size_t &count);
 const AppConfigFieldDescriptor *app_config_find_field(const char *key);
+bool app_config_loads_field(const AppConfigFieldDescriptor &field, uint32_t stored_schema);
 const char *app_config_supported_ui_language(const char *tag);
 const char *app_config_group_id(AppConfigGroup group);
 const char *app_config_group_label(AppConfigGroup group);

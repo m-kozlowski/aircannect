@@ -8,6 +8,7 @@ class StorageSyncEngine;
 class SleepHqSyncEngine;
 
 extern const ExportBackendDefinition SMB_EXPORT_DEFINITION;
+extern const ExportBackendDefinition NFS_EXPORT_DEFINITION;
 extern const ExportBackendDefinition SLEEPHQ_EXPORT_DEFINITION;
 
 ExportBackendDefinition file_export_definition(ExportEndpoint id);

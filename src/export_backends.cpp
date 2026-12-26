@@ -152,6 +152,7 @@ ExportBackendDefinition file_export_definition(ExportEndpoint id) {
 }
 
 const ExportBackendDefinition SMB_EXPORT_DEFINITION = file_export_definition(ExportEndpoint::Smb);
+const ExportBackendDefinition NFS_EXPORT_DEFINITION = file_export_definition(ExportEndpoint::Nfs);
 
 const ExportBackendDefinition SLEEPHQ_EXPORT_DEFINITION = {
     ExportEndpoint::SleepHq, SLEEPHQ_RULES,

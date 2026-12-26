@@ -1126,6 +1126,7 @@ static void apply_config_runtime_effects(void *,
         update_checker.mark_config_dirty();
     }
     if (dirty & (AC_CONFIG_DIRTY_SMB_SYNC |
+                 AC_CONFIG_DIRTY_NFS_SYNC |
                  AC_CONFIG_DIRTY_SLEEPHQ_SYNC)) {
         export_config_pending = true;
     }

@@ -141,9 +141,21 @@ Known Bluetooth oximeters are stored separately and managed from the Web UI or
 
 | Key | Values | Default | Description |
 | --- | --- | --- | --- |
+| `smb_en` | boolean | `on` | Enable export to the configured SMB share. |
 | `smb_ep` | `//host/share/path` | empty | Destination SMB share/path. |
 | `smb_user` | SMB username | empty | SMB username. |
 | `smb_pass` | SMB password | empty | SMB password. |
+
+## NFS Sync
+
+| Key | Values | Default | Description |
+| --- | --- | --- | --- |
+| `nfs_en` | boolean | `off` | Enable NFSv3 over TCP. Requires a server and export path. |
+| `nfs_host` | Hostname or IP address | empty | NFS server. |
+| `nfs_export` | Absolute path | empty | Path exported by the server, e.g. `/volume1/cpap`. |
+| `nfs_dir` | Relative path | empty | Optional subdirectory within the export. |
+| `nfs_uid` | Numeric user ID | `65534` | User ID sent to the server. |
+| `nfs_gid` | Numeric group ID | `65534` | Group ID sent to the server. |
 
 ## VPN (WireGuard)
 
@@ -174,6 +186,7 @@ to the Wi-Fi gateway and retries with backoff.
 
 | Key | Values | Default | Description |
 | --- | --- | --- | --- |
+| `shq_en` | boolean | `on` | Enable uploads to the configured SleepHQ account. |
 | `shq_id` | SleepHQ OAuth client ID | empty | OAuth client ID. |
 | `shq_secret` | SleepHQ OAuth client secret | empty | OAuth client secret. |
 | `shq_team` | Numeric SleepHQ team ID | empty | Optional team ID. |

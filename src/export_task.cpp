@@ -14,6 +14,7 @@
 #include "memory_manager.h"
 #include "runtime_clock.h"
 #include "storage_export_plan.h"
+#include "storage_nfs_client.h"
 #include "storage_smb_client.h"
 #include "string_util.h"
 
@@ -21,10 +22,15 @@ namespace aircannect {
 
 struct ExportTask::Runtime {
     StorageSmbClient smb_client;
+    StorageNfsClient nfs_client;
     StorageSyncEngine smb{smb_client};
+    StorageSyncEngine nfs{nfs_client};
     SleepHqSyncEngine sleephq;
-    ExportBackend installed_backends[2] = {
-        make_export_backend(smb, SMB_EXPORT_DEFINITION), make_export_backend(sleephq),
+
+    ExportBackend installed_backends[3] = {
+        make_export_backend(smb, SMB_EXPORT_DEFINITION),
+        make_export_backend(sleephq),
+        make_export_backend(nfs, NFS_EXPORT_DEFINITION),
     };
     ExportBackendRegistry backends{installed_backends, std::size(installed_backends)};
     PublishedInputs inputs;
@@ -60,8 +66,11 @@ bool ExportTask::begin(const ExportEndpointConfig &config,
     runtime_ = new (memory) Runtime();
     runtime_->inputs.config = config;
     runtime_->sleephq.set_oximetry_sources(originals, saved_sensor);
-    runtime_->smb.begin(config, scan_port, read_port, stream_port,
-                        write_port, path_port);
+
+    for (auto *engine : {&runtime_->smb, &runtime_->nfs}) {
+        engine->begin(config, scan_port, read_port, stream_port, write_port, path_port);
+    }
+
     runtime_->sleephq.begin(config.sleephq, scan_port, read_port, stream_port,
                             write_port, path_port);
     applied_config_generation_ = runtime_->inputs.config_generation;
@@ -307,6 +316,7 @@ void ExportTask::apply_inputs(const PublishedInputs &inputs,
                               uint32_t now_ms) {
     if (inputs.config_generation != applied_config_generation_) {
         runtime_->smb.configure(inputs.config);
+        runtime_->nfs.configure(inputs.config);
         runtime_->sleephq.configure(inputs.config.sleephq);
         applied_config_generation_ = inputs.config_generation;
     }

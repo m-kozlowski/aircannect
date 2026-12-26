@@ -10,7 +10,7 @@ namespace aircannect {
 
 struct ExportConnectionTest;
 
-enum class ExportEndpoint : uint8_t { Smb, SleepHq };
+enum class ExportEndpoint : uint8_t { Smb, SleepHq, Nfs };
 // Runtime capacity only; endpoint slots are never persisted.
 constexpr size_t AC_EXPORT_ENDPOINT_CAPACITY = 8;
 

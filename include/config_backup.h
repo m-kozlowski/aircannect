@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <array>
 #include <string>
 #include <vector>
 
@@ -81,8 +82,10 @@ private:
     };
 
     // config transaction
+    using RejectedGroups = std::array<const char *, AC_CONFIG_GROUP_COUNT>;
+
     void prepare_config(ConfigRestoreResult &result);
-    bool prepare_config_pass(bool skip_vpn, ConfigRestoreResult &pass);
+    bool prepare_config_pass(const RejectedGroups &skip, ConfigRestoreResult &pass);
     void prepare_config_entry(PendingConfig &entry,
                             ConfigRestoreResult &pass);
     void describe_config();

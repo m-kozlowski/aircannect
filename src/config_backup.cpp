@@ -198,17 +198,12 @@ void ConfigRestore::prepare_config(ConfigRestoreResult &result) {
         return;
     }
 
-    bool has_vpn = false;
-    for (const PendingConfig &entry : config_entries_) {
-        has_vpn = has_vpn || entry.field->group == AppConfigGroup::Vpn;
-    }
-
-    // WireGuard is validated as a whole when the candidate is prepared. If its
-    // restored fields are incomplete, keep the current VPN and apply the rest.
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        const bool skip_vpn = attempt == 1;
+    // Keep the installed settings for each rejected group. Every retry
+    // excludes one more group from the candidate.
+    RejectedGroups skip{};
+    for (;;) {
         ConfigRestoreResult pass;
-        if (!prepare_config_pass(skip_vpn, pass)) {
+        if (!prepare_config_pass(skip, pass)) {
             result.error = pass.error;
             result.config_revision = config_.revision();
             return;
@@ -226,20 +221,22 @@ void ConfigRestore::prepare_config(ConfigRestoreResult &result) {
             return;
         }
 
-        const bool retry = !skip_vpn && has_vpn && pass.error &&
-                           strcmp(pass.error, "persist_failed") != 0;
-        if (!retry) {
+        const auto group = config_update_.result().rejected_group;
+        const size_t index = static_cast<size_t>(group);
+        if (index >= skip.size() || skip[index]) {
             result.error = pass.error ? pass.error : "config_not_saved";
             result.config_revision = config_.revision();
             return;
         }
+
+        skip[index] = group == AppConfigGroup::Vpn ? "wireguard_rejected" : "nfs_rejected";
         Log::logf(CAT_CONFIG, LOG_WARN,
-                  "config restore keeps current WireGuard reason=%s\n",
-                  pass.error);
+                  "config restore keeps current %s reason=%s\n",
+                  app_config_group_label(group), pass.error);
     }
 }
 
-bool ConfigRestore::prepare_config_pass(bool skip_vpn,
+bool ConfigRestore::prepare_config_pass(const RejectedGroups &skip,
                                       ConfigRestoreResult &pass) {
     if (!config_.begin_transaction()) {
         pass.error = "transaction_busy";
@@ -250,10 +247,12 @@ bool ConfigRestore::prepare_config_pass(bool skip_vpn,
         for (PendingConfig &entry : config_entries_) {
             entry.accepted = false;
             entry.kept = false;
-            if (skip_vpn && entry.field->group == AppConfigGroup::Vpn) {
-                reject(pass, entry.key, "wireguard_rejected");
+
+            if (const char *reason = skip[static_cast<size_t>(entry.field->group)]) {
+                reject(pass, entry.key, reason);
                 continue;
             }
+
             prepare_config_entry(entry, pass);
         }
         config_update_ = config_.prepare_transaction();

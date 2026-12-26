@@ -72,12 +72,21 @@ struct AppConfigData {
     bool display_auto_rotate = true;
     uint16_t display_timeout = 0;
 
+    bool smb_enabled = true;
     String smb_endpoint;
     String smb_user;
     String smb_password;
 
+    bool nfs_enabled = false;
+    String nfs_host;
+    String nfs_export;
+    String nfs_dir;
+    uint32_t nfs_uid = 65534;
+    uint32_t nfs_gid = 65534;
+
     WireguardConfig wireguard;
 
+    bool sleephq_enabled = true;
     String sleephq_client_id;
     String sleephq_client_secret;
     String sleephq_team_id;
@@ -152,10 +161,21 @@ private:
     bool set_display_orientation(DisplayOrientation orientation);
     bool set_display_auto_rotate(bool enabled);
     bool set_display_timeout(uint16_t seconds);
+
+    bool set_smb_enabled(bool enabled);
     bool set_smb_credentials(const String &endpoint,
                              const String &user,
                              const String &password);
+
+    bool set_nfs_enabled(bool enabled);
+    bool set_nfs_host(String host);
+    bool set_nfs_export(String path);
+    bool set_nfs_dir(String path);
+    bool set_nfs_identity(uint32_t uid, uint32_t gid);
+    const char *nfs_reject_reason() const;
+
     bool set_wireguard(const WireguardConfig &wireguard);
+    bool set_sleephq_enabled(bool enabled);
     bool set_sleephq_credentials(const String &client_id,
                                  const String &client_secret,
                                  const String &team_id,

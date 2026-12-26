@@ -74,7 +74,7 @@ struct ExportStatusSnapshot {
     ExportConnectionResult test;
 };
 
-// Sole task owner for the SMB and SleepHQ protocol engines. Public methods
+// Sole task owner for the registered export engines. Public methods
 // only publish immutable inputs, enqueue one typed command, or copy status.
 class ExportTask {
 public:

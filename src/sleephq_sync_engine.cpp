@@ -241,7 +241,7 @@ void SleepHqSyncEngine::publish_runtime_locked() {
 }
 
 bool SleepHqSyncEngine::snapshot_configured(const SleepHqExportConfig &config) {
-    return config.client_id[0] && config.client_secret[0];
+    return config.enabled && config.client_id[0] && config.client_secret[0];
 }
 
 SleepHqConfig SleepHqSyncEngine::client_config_from_snapshot(
@@ -335,7 +335,8 @@ bool SleepHqSyncEngine::config_matches_locked(
     const SleepHqExportConfig &config) const {
     const SleepHqExportConfig &active =
         pending_config_valid_ ? pending_config_ : config_;
-    return strcmp(active.client_id, config.client_id) == 0 &&
+    return active.enabled == config.enabled &&
+           strcmp(active.client_id, config.client_id) == 0 &&
            strcmp(active.client_secret, config.client_secret) == 0 &&
            strcmp(active.team_id, config.team_id) == 0 &&
            strcmp(active.device_id, config.device_id) == 0 &&

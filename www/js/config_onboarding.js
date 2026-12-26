@@ -955,7 +955,7 @@
         if (input.dataset.type === "bool") {
           changes[input.dataset.key] = rawValue === "true";
         } else if (input.dataset.type === "number") {
-          changes[input.dataset.key] = Number(rawValue);
+          changes[input.dataset.key] = input.valueAsNumber;
         } else {
           changes[input.dataset.key] = rawValue;
         }

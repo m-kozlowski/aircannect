@@ -2,7 +2,7 @@
 
 #include <stddef.h>
 
-#include "sleephq_client.h"
+#include "sleephq_protocol.h"
 
 namespace aircannect {
 
@@ -33,6 +33,7 @@ struct NfsExportConfig {
 };
 
 struct SleepHqExportConfig {
+    bool enabled = true;
     char client_id[AC_SLEEPHQ_SECRET_MAX] = {};
     char client_secret[AC_SLEEPHQ_SECRET_MAX] = {};
     char team_id[AC_SLEEPHQ_ID_MAX] = {};

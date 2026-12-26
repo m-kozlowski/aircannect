@@ -11,7 +11,9 @@
 #include "app_config_registry.h"
 #include "board_motion.h"
 #include "debug_log.h"
+#include "export_endpoint_config.h"
 #include "oximetry_archive.h"
+#include "storage_path.h"
 
 namespace aircannect {
 
@@ -188,6 +190,31 @@ bool valid_smb_password(const String &password) {
     return smb_password_reject_reason(password) == nullptr;
 }
 
+bool valid_nfs_host(const String &host) {
+    if (host.length() >= sizeof(NfsExportConfig::host)) return false;
+
+    IPAddress ip;
+    if (ip.fromString(host)) return true;
+
+    size_t start = 0;
+    bool numeric = true;
+    for (size_t i = 0; i <= host.length(); ++i) {
+        if (i == host.length() || host[i] == '.') {
+            if (!valid_hostname(host.substring(start, i))) return false;
+            start = i + 1;
+        } else if (!isdigit(static_cast<unsigned char>(host[i]))) {
+            numeric = false;
+        }
+    }
+    return !numeric;
+}
+
+void trim_nfs_trailing_slash(String &path) {
+    if (path.length() > 1 && path.endsWith("/") && !path.endsWith("//")) {
+        path.remove(path.length() - 1);
+    }
+}
+
 const char *sleephq_secret_reject_reason(const String &value) {
     if (!value.length()) return nullptr;
     const char *reason = printable_ascii_reject_reason(
@@ -360,6 +387,12 @@ void load_config_field(Preferences &prefs,
                     prefs.getUInt(load_key,
                                   static_cast<uint32_t>(default_raw.toInt())));
             return;
+        case AppConfigFieldType::UInt32:
+            if (stored_type == PT_U32) {
+                auto &number = config_field_ref<uint32_t>(data, field);
+                number = prefs.getUInt(load_key, number);
+            }
+            return;
         case AppConfigFieldType::String:
         case AppConfigFieldType::Secret:
             if (stored_type != PT_STR) return;
@@ -443,6 +476,8 @@ bool save_config_field(Preferences &prefs,
         case AppConfigFieldType::UInt16:
             return prefs.putUInt(field.key,
                                  static_cast<uint32_t>(raw.toInt())) != 0;
+        case AppConfigFieldType::UInt32:
+            return prefs.putUInt(field.key, strtoul(raw.c_str(), nullptr, 10)) != 0;
         case AppConfigFieldType::String:
         case AppConfigFieldType::Secret:
         case AppConfigFieldType::Enum:
@@ -474,11 +509,6 @@ bool save_config(const AppConfigData &data, const AppConfigData *baseline) {
     }
 
     bool ok = true;
-    if (app_config_write_includes_schema(write_mode,
-                                         prefs.isKey(KEY_SCHEMA))) {
-        ok = prefs.putUInt(KEY_SCHEMA, data.schema_version) != 0;
-    }
-
     size_t field_count = 0;
     const AppConfigFieldDescriptor *fields = app_config_fields(field_count);
     for (size_t i = 0; i < field_count; ++i) {
@@ -504,6 +534,12 @@ bool save_config(const AppConfigData &data, const AppConfigData *baseline) {
             ok = false;
         }
     }
+
+    // A restart before the new fields are durable must repeat the migration.
+    if (ok && app_config_write_includes_schema(write_mode, prefs.isKey(KEY_SCHEMA))) {
+        ok = prefs.putUInt(KEY_SCHEMA, data.schema_version) != 0;
+    }
+
     prefs.end();
 
     if (!ok) {
@@ -551,11 +587,19 @@ bool AppConfig::load() {
     size_t field_count = 0;
     const AppConfigFieldDescriptor *fields = app_config_fields(field_count);
     for (size_t i = 0; i < field_count; ++i) {
+        if (!app_config_loads_field(fields[i], schema)) continue;
         load_config_field(prefs, fields[i], defaults, data_);
     }
     data_.onboarding_complete = app_config_onboarding_complete(
         schema, onboarding_stored, data_.onboarding_complete);
     prefs.end();
+
+    if (data_.nfs_enabled) {
+        if (const char *reason = nfs_reject_reason()) {
+            Log::logf(CAT_CONFIG, LOG_WARN, "NFS disabled reason=%s\n", reason);
+            data_.nfs_enabled = false;
+        }
+    }
 
     if (!app_config_schema_allows_automatic_rewrite(schema_mode)) {
         Log::logf(CAT_CONFIG, LOG_WARN,
@@ -1018,6 +1062,12 @@ bool AppConfig::set_display_timeout(uint16_t seconds) {
     return mark_dirty(AC_CONFIG_DIRTY_DISPLAY);
 }
 
+bool AppConfig::set_smb_enabled(bool enabled) {
+    if (data_.smb_enabled == enabled) return true;
+    data_.smb_enabled = enabled;
+    return mark_dirty(AC_CONFIG_DIRTY_SMB_SYNC);
+}
+
 bool AppConfig::set_smb_credentials(const String &endpoint,
                                     const String &user,
                                     const String &password) {
@@ -1060,6 +1110,60 @@ bool AppConfig::set_smb_credentials(const String &endpoint,
     return mark_dirty(AC_CONFIG_DIRTY_SMB_SYNC);
 }
 
+bool AppConfig::set_nfs_enabled(bool enabled) {
+    if (data_.nfs_enabled == enabled) return true;
+    data_.nfs_enabled = enabled;
+    return mark_dirty(AC_CONFIG_DIRTY_NFS_SYNC);
+}
+
+bool AppConfig::set_nfs_host(String host) {
+    host.trim();
+    if (data_.nfs_host == host) return true;
+    data_.nfs_host = std::move(host);
+    return mark_dirty(AC_CONFIG_DIRTY_NFS_SYNC);
+}
+
+bool AppConfig::set_nfs_export(String path) {
+    trim_nfs_trailing_slash(path);
+    if (data_.nfs_export == path) return true;
+    data_.nfs_export = std::move(path);
+    return mark_dirty(AC_CONFIG_DIRTY_NFS_SYNC);
+}
+
+bool AppConfig::set_nfs_dir(String path) {
+    trim_nfs_trailing_slash(path);
+    if (data_.nfs_dir == path) return true;
+    data_.nfs_dir = std::move(path);
+    return mark_dirty(AC_CONFIG_DIRTY_NFS_SYNC);
+}
+
+bool AppConfig::set_nfs_identity(uint32_t uid, uint32_t gid) {
+    if (data_.nfs_uid == uid && data_.nfs_gid == gid) return true;
+    data_.nfs_uid = uid;
+    data_.nfs_gid = gid;
+    return mark_dirty(AC_CONFIG_DIRTY_NFS_SYNC);
+}
+
+const char *AppConfig::nfs_reject_reason() const {
+    if (data_.nfs_enabled && data_.nfs_host.isEmpty()) return "nfs_host_required";
+    if (data_.nfs_enabled && data_.nfs_export.isEmpty()) return "nfs_export_required";
+
+    if (data_.nfs_host.length() && !valid_nfs_host(data_.nfs_host)) return "invalid_nfs_host";
+
+    const auto &path = data_.nfs_export;
+    if (path.length() >= sizeof(NfsExportConfig::export_path) ||
+        (path.length() && !storage_user_path_valid(path.c_str()))) {
+        return "invalid_nfs_export";
+    }
+
+    const auto &dir = data_.nfs_dir;
+    if (dir.length() >= sizeof(NfsExportConfig::directory) ||
+        (dir.length() && !storage_user_path_valid(("/" + dir).c_str()))) {
+        return "invalid_nfs_dir";
+    }
+    return nullptr;
+}
+
 bool AppConfig::set_wireguard(const WireguardConfig &wireguard) {
     // ConfigService validates the complete candidate at transaction commit.
     WireguardConfig parsed = wireguard;
@@ -1081,6 +1185,12 @@ bool AppConfig::set_wireguard(const WireguardConfig &wireguard) {
 
     data_.wireguard = parsed;
     return mark_dirty(AC_CONFIG_DIRTY_VPN);
+}
+
+bool AppConfig::set_sleephq_enabled(bool enabled) {
+    if (data_.sleephq_enabled == enabled) return true;
+    data_.sleephq_enabled = enabled;
+    return mark_dirty(AC_CONFIG_DIRTY_SLEEPHQ_SYNC);
 }
 
 bool AppConfig::set_sleephq_mask_id(const String &mask_id) {

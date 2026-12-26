@@ -57,6 +57,7 @@ size_t config_json_reserve(const char *section) {
         return CONFIG_JSON_RESERVE_LARGE_SECTION;
     }
     if (strcmp(section, "smb") == 0 ||
+        strcmp(section, "nfs") == 0 ||
         strcmp(section, "sleephq") == 0 ||
         strcmp(section, "vpn") == 0) {
         return CONFIG_JSON_RESERVE_SYNC_SECTION;
@@ -81,9 +82,10 @@ bool config_value_text(JsonVariantConst value,
             return false;
 
         case AppConfigFieldType::UInt16:
-            if (value.is<int>()) {
-                const int parsed = value.as<int>();
-                if (parsed < 0 || parsed > 65535) return false;
+        case AppConfigFieldType::UInt32:
+            if (value.is<uint32_t>()) {
+                const uint32_t parsed = value.as<uint32_t>();
+                if (field.type == AppConfigFieldType::UInt16 && parsed > UINT16_MAX) return false;
                 out = String(parsed);
                 return true;
             }
@@ -365,8 +367,8 @@ void build_config_json(LargeTextBuffer &json,
                 break;
 
             case AppConfigFieldType::UInt16:
-                json_add_int(json, field.key,
-                             strtol(value.c_str(), nullptr, 10), comma);
+            case AppConfigFieldType::UInt32:
+                json_add_uint64(json, field.key, strtoul(value.c_str(), nullptr, 10), comma);
                 comma = true;
                 break;
 
@@ -589,6 +591,12 @@ void ConfigHttpController::execute(Command &command) {
             Log::logf(CAT_CONFIG, LOG_WARN,
                       "rejected web config key=%s reason=bad_type\n",
                       field->key);
+            if (field->group == AppConfigGroup::Nfs) {
+                config_->cancel_transaction();
+                publish_update_result(command.update_revision, false,
+                                      config_->revision(), "invalid_nfs_value");
+                return;
+            }
             continue;
         }
 

@@ -4,7 +4,7 @@
 
 namespace aircannect {
 
-static constexpr uint32_t AC_CONFIG_SCHEMA_VERSION = 24;
+static constexpr uint32_t AC_CONFIG_SCHEMA_VERSION = 25;
 
 enum class AppConfigSchemaMode : uint8_t {
     Initialize,
