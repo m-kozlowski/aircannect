@@ -48,11 +48,6 @@ static constexpr uint32_t SLEEPHQ_UPLOAD_MIN_TIMEOUT_MS = 60UL * 1000UL;
 static constexpr uint32_t SLEEPHQ_UPLOAD_MAX_TIMEOUT_MS =
     10UL * 60UL * 1000UL;
 static constexpr uint32_t SLEEPHQ_UPLOAD_MIN_BYTES_PER_SECOND = 8UL * 1024UL;
-static constexpr uint32_t SLEEPHQ_RETRY_BACKOFF_MS[] = {
-    15UL * 60UL * 1000UL,
-    60UL * 60UL * 1000UL,
-    6UL * 60UL * 60UL * 1000UL,
-};
 static constexpr uint32_t SLEEPHQ_HEAP_RETRY_MS = 10 * 1000;
 static constexpr const char *SLEEPHQ_INFLIGHT_FILE = "inflight.state";
 static constexpr size_t SLEEPHQ_INFLIGHT_MAX_BYTES = 512 * 1024;
@@ -185,17 +180,6 @@ const char *json_serial_or_empty(JsonDocument &doc) {
 }
 
 }  // namespace
-
-const char *sleephq_sync_state_name(SleepHqSyncState state) {
-    switch (state) {
-        case SleepHqSyncState::Disabled: return "disabled";
-        case SleepHqSyncState::Idle: return "idle";
-        case SleepHqSyncState::Pending: return "pending";
-        case SleepHqSyncState::Working: return "working";
-        case SleepHqSyncState::Error: return "error";
-    }
-    return "unknown";
-}
 
 void SleepHqSyncEngine::BlockingResult::reset() {
     operation_generation = 0;
@@ -1188,14 +1172,8 @@ void SleepHqSyncEngine::fail_locked(const char *error) {
     } else if (retryable) {
         const bool preserve_attempt =
             sleep_hq_error_preserves_retry_attempt(status_.last_error);
-        const size_t backoff_count =
-            sizeof(SLEEPHQ_RETRY_BACKOFF_MS) /
-            sizeof(SLEEPHQ_RETRY_BACKOFF_MS[0]);
-        const size_t index = preserve_attempt
-            ? 0
-            : (retry_attempt_ < backoff_count ? retry_attempt_
-                                              : backoff_count - 1);
-        const uint32_t delay = server_delay ? server_delay : SLEEPHQ_RETRY_BACKOFF_MS[index];
+        const uint32_t delay = server_delay ? server_delay
+            : export_retry_backoff_ms(preserve_attempt ? 0 : retry_attempt_);
         retry_due_ms_ = nonzero_millis(status_.updated_ms + delay);
         if (!preserve_attempt && retry_attempt_ < 255) retry_attempt_++;
     } else {

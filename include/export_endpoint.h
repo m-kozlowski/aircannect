@@ -10,7 +10,7 @@ namespace aircannect {
 
 struct ExportConnectionTest;
 
-enum class ExportEndpoint : uint8_t { Smb, SleepHq, Nfs };
+enum class ExportEndpoint : uint8_t { Smb, SleepHq, Nfs, Aerivue };
 // Runtime capacity only; endpoint slots are never persisted.
 constexpr size_t AC_EXPORT_ENDPOINT_CAPACITY = 8;
 
@@ -27,6 +27,17 @@ enum class ExportReason : uint8_t {
     Manual, Startup, IdleBackfill, PostTherapy, Maintenance, Oximetry, ConnectionTest,
 };
 enum class ExportState : uint8_t { Disabled, Idle, Pending, Working, Error };
+
+inline const char *export_state_name(ExportState state) {
+    switch (state) {
+        case ExportState::Disabled: return "disabled";
+        case ExportState::Idle: return "idle";
+        case ExportState::Pending: return "pending";
+        case ExportState::Working: return "working";
+        case ExportState::Error: return "error";
+    }
+    return "unknown";
+}
 
 enum class ExportPriority : uint8_t { Maintenance, Normal };
 enum class ExportScope : uint8_t { Unscoped, OptionalDay, SourceDay };

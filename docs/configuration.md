@@ -195,6 +195,17 @@ to the Wi-Fi gateway and retries with backoff.
 | `shq_oxi` | Empty, `auto`, `udp`, or an oximeter source ID | `auto` | Oximetry to upload separately from CPAP. Empty disables it. |
 | `shq_oxi_format` | `csv`, `bin` | `csv` | CSV uses corrected time. BIN keeps the oximeter's clock and statistics. In BIN mode, oximeters with recording downloads enabled send only BIN; other sources use CSV if no BIN is available. |
 
+## Aerivue
+
+This build checks account access only. It does not upload recordings.
+
+| Key | Values | Default | Description |
+| --- | --- | --- | --- |
+| `aer_en` | boolean | `off` | Check the account at startup. Requires an upload key. |
+| `aer_key` | Upload key | empty | Create a key under **Connections** in Aerivue. |
+| `aer_oxi` | Empty, `auto`, `udp`, or an oximeter source ID | `auto` | Oximetry source. Empty disables oximetry. |
+| `aer_oxi_format` | `csv`, `bin` | `csv` | CSV uses corrected time. BIN keeps the oximeter's clock. |
+
 ## Logging
 
 | Key | Values | Default | Description |
@@ -214,7 +225,7 @@ to the Wi-Fi gateway and retries with backoff.
 | `log_ota` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | OTA log category level. |
 | `log_oxi` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | Oximetry log category level. |
 | `log_storage` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | Storage log category level. |
-| `log_export` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | Log level for SMB, NFS, and SleepHQ exports. |
+| `log_export` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | Log level for exports. |
 | `log_report` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | Report log category level. |
 | `log_edf` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | EDF capture/report log category level. |
 | `log_config` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | Configuration log category level. |

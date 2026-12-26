@@ -25,12 +25,6 @@ static constexpr const char *SYNC_REASON_STARTUP_CHECK = "startup_check";
 static constexpr const char *SYNC_REASON_IDLE_BACKFILL = "idle_backfill";
 static constexpr const char *SYNC_REASON_MANUAL_RECONCILE = "manual_reconcile";
 static constexpr const char *SYNC_REASON_FULL_RECONCILE = "full_reconcile";
-const uint32_t SYNC_RETRY_BACKOFF_MS[] = {
-    15UL * 60UL * 1000UL,
-    60UL * 60UL * 1000UL,
-    6UL * 60UL * 60UL * 1000UL,
-    6UL * 60UL * 60UL * 1000UL,
-};
 
 void log_path(const char *tag, log_level_t level, const char *field, const char *path) {
     char name[32];
@@ -39,17 +33,6 @@ void log_path(const char *tag, log_level_t level, const char *field, const char 
 }
 
 }  // namespace
-
-const char *storage_sync_state_name(StorageSyncState state) {
-    switch (state) {
-        case StorageSyncState::Disabled: return "disabled";
-        case StorageSyncState::Idle: return "idle";
-        case StorageSyncState::Pending: return "pending";
-        case StorageSyncState::Working: return "working";
-        case StorageSyncState::Error: return "error";
-    }
-    return "unknown";
-}
 
 void StorageSyncEngine::begin(const ExportEndpointConfig &config,
                               StorageScanPort &scan_port,
@@ -755,7 +738,7 @@ bool StorageSyncEngine::request_sync_with_kind(RunKind kind, const char *label,
                   LOG_INFO,
                   "[%s] queued reason=%s state=%s\n", client_.tag,
                   status_.pending_reason,
-                  storage_sync_state_name(status_.state));
+                  export_state_name(status_.state));
     }
     publish_runtime_locked();
     unlock();
@@ -1324,11 +1307,8 @@ void StorageSyncEngine::fail_locked(const char *error) {
     status_.updated_ms = nonzero_millis(millis());
     phase_ = WorkPhase::Idle;
     if (status_.enabled && status_.configured) {
-        const size_t backoff_count =
-            sizeof(SYNC_RETRY_BACKOFF_MS) / sizeof(SYNC_RETRY_BACKOFF_MS[0]);
-        const size_t index = retry_attempt_ < backoff_count ?
-            retry_attempt_ : backoff_count - 1;
-        retry_due_ms_ = nonzero_millis(status_.updated_ms + SYNC_RETRY_BACKOFF_MS[index]);
+        retry_due_ms_ = nonzero_millis(
+            status_.updated_ms + export_retry_backoff_ms(retry_attempt_));
         if (retry_attempt_ < 255) retry_attempt_++;
     } else {
         retry_due_ms_ = 0;

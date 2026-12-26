@@ -48,6 +48,12 @@ ExportEndpointConfig make_export_endpoint_config(
     copy_cstr(out.sleephq.oximetry_source, sizeof(out.sleephq.oximetry_source),
               config.sleephq_oximetry_source.c_str());
     out.sleephq.prefer_oximetry_bin = config.sleephq_oximetry_format == "bin";
+
+    out.aerivue.enabled = config.aerivue_enabled;
+    copy_cstr(out.aerivue.key, sizeof(out.aerivue.key), config.aerivue_key.c_str());
+    copy_cstr(out.aerivue.oximetry_source, sizeof(out.aerivue.oximetry_source),
+              config.aerivue_oximetry_source.c_str());
+    out.aerivue.prefer_oximetry_bin = config.aerivue_oximetry_format == "bin";
     return out;
 }
 
@@ -65,9 +71,20 @@ bool NfsExportConfig::operator==(const NfsExportConfig &other) const {
            strcmp(directory, other.directory) == 0;
 }
 
+bool AerivueExportConfig::same_account(const AerivueExportConfig &other) const {
+    return enabled == other.enabled && strcmp(key, other.key) == 0;
+}
+
+bool AerivueExportConfig::operator==(const AerivueExportConfig &other) const {
+    return same_account(other) &&
+           strcmp(oximetry_source, other.oximetry_source) == 0 &&
+           prefer_oximetry_bin == other.prefer_oximetry_bin;
+}
+
 bool export_endpoint_config_equal(const ExportEndpointConfig &left,
                                   const ExportEndpointConfig &right) {
     return left.smb == right.smb && left.nfs == right.nfs &&
+           left.aerivue == right.aerivue &&
            left.sleephq.enabled == right.sleephq.enabled &&
            strcmp(left.sleephq.client_id, right.sleephq.client_id) == 0 &&
            strcmp(left.sleephq.client_secret,

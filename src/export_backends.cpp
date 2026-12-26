@@ -1,5 +1,6 @@
 #include "export_backends.h"
 
+#include "aerivue_sync_engine.h"
 #include "board_report.h"
 #include "sleephq_sync_engine.h"
 #include "storage_sync_engine.h"
@@ -8,10 +9,14 @@ namespace aircannect {
 
 namespace {
 
+constexpr ExportOperationRule TEST_CONNECTION{ExportOperation::Check, ExportReason::ConnectionTest};
+constexpr ExportOperationRule STARTUP_CHECK{ExportOperation::Check, ExportReason::Startup};
+constexpr ExportOperationRule MANUAL_CHECK{ExportOperation::Check, ExportReason::Manual};
+
 constexpr ExportOperationRule FILE_RULES[] = {
-    {ExportOperation::Check, ExportReason::ConnectionTest},
+    TEST_CONNECTION,
     {ExportOperation::Sync, ExportReason::Oximetry, ExportScope::SourceDay},
-    {ExportOperation::Check, ExportReason::Startup},
+    STARTUP_CHECK,
     {ExportOperation::Sync, ExportReason::Manual},
     {ExportOperation::Sync, ExportReason::IdleBackfill},
     {ExportOperation::Sync, ExportReason::PostTherapy},
@@ -20,11 +25,15 @@ constexpr ExportOperationRule FILE_RULES[] = {
      {ExportPriority::Maintenance, true, true}},
 };
 
+constexpr ExportOperationRule ACCOUNT_CHECKS[] = {
+    TEST_CONNECTION,
+    STARTUP_CHECK,
+    MANUAL_CHECK,
+};
+
 constexpr ExportOperationRule SLEEPHQ_RULES[] = {
-    {ExportOperation::Check, ExportReason::ConnectionTest},
+    TEST_CONNECTION, STARTUP_CHECK, MANUAL_CHECK,
     {ExportOperation::Sync, ExportReason::Oximetry, ExportScope::OptionalDay},
-    {ExportOperation::Check, ExportReason::Startup},
-    {ExportOperation::Check, ExportReason::Manual},
     {ExportOperation::Sync, ExportReason::Manual, ExportScope::OptionalDay},
     {ExportOperation::Sync, ExportReason::IdleBackfill},
     {ExportOperation::Sync, ExportReason::PostTherapy},
@@ -69,6 +78,10 @@ bool request_engine(SleepHqSyncEngine &engine, const ExportRequest &request) {
                                    ? "idle_backfill" : "manual");
 }
 
+bool request_engine(AerivueSyncEngine &engine, const ExportRequest &request) {
+    return request.operation == ExportOperation::Check && engine.request_check();
+}
+
 void cancel_engine(StorageSyncEngine &engine, ExportReason reason) {
     if (reason == ExportReason::PostTherapy) engine.cancel_post_therapy_sync();
     if (reason == ExportReason::Maintenance) engine.cancel_scheduled_reconcile();
@@ -77,6 +90,8 @@ void cancel_engine(StorageSyncEngine &engine, ExportReason reason) {
 void cancel_engine(SleepHqSyncEngine &engine, ExportReason reason) {
     if (reason == ExportReason::PostTherapy) engine.cancel_post_therapy_sync();
 }
+
+void cancel_engine(AerivueSyncEngine &, ExportReason) {}
 
 template <typename Status>
 ExportEndpointStatus common_status(const Status &source) {
@@ -111,11 +126,19 @@ ExportEndpointStatus engine_status(SleepHqSyncEngine &engine) {
     return out;
 }
 
+ExportEndpointStatus engine_status(AerivueSyncEngine &engine) {
+    const auto &source = engine.status();
+    auto out = common_status(source);
+    out.ready_generation = source.completed_check_generation;
+    return out;
+}
+
 void defer_engine(StorageSyncEngine &engine, uint32_t until_ms) {
     engine.defer_idle_work_until(until_ms);
 }
 
 void defer_engine(SleepHqSyncEngine &, uint32_t) {}
+void defer_engine(AerivueSyncEngine &, uint32_t) {}
 
 template <typename Engine>
 const ExportBackend::Operations &operations() {
@@ -159,6 +182,10 @@ const ExportBackendDefinition SLEEPHQ_EXPORT_DEFINITION = {
     sizeof(SLEEPHQ_RULES) / sizeof(SLEEPHQ_RULES[0]),
 };
 
+const ExportBackendDefinition AERIVUE_EXPORT_DEFINITION = {
+    ExportEndpoint::Aerivue, ACCOUNT_CHECKS, std::size(ACCOUNT_CHECKS),
+};
+
 ExportBackend make_export_backend(StorageSyncEngine &engine,
                                   const ExportBackendDefinition &definition) {
     return {&engine, definition, operations<StorageSyncEngine>()};
@@ -166,6 +193,10 @@ ExportBackend make_export_backend(StorageSyncEngine &engine,
 
 ExportBackend make_export_backend(SleepHqSyncEngine &engine) {
     return {&engine, SLEEPHQ_EXPORT_DEFINITION, operations<SleepHqSyncEngine>()};
+}
+
+ExportBackend make_export_backend(AerivueSyncEngine &engine) {
+    return {&engine, AERIVUE_EXPORT_DEFINITION, operations<AerivueSyncEngine>()};
 }
 
 }  // namespace aircannect

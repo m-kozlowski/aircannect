@@ -229,7 +229,12 @@ void ConfigRestore::prepare_config(ConfigRestoreResult &result) {
             return;
         }
 
-        skip[index] = group == AppConfigGroup::Vpn ? "wireguard_rejected" : "nfs_rejected";
+        switch (group) {
+            case AppConfigGroup::Vpn: skip[index] = "wireguard_rejected"; break;
+            case AppConfigGroup::Nfs: skip[index] = "nfs_rejected"; break;
+            case AppConfigGroup::Aerivue: skip[index] = "aerivue_rejected"; break;
+            default: skip[index] = "invalid_value"; break;
+        }
         Log::logf(CAT_CONFIG, LOG_WARN,
                   "config restore keeps current %s reason=%s\n",
                   app_config_group_label(group), pass.error);

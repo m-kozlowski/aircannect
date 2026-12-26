@@ -21,7 +21,7 @@ static constexpr size_t SLEEPHQ_STATUS_JSON_RESERVE = 1024;
 void append_file_sync_json(LargeTextBuffer &json,
                            const StorageSyncStatus &status) {
     json_add_bool(json, "ok", true, false);
-    json_add_string(json, "state", storage_sync_state_name(status.state));
+    json_add_string(json, "state", export_state_name(status.state));
     json_add_bool(json, "enabled", status.enabled);
     json_add_bool(json, "configured", status.configured);
     json_add_string(json, "endpoint", status.endpoint);
@@ -72,7 +72,7 @@ void append_sleephq_sync_json(LargeTextBuffer &json,
                               const ExportSleepHqStatusSnapshot &snapshot) {
     const auto &status = snapshot.sync;
     json_add_bool(json, "ok", true, false);
-    json_add_string(json, "state", sleephq_sync_state_name(status.state));
+    json_add_string(json, "state", export_state_name(status.state));
     json_add_bool(json, "enabled", snapshot.enabled);
     json_add_bool(json, "configured", status.configured);
     json_add_bool(json, "network_available", status.network_available);
@@ -135,6 +135,19 @@ void append_sleephq_sync_json(LargeTextBuffer &json,
                  static_cast<long>(status.retry_attempt));
     json_add_int(json, "started_ms", static_cast<long>(status.started_ms));
     json_add_int(json, "updated_ms", static_cast<long>(status.updated_ms));
+}
+
+void append_aerivue_json(LargeTextBuffer &json, const AerivueSyncStatus &status) {
+    json_add_string(json, "state", export_state_name(status.state), false);
+    json_add_bool(json, "enabled", status.enabled);
+    json_add_bool(json, "configured", status.configured);
+    json_add_bool(json, "network_available", status.network_available);
+    json_add_bool(json, "pending", status.pending);
+    json_add_bool(json, "ready", status.config_generation &&
+                  status.completed_check_generation == status.config_generation);
+    json_add_string(json, "error", status.last_error);
+    json_add_uint64(json, "last_check_epoch", status.last_check_epoch);
+    json_add_uint64(json, "retry_due_ms", status.retry_due_ms);
 }
 
 bool send_status_json(AsyncWebServerRequest *request, LargeTextBuffer &json) {
@@ -205,6 +218,8 @@ bool ExportHttpController::build_status_snapshot(LargeTextBuffer &json) {
     append_file_sync_json(json, status.nfs);
     json += "},\"sleephq\":{";
     append_sleephq_sync_json(json, status.sleephq);
+    json += "},\"aerivue\":{";
+    append_aerivue_json(json, status.aerivue);
 
     if (status.test.id) {
         json += "},\"test\":{";

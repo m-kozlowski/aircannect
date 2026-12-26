@@ -26,11 +26,13 @@ struct ExportTask::Runtime {
     StorageSyncEngine smb{smb_client};
     StorageSyncEngine nfs{nfs_client};
     SleepHqSyncEngine sleephq;
+    AerivueSyncEngine aerivue;
 
-    ExportBackend installed_backends[3] = {
+    ExportBackend installed_backends[4] = {
         make_export_backend(smb, SMB_EXPORT_DEFINITION),
         make_export_backend(sleephq),
         make_export_backend(nfs, NFS_EXPORT_DEFINITION),
+        make_export_backend(aerivue),
     };
     ExportBackendRegistry backends{installed_backends, std::size(installed_backends)};
     PublishedInputs inputs;
@@ -72,6 +74,7 @@ bool ExportTask::begin(const ExportEndpointConfig &config,
 
     runtime_->sleephq.begin(config.sleephq, scan_port, read_port, stream_port,
                             write_port, path_port);
+    runtime_->aerivue.configure(config.aerivue, runtime_->inputs.aerivue_generation);
     applied_config_generation_ = runtime_->inputs.config_generation;
 
     runtime_->control_status.initialized = true;
@@ -128,6 +131,10 @@ bool ExportTask::publish_config(const ExportEndpointConfig &config) {
     const bool changed =
         !export_endpoint_config_equal(runtime_->inputs.config, config);
     if (changed) {
+        if (!runtime_->inputs.config.aerivue.same_account(config.aerivue)) {
+            runtime_->inputs.aerivue_generation = runtime_->aerivue.invalidate_account();
+        }
+
         runtime_->inputs.config = config;
         runtime_->inputs.config_generation++;
         if (runtime_->inputs.config_generation == 0) {
@@ -317,6 +324,7 @@ void ExportTask::apply_inputs(const PublishedInputs &inputs,
         runtime_->smb.configure(inputs.config);
         runtime_->nfs.configure(inputs.config);
         runtime_->sleephq.configure(inputs.config.sleephq);
+        runtime_->aerivue.configure(inputs.config.aerivue, inputs.aerivue_generation);
         applied_config_generation_ = inputs.config_generation;
     }
 
@@ -499,6 +507,7 @@ void ExportTask::publish_status() {
 
     published.smb = runtime_->smb.status();
     published.nfs = runtime_->nfs.status();
+    published.aerivue = runtime_->aerivue.status();
     published.sleephq.sync = runtime_->sleephq.status();
     published.sleephq.enabled = shq.enabled;
 

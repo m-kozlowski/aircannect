@@ -95,6 +95,11 @@ struct AppConfigData {
     String sleephq_oximetry_source = "auto";
     String sleephq_oximetry_format = "csv";
 
+    bool aerivue_enabled = false;
+    String aerivue_key;
+    String aerivue_oximetry_source = "auto";
+    String aerivue_oximetry_format = "csv";
+
     bool syslog_enabled = AC_DEFAULT_SYSLOG_ENABLED != 0;
     String syslog_host;
     uint16_t syslog_port = AC_SYSLOG_PORT;
@@ -181,8 +186,12 @@ private:
                                  const String &team_id,
                                  const String &device_id);
     bool set_sleephq_mask_id(const String &mask_id);
-    bool set_sleephq_oximetry_source(const String &source);
-    bool set_sleephq_oximetry_format(const String &format);
+
+    bool set_aerivue_enabled(bool enabled);
+    bool set_aerivue_key(String key);
+
+    bool set_export_oximetry_source(String &field, const String &source, uint32_t dirty);
+    bool set_export_oximetry_format(String &field, const String &format, uint32_t dirty);
 
     bool set_http_auth(const String &user, const String &password);
     bool set_auth_whitelist(const String &whitelist);

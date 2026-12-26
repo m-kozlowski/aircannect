@@ -30,8 +30,6 @@ static constexpr size_t AC_STORAGE_SYNC_UPLOAD_CHUNK = 16 * 1024;
 
 using StorageSyncState = ExportState;
 
-const char *storage_sync_state_name(StorageSyncState state);
-
 struct StorageSyncConfigStatus {
     bool enabled = false;
     bool configured = false;

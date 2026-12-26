@@ -28,7 +28,7 @@ void handle_file_sync(Print &out, String rest, ExportCoordinator &exports,
         const auto status = exports.file_status(endpoint);
         out.print(tag);
         out.print("state=");
-        out.print(storage_sync_state_name(status.state));
+        out.print(export_state_name(status.state));
         out.print(" configured=");
         out.print(status.configured ? "yes" : "no");
         out.print(" network=");
@@ -104,7 +104,7 @@ void handle_sleephq(Print &out,
     if (!rest.length() || rest == "status") {
         const auto status = exports.sleephq_snapshot().sync;
         out.print("[SLEEPHQ] state=");
-        out.print(sleephq_sync_state_name(status.state));
+        out.print(export_state_name(status.state));
         out.print(" configured=");
         out.print(status.configured ? "yes" : "no");
         out.print(" network=");

@@ -34,8 +34,6 @@ static constexpr size_t AC_SLEEPHQ_SYNC_STATE_PATH_MAX = AC_STORAGE_PATH_MAX;
 
 using SleepHqSyncState = ExportState;
 
-const char *sleephq_sync_state_name(SleepHqSyncState state);
-
 struct SleepHqSyncStatus {
     SleepHqSyncState state = SleepHqSyncState::Disabled;
     bool configured = false;

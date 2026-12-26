@@ -71,7 +71,8 @@ ConfigFieldUpdate ConfigService::set_transaction_value(
             field_result) ||
         !field_result.accepted) {
         update.disposition = ConfigFieldDisposition::InvalidValue;
-        if (field->group == AppConfigGroup::Vpn || field->group == AppConfigGroup::Nfs) {
+        if (field->group == AppConfigGroup::Vpn || field->group == AppConfigGroup::Nfs ||
+            field->group == AppConfigGroup::Aerivue) {
             invalid_group_ = field->group;
         }
         return update;
@@ -129,8 +130,12 @@ ConfigService::PreparedUpdate ConfigService::prepare_transaction() {
 
     if (invalid_group_ != AppConfigGroup::Count) {
         result.rejected_group = invalid_group_;
-        result.error = invalid_group_ == AppConfigGroup::Vpn
-                           ? "invalid_wireguard_value" : "invalid_nfs_value";
+        switch (invalid_group_) {
+            case AppConfigGroup::Vpn: result.error = "invalid_wireguard_value"; break;
+            case AppConfigGroup::Nfs: result.error = "invalid_nfs_value"; break;
+            case AppConfigGroup::Aerivue: result.error = "invalid_aerivue_value"; break;
+            default: result.error = "invalid_value"; break;
+        }
     }
 
     if (!result.error && (transaction_dirty_ & AC_CONFIG_DIRTY_VPN)) {
@@ -149,6 +154,14 @@ ConfigService::PreparedUpdate ConfigService::prepare_transaction() {
     if (!result.error && (result.dirty & AC_CONFIG_DIRTY_NFS_SYNC)) {
         result.error = transaction_store_->nfs_reject_reason();
         if (result.error) result.rejected_group = AppConfigGroup::Nfs;
+    }
+
+    if (!result.error && (result.dirty & AC_CONFIG_DIRTY_AERIVUE_SYNC)) {
+        const auto &candidate = transaction_store_->data();
+        if (candidate.aerivue_enabled && candidate.aerivue_key.isEmpty()) {
+            result.error = "aerivue_key_required";
+            result.rejected_group = AppConfigGroup::Aerivue;
+        }
     }
 
     if (result.error) {

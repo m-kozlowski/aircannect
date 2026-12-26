@@ -148,7 +148,7 @@ static constexpr AppConfigEnumValue BOOL_VALUES[] = {
     {"off", "Off"},
 };
 
-static constexpr AppConfigEnumValue SLEEPHQ_OXIMETRY_FORMATS[] = {
+static constexpr AppConfigEnumValue EXPORT_OXIMETRY_FORMATS[] = {
     {"csv", "CSV"},
     {"bin", "Prefer original BIN"},
 };
@@ -431,7 +431,7 @@ static constexpr AppConfigFieldDescriptor CONFIG_FIELDS[] = {
      AC_CONFIG_DIRTY_SLEEPHQ_SYNC, "Oximetry upload format",
      "CSV uses corrected time. BIN keeps the device clock and statistics. In BIN mode, oximeters with recording "
      "downloads enabled send only BIN; other sources use CSV if no BIN is available.",
-     SLEEPHQ_OXIMETRY_FORMATS, std::size(SLEEPHQ_OXIMETRY_FORMATS), -1,
+     EXPORT_OXIMETRY_FORMATS, std::size(EXPORT_OXIMETRY_FORMATS), -1,
      AC_CFG_OFFSET(sleephq_oximetry_format)},
 
     {"nfs_en", AppConfigFieldId::NfsEnabled, AppConfigGroup::Nfs, 10,
@@ -458,6 +458,25 @@ static constexpr AppConfigFieldDescriptor CONFIG_FIELDS[] = {
      AppConfigFieldType::UInt32, PROVISIONABLE, AC_CONFIG_DIRTY_NFS_SYNC,
      "NFS GID", "Numeric group ID on the server.", nullptr, 0, -1,
      AC_CFG_OFFSET(nfs_gid)},
+
+    {"aer_en", AppConfigFieldId::AerivueEnabled, AppConfigGroup::Aerivue, 10,
+     AppConfigFieldType::Bool, PROVISIONABLE, AC_CONFIG_DIRTY_AERIVUE_SYNC,
+     "Aerivue", "Check the Aerivue account at startup.", nullptr, 0, -1,
+     AC_CFG_OFFSET(aerivue_enabled)},
+    {"aer_key", AppConfigFieldId::AerivueKey, AppConfigGroup::Aerivue, 20,
+     AppConfigFieldType::Secret, SECRET_PROVISIONABLE, AC_CONFIG_DIRTY_AERIVUE_SYNC,
+     "Upload key", "Create an upload key under Connections in Aerivue.",
+     nullptr, 0, -1, AC_CFG_OFFSET(aerivue_key)},
+    {"aer_oxi", AppConfigFieldId::AerivueOximetrySource, AppConfigGroup::Aerivue, 30,
+     AppConfigFieldType::String, PROVISIONABLE, AC_CONFIG_DIRTY_AERIVUE_SYNC,
+     "Oximetry source", "Use auto, udp or a source ID. Leave empty to disable oximetry.",
+     nullptr, 0, -1, AC_CFG_OFFSET(aerivue_oximetry_source)},
+    {"aer_oxi_format", AppConfigFieldId::AerivueOximetryFormat,
+     AppConfigGroup::Aerivue, 40, AppConfigFieldType::String, PROVISIONABLE,
+     AC_CONFIG_DIRTY_AERIVUE_SYNC, "Oximetry upload format",
+     "CSV uses corrected time. BIN keeps the oximeter's clock.",
+     EXPORT_OXIMETRY_FORMATS, std::size(EXPORT_OXIMETRY_FORMATS), -1,
+     AC_CFG_OFFSET(aerivue_oximetry_format)},
 
     AC_SCHEDULE_FIELD(1),
     AC_SCHEDULE_FIELD(2),
@@ -817,9 +836,21 @@ bool AppConfigFieldWriter::set_value(
         case AppConfigFieldId::SleepHqMaskId:
             return config.set_sleephq_mask_id(value);
         case AppConfigFieldId::SleepHqOximetrySource:
-            return config.set_sleephq_oximetry_source(value);
+            return config.set_export_oximetry_source(
+                config.data_.sleephq_oximetry_source, value, field.dirty);
         case AppConfigFieldId::SleepHqOximetryFormat:
-            return config.set_sleephq_oximetry_format(value);
+            return config.set_export_oximetry_format(
+                config.data_.sleephq_oximetry_format, value, field.dirty);
+        case AppConfigFieldId::AerivueEnabled:
+            return parse_bool_yesno(value, parsed_bool) && config.set_aerivue_enabled(parsed_bool);
+        case AppConfigFieldId::AerivueKey:
+            return config.set_aerivue_key(value);
+        case AppConfigFieldId::AerivueOximetrySource:
+            return config.set_export_oximetry_source(
+                config.data_.aerivue_oximetry_source, value, field.dirty);
+        case AppConfigFieldId::AerivueOximetryFormat:
+            return config.set_export_oximetry_format(
+                config.data_.aerivue_oximetry_format, value, field.dirty);
         case AppConfigFieldId::HttpUser:
             return config.set_http_auth(value, cfg.http_password);
         case AppConfigFieldId::HttpPassword:
@@ -967,6 +998,7 @@ bool app_config_loads_field(const AppConfigFieldDescriptor &field, uint32_t stor
     // Older stores can contain a stale smb_en even while SMB is active.
     // Only schema 25 and later assign meaning to the export switches.
     return stored_schema >= 25 || (field.group != AppConfigGroup::Nfs &&
+                                   field.group != AppConfigGroup::Aerivue &&
                                    field.id != AppConfigFieldId::SmbEnabled &&
                                    field.id != AppConfigFieldId::SleepHqEnabled);
 }
@@ -985,6 +1017,7 @@ const char *app_config_group_id(AppConfigGroup group) {
         case AppConfigGroup::Smb: return "smb";
         case AppConfigGroup::Nfs: return "nfs";
         case AppConfigGroup::SleepHq: return "sleephq";
+        case AppConfigGroup::Aerivue: return "aerivue";
         case AppConfigGroup::Keybindings: return "keybindings";
         case AppConfigGroup::Display: return "display";
         case AppConfigGroup::Schedule: return "schedule";
@@ -1008,6 +1041,7 @@ const char *app_config_group_label(AppConfigGroup group) {
         case AppConfigGroup::Smb: return "SMB";
         case AppConfigGroup::Nfs: return "NFS";
         case AppConfigGroup::SleepHq: return "SleepHQ";
+        case AppConfigGroup::Aerivue: return "Aerivue";
         case AppConfigGroup::Keybindings: return "Buttons";
         case AppConfigGroup::Display: return "Display";
         case AppConfigGroup::Schedule: return "Scheduled actions";

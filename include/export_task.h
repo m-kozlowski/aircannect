@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "aerivue_sync_engine.h"
 #include "board.h"
 #include "export_endpoint_config.h"
 #include "runtime_snapshots.h"
@@ -68,6 +69,7 @@ struct ExportStatusSnapshot {
     StorageSyncStatus smb;
     StorageSyncStatus nfs;
     ExportSleepHqStatusSnapshot sleephq;
+    AerivueSyncStatus aerivue;
     ExportConnectionResult test;
 };
 
@@ -136,6 +138,7 @@ private:
         ActivitySnapshot activity;
         NetworkSnapshot network;
         uint32_t config_generation = 1;
+        uint32_t aerivue_generation = 1;
         uint32_t activity_generation = 0;
         uint32_t network_generation = 0;
         std::array<uint32_t, AC_EXPORT_ENDPOINT_CAPACITY> defer_until_ms = {};

@@ -215,6 +215,12 @@ void trim_nfs_trailing_slash(String &path) {
     }
 }
 
+bool valid_aerivue_key(const String &key) {
+    return key != AC_CONFIG_SECRET_SENTINEL && key.indexOf(' ') < 0 &&
+           !printable_ascii_reject_reason(key, sizeof(AerivueExportConfig::key) - 1,
+                                          "too_long", "bad_char");
+}
+
 const char *sleephq_secret_reject_reason(const String &value) {
     if (!value.length()) return nullptr;
     const char *reason = printable_ascii_reject_reason(
@@ -600,6 +606,9 @@ bool AppConfig::load() {
             data_.nfs_enabled = false;
         }
     }
+
+    if (!valid_aerivue_key(data_.aerivue_key)) data_.aerivue_key = "";
+    if (data_.aerivue_key.isEmpty()) data_.aerivue_enabled = false;
 
     if (!app_config_schema_allows_automatic_rewrite(schema_mode)) {
         Log::logf(CAT_CONFIG, LOG_WARN,
@@ -1203,20 +1212,37 @@ bool AppConfig::set_sleephq_mask_id(const String &mask_id) {
     return mark_dirty(AC_CONFIG_DIRTY_SLEEPHQ_SYNC);
 }
 
-bool AppConfig::set_sleephq_oximetry_source(const String &source) {
-    if (source.length() && !oximetry_source_valid(source.c_str())) return false;
-    if (source == data_.sleephq_oximetry_source) return true;
-
-    data_.sleephq_oximetry_source = source;
-    return mark_dirty(AC_CONFIG_DIRTY_SLEEPHQ_SYNC);
+bool AppConfig::set_aerivue_enabled(bool enabled) {
+    if (data_.aerivue_enabled == enabled) return true;
+    data_.aerivue_enabled = enabled;
+    return mark_dirty(AC_CONFIG_DIRTY_AERIVUE_SYNC);
 }
 
-bool AppConfig::set_sleephq_oximetry_format(const String &format) {
-    if (format != "csv" && format != "bin") return false;
-    if (data_.sleephq_oximetry_format == format) return true;
+bool AppConfig::set_aerivue_key(String key) {
+    key.trim();
+    if (!valid_aerivue_key(key)) return false;
+    if (key == data_.aerivue_key) return true;
 
-    data_.sleephq_oximetry_format = format;
-    return mark_dirty(AC_CONFIG_DIRTY_SLEEPHQ_SYNC);
+    data_.aerivue_key = std::move(key);
+    return mark_dirty(AC_CONFIG_DIRTY_AERIVUE_SYNC);
+}
+
+bool AppConfig::set_export_oximetry_source(String &field, const String &source,
+                                           uint32_t dirty) {
+    if (source.length() && !oximetry_source_valid(source.c_str())) return false;
+    if (source == field) return true;
+
+    field = source;
+    return mark_dirty(dirty);
+}
+
+bool AppConfig::set_export_oximetry_format(String &field, const String &format,
+                                           uint32_t dirty) {
+    if (format != "csv" && format != "bin") return false;
+    if (field == format) return true;
+
+    field = format;
+    return mark_dirty(dirty);
 }
 
 bool AppConfig::set_sleephq_credentials(const String &client_id,
