@@ -2,7 +2,7 @@
     const pages = {
       dash: AirCANnect.i18n.message("ui.dashboard"),
       report: AirCANnect.i18n.message("ui.report"),
-      edf: "EDF",
+      sync: AirCANnect.i18n.message("ui.sync"),
       storage: AirCANnect.i18n.message("ui.storage"),
       clinical: AirCANnect.i18n.message("ui.clinical"),
       oxi: AirCANnect.i18n.message("ui.oximetry"),
@@ -17,7 +17,10 @@
     AirCANnect.events.start("/api/events");
 
     function openLocation() {
-      const [page, query] = location.hash.slice(1).split("?", 2);
+      const hash = location.hash.replace(/^#edf(?=\?|$)/, "#sync");
+      if (hash !== location.hash) history.replaceState(history.state, "", hash);
+
+      const [page, query] = hash.slice(1).split("?", 2);
       AirCANnect.pages.show(Object.hasOwn(pages, page) ? page : "dash", query || "");
     }
 

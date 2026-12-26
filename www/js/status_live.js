@@ -161,7 +161,7 @@
       const issues = [
         {tab: "storage", active: !!data.storage_low_space,
           text: AirCANnect.i18n.message("status.low_space", {free: AirCANnect.i18n.bytes(free)})},
-        {tab: "edf", active: !!recording.storage_blocked,
+        {tab: "sync", active: !!recording.storage_blocked,
           text: AirCANnect.i18n.message("status.edf_suspended"), detail: recording.storage_error || ""},
       ];
 
@@ -1035,7 +1035,7 @@
     AirCANnect.actions.register("oximetry.sensor-disconnect", () =>
       oxiSensorDisconnect());
     AirCANnect.pages.onLoad("dash", () => loadStatus());
-    AirCANnect.pages.onLoad("edf", () => loadStatus());
+    AirCANnect.pages.onLoad("sync", () => loadStatus());
     AirCANnect.pages.onLoad("oxi", () => {
       loadStatus();
       loadOximetrySensors();

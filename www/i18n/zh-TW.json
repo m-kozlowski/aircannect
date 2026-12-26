@@ -1556,6 +1556,7 @@
   "ui.status": "狀態 (Status)",
   "ui.stop.adv": "停止廣播",
   "ui.storage": "儲存空間",
+  "ui.sync": "同步",
   "ui.sync.export": "同步 {name}",
   "ui.system": "系統",
   "ui.therapy": "治療",

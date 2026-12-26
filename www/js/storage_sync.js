@@ -1161,7 +1161,7 @@
       queueSyncAction(destinations[button.dataset.value], false));
     AirCANnect.actions.register("sync.verify", (_event, button) =>
       queueSyncAction(destinations[button.dataset.value], true));
-    AirCANnect.pages.onLoad("edf", (refresh) => {
+    AirCANnect.pages.onLoad("sync", (refresh) => {
       renderEdfOverview(AirCANnect.snapshots.read("status").data);
       loadExportStatus(refresh);
     });
