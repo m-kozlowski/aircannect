@@ -89,8 +89,8 @@ public:
                StorageStreamPort &stream_port,
                StorageAtomicWritePort &write_port,
                StoragePathPort &path_port,
-               SleepHqOximetryPlan::DayProvider originals = nullptr,
-               SleepHqOximetryPlan::SavedSensor saved_sensor = nullptr);
+               OximetryExportPlan::DayProvider originals = nullptr,
+               OximetryExportPlan::SavedSensor saved_sensor = nullptr);
 
     // immutable runtime inputs
     bool publish_config(const ExportEndpointConfig &config);

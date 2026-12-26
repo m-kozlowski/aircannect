@@ -47,8 +47,13 @@ Format read_header(std::string_view &prefix, std::string_view source, std::strin
 }
 }  // namespace
 
-bool parse_header(std::string_view prefix, std::string_view source, std::string_view id, Header &r) {
-    return read_header(prefix, source, id, r) == Format::V2;
+bool parse_header(std::string_view prefix, std::string_view source, std::string_view id,
+                  Header &r, size_t *columns_offset) {
+    const auto size = prefix.size();
+    if (read_header(prefix, source, id, r) != Format::V2) return false;
+
+    if (columns_offset) *columns_offset = size - prefix.size();
+    return true;
 }
 
 RingCsvStatus check_ring_csv(std::string_view prefix, std::string_view source, std::string_view id,

@@ -6,6 +6,7 @@
 
 #include "export_task.h"
 #include "large_object.h"
+#include "report_source_change.h"
 #include "runtime_snapshots.h"
 
 namespace aircannect {

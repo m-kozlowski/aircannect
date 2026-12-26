@@ -28,12 +28,7 @@ constexpr ExportOperationRule FILE_RULES[] = {
      {ExportPriority::Maintenance, true, true}},
 };
 
-constexpr ExportOperationRule AERIVUE_RULES[] = {
-    TEST_CONNECTION, STARTUP_CHECK, MANUAL_CHECK,
-    MANUAL_IMPORT, IDLE_BACKFILL, POST_THERAPY,
-};
-
-constexpr ExportOperationRule SLEEPHQ_RULES[] = {
+constexpr ExportOperationRule IMPORT_RULES[] = {
     TEST_CONNECTION, STARTUP_CHECK, MANUAL_CHECK,
     MANUAL_IMPORT, IDLE_BACKFILL, POST_THERAPY,
     {ExportOperation::Sync, ExportReason::Oximetry, ExportScope::OptionalDay},
@@ -119,8 +114,8 @@ ExportEndpointStatus engine_status(StorageSyncEngine &engine) {
     return out;
 }
 
-ExportEndpointStatus engine_status(SleepHqSyncEngine &engine) {
-    const auto source = engine.runtime_status();
+template <typename Status>
+ExportEndpointStatus import_status(const Status &source) {
     auto out = common_status(source);
     out.ready_generation = source.completed_check_generation;
     out.oximetry_generation = source.oximetry_generation;
@@ -129,11 +124,14 @@ ExportEndpointStatus engine_status(SleepHqSyncEngine &engine) {
     return out;
 }
 
+ExportEndpointStatus engine_status(SleepHqSyncEngine &engine) {
+    return import_status(engine.runtime_status());
+}
+
 ExportEndpointStatus engine_status(AerivueSyncEngine &engine) {
     const auto &source = engine.status();
-    auto out = common_status(source);
+    auto out = import_status(source);
     out.durable_state_pending = source.durable_state_pending;
-    out.ready_generation = source.completed_check_generation;
     return out;
 }
 
@@ -182,12 +180,11 @@ const ExportBackendDefinition SMB_EXPORT_DEFINITION = file_export_definition(Exp
 const ExportBackendDefinition NFS_EXPORT_DEFINITION = file_export_definition(ExportEndpoint::Nfs);
 
 const ExportBackendDefinition SLEEPHQ_EXPORT_DEFINITION = {
-    ExportEndpoint::SleepHq, SLEEPHQ_RULES,
-    sizeof(SLEEPHQ_RULES) / sizeof(SLEEPHQ_RULES[0]),
+    ExportEndpoint::SleepHq, IMPORT_RULES, std::size(IMPORT_RULES),
 };
 
 const ExportBackendDefinition AERIVUE_EXPORT_DEFINITION = {
-    ExportEndpoint::Aerivue, AERIVUE_RULES, std::size(AERIVUE_RULES),
+    ExportEndpoint::Aerivue, IMPORT_RULES, std::size(IMPORT_RULES),
 };
 
 ExportBackend make_export_backend(StorageSyncEngine &engine,

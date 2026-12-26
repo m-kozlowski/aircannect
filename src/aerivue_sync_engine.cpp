@@ -30,6 +30,12 @@ void AerivueSyncEngine::begin(StorageScanPort &scan, StorageReadPort &read, Stor
     stream_ = &stream;
 }
 
+void AerivueSyncEngine::set_oximetry_sources(OximetryExportPlan::DayProvider originals,
+                                             OximetryExportPlan::SavedSensor saved_sensor) {
+    originals_ = originals;
+    saved_sensor_ = saved_sensor;
+}
+
 uint32_t AerivueSyncEngine::invalidate_account() {
     // The input publisher holds the task input lock. Zero means unchecked.
     auto next = requested_generation_.load() + 1;
@@ -39,8 +45,16 @@ uint32_t AerivueSyncEngine::invalidate_account() {
 }
 
 void AerivueSyncEngine::configure(const AerivueExportConfig &config, uint32_t generation) {
+    const bool preferences_changed = strcmp(config_.oximetry_source, config.oximetry_source) ||
+                                     config_.prefer_oximetry_bin != config.prefer_oximetry_bin;
     config_ = config;
-    if (generation == status_.config_generation) return;
+    if (generation == status_.config_generation) {
+        if (preferences_changed) {
+            rearm_oximetry();
+            if (sync_ && sync_->reason == ExportReason::Oximetry) cancel_automatic_sync();
+        }
+        return;
+    }
 
     reset_run();
     sync_.reset();
@@ -55,6 +69,14 @@ void AerivueSyncEngine::configure(const AerivueExportConfig &config, uint32_t ge
     status_.enabled = config.enabled;
     status_.configured = config.enabled && config.key[0];
     status_.state = status_.configured ? ExportState::Idle : ExportState::Disabled;
+    rearm_oximetry();
+}
+
+void AerivueSyncEngine::rearm_oximetry() {
+    if (!++oximetry_generation_) ++oximetry_generation_;
+    status_.oximetry_generation = originals_ && config_.oximetry_source[0] ? oximetry_generation_ : 0;
+    status_.prefer_oximetry_bin = config_.prefer_oximetry_bin;
+    status_.oximetry_deadline = 0;
 }
 
 bool AerivueSyncEngine::current() const {
@@ -145,10 +167,12 @@ bool AerivueSyncEngine::request_import(AerivueBatch selection) {
 
 bool AerivueSyncEngine::request_sync(const ExportRequest &request) {
     if (!status_.configured || status_.pending) return false;
+    if (request.reason == ExportReason::Oximetry && !status_.oximetry_generation) return true;
 
     // A stop can arrive before startup checks or during a backoff. Do not
     // hold the shared command slot waiting for this account to become ready.
     if (status_.state == ExportState::Error) {
+        if (request.reason == ExportReason::Oximetry) rearm_oximetry();
         Log::logf(CAT_EXPORT, LOG_INFO, "[AERIVUE] sync deferred error=%s\n", status_.last_error);
         return true;
     }
@@ -203,6 +227,7 @@ ExportStep AerivueSyncEngine::next(Work work) {
 void AerivueSyncEngine::reset_run() {
     client_.disconnect();
     planner_.reset();
+    oximetry_.reset();
     inventory_.reset();
     prepared_.reset();
     io_.reset();
@@ -286,6 +311,7 @@ ExportStep AerivueSyncEngine::step() try {
     if (cancel_automatic_.exchange(false) && sync_ && sync_->reason != ExportReason::Manual) {
         // A new therapy supersedes the old stop and its idle pass. Keep the
         // journal and any server cooldown. The next stop rearms backfill.
+        if (sync_->reason == ExportReason::Oximetry) rearm_oximetry();
         sync_.reset();
         if (work_ == Work::Check) {
             resume_after_check_ = false;
@@ -313,7 +339,8 @@ ExportStep AerivueSyncEngine::step() try {
         status_.state = ExportState::Working;
         if (sync_) {
             const auto reason = sync_->reason == ExportReason::PostTherapy ? "post_therapy"
-                : sync_->reason == ExportReason::IdleBackfill ? "idle_backfill" : "manual";
+                : sync_->reason == ExportReason::IdleBackfill ? "idle_backfill"
+                : sync_->reason == ExportReason::Oximetry ? "oximetry" : "manual";
             Log::logf(CAT_EXPORT, LOG_INFO, "[AERIVUE] started reason=%s day=%s session_days=%u\n",
                       reason, *sync_->day ? sync_->day : "*",
                       unsigned(sync_->session_days ? sync_->session_days->size() : 0));
@@ -329,6 +356,9 @@ ExportStep AerivueSyncEngine::step() try {
         case Work::PlanCatalog:
         case Work::PlanDay: return load_plan();
         case Work::Plan: return plan();
+        case Work::OximetryDay: return oximetry_day();
+        case Work::OximetrySource: return oximetry_source();
+        case Work::OximetryFile: return oximetry_file();
         case Work::Catalog:
         case Work::Day: return inventory();
         case Work::Inspect: return inspect();
@@ -498,6 +528,9 @@ ExportStep AerivueSyncEngine::select() {
         // completed import are stale, including refusals of common files.
         if (!planner_.started() || journal_.terminal()) inventory_.reset();
         journal_ = {};
+        if (sync_->reason == ExportReason::Oximetry) {
+            return next(oximetry_ ? Work::OximetrySource : Work::OximetryDay);
+        }
         if (planner_.started()) return next(Work::Plan);
 
         copy_cstr(state_dir_, sizeof(state_dir_), account_dir_);
@@ -580,11 +613,112 @@ ExportStep AerivueSyncEngine::plan() {
 
     // The day is already loaded. Refresh common receipts only when another
     // batch actually needs them.
+    return prepare_batch();
+}
+
+ExportStep AerivueSyncEngine::prepare_batch() {
     journal_.firmware = aircannect_version();
     preparing_ = true;
     changed_ = false;
     cursor_ = 0;
     return next(inventory_.catalog() ? Work::Inspect : Work::Catalog);
+}
+
+ExportStep AerivueSyncEngine::oximetry_day() {
+    const char *after = oximetry_ ? oximetry_->sweep_day() : "";
+    auto day = originals_(config_.oximetry_source, sync_->day, after);
+    if (!day) return ExportStep::Waiting;
+
+    // A single publication cannot discharge another day's noon deadline.
+    if (!oximetry_ && !*sync_->day) status_.oximetry_deadline = 0;
+    if (day->rows.empty() && !*day->sweep_day) return complete();
+
+    oximetry_.emplace().begin(std::move(*day), config_.prefer_oximetry_bin);
+    return next(Work::OximetrySource);
+}
+
+ExportStep AerivueSyncEngine::oximetry_source() {
+    auto &plan = *oximetry_;
+    const char *source = plan.next_source();
+    if (!source && plan.collecting()) {
+        plan.start_uploads();
+        source = plan.next_source();
+    }
+
+    inventory_.reset();
+    journal_ = {};
+    if (!source) {
+        const auto due = plan.next_deadline();
+        auto &deadline = status_.oximetry_deadline;
+        if (due && (!deadline || due < deadline)) deadline = due;
+
+        return *plan.sweep_day() ? next(Work::OximetryDay) : complete();
+    }
+
+    if (!journal_.batch.select(plan.inventory_day(), source)) return fail("invalid_recording_day");
+    return next(Work::Catalog);
+}
+
+ExportStep AerivueSyncEngine::oximetry_file() {
+    auto &batch = journal_.batch;
+    const auto &day = *inventory_.datalog_day();
+    if (cursor_ == day.source_size()) {
+        return batch.files.empty() ? next(Work::OximetrySource) : prepare_batch();
+    }
+
+    StorageExportInventoryEntryView entry;
+    if (!day.entry(cursor_++, entry)) return fail("recording_source_missing");
+    if (oximetry_->collecting()) return collect_recording(entry);
+
+    OximetryExportPlan::Selection selection;
+    const auto now = storage_export_current_epoch_seconds_or_zero();
+    if (entry.local_state_complete || !oximetry_->eligible(entry.path, now, saved_sensor_, &selection)) {
+        return ExportStep::Working;
+    }
+
+    const bool bin = selection.kind == OximetryArchiveFile::RingBin;
+    const auto &csv = selection.csv;
+    if (!bin && (csv.size != entry.info.size || csv.modified != entry.info.mtime)) {
+        return fail("recording_changed");
+    }
+
+    if (!batch.add(entry.path, bin ? selection.record->id : nullptr, bin ? 0 : csv.offset)) {
+        return fail("invalid_recording_name");
+    }
+
+    auto &file = batch.files.back();
+    file.size = entry.info.size;
+    file.modified = entry.info.mtime;
+    return ExportStep::Working;
+}
+
+ExportStep AerivueSyncEngine::collect_recording(const StorageExportInventoryEntryView &entry) {
+    const auto *r = entry.local_state_complete ? nullptr : oximetry_->pending_csv(entry.path, true);
+    if (!r) {
+        oximetry_->inspect(entry.path, entry.local_state_complete);
+        return ExportStep::Working;
+    }
+
+    // An unrecognized CSV must not displace a usable overlapping recording.
+    // Keep the offset with the local version whose header we read.
+    OximetryExportPlan::CsvRange csv{entry.info.size, entry.info.mtime, 0};
+    StorageStreamReader stream;
+    stream.configure(*stream_, entry.path, csv.size, csv.modified);
+    const auto op = operation();
+    char prefix[OximetryCsv::MaxHeader];
+    const size_t size = std::min<uint64_t>(sizeof(prefix), csv.size);
+
+    if (!stream.open(op, error_, sizeof(error_)) ||
+        !stream.read_exact(reinterpret_cast<uint8_t *>(prefix), size, op, error_, sizeof(error_))) {
+        return fail(error_);
+    }
+
+    OximetryCsv::Header header;
+    if (OximetryCsv::parse_header({prefix, size}, r->source, r->id, header, &csv.offset)) {
+        oximetry_->inspect(entry.path, false, &csv);
+    }
+
+    return ExportStep::Working;
 }
 
 ExportStep AerivueSyncEngine::inventory() {
@@ -617,6 +751,7 @@ ExportStep AerivueSyncEngine::inventory() {
 
     cursor_ = 0;
     changed_ = false;
+    if (oximetry_ && !saved_) return next(Work::OximetryFile);
     return next(Work::Inspect);
 }
 

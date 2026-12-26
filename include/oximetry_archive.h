@@ -75,7 +75,8 @@ struct Header {
     char peer[18]{}, serial[33]{};
     int32_t offset_minutes = 0;
 };
-bool parse_header(std::string_view prefix, std::string_view source, std::string_view id, Header &out);
+bool parse_header(std::string_view prefix, std::string_view source, std::string_view id,
+                  Header &out, size_t *columns_offset = nullptr);
 enum class RingCsvStatus { Current, Rebuild, Unrecognized };
 RingCsvStatus check_ring_csv(std::string_view prefix, std::string_view source, std::string_view id,
                              int32_t offset_minutes, std::string_view first_row);

@@ -1549,7 +1549,9 @@ bool SleepHqSyncEngine::next_file_locked() {
                     return true;
                 }
                 if (oximetry_plan_.collecting()) {
-                    ring_header_check_ = item.local_state_complete ? nullptr : oximetry_plan_.ring_csv(item.path);
+                    ring_header_check_ = item.local_state_complete ? nullptr
+                        : oximetry_plan_.pending_csv(item.path, false);
+
                     if (ring_header_check_) {
                         current_file_.configure(*stream_port_, item.path, "", "", item.state_path,
                             item.info.size, item.info.mtime, item.state_write_mode, false);

@@ -48,8 +48,8 @@ bool ExportTask::begin(const ExportEndpointConfig &config,
                        StorageStreamPort &stream_port,
                        StorageAtomicWritePort &write_port,
                        StoragePathPort &path_port,
-                       SleepHqOximetryPlan::DayProvider originals,
-                       SleepHqOximetryPlan::SavedSensor saved_sensor) {
+                       OximetryExportPlan::DayProvider originals,
+                       OximetryExportPlan::SavedSensor saved_sensor) {
     if (runtime_) return true;
 
     input_lock_ = xSemaphoreCreateMutexStatic(&input_lock_storage_);
@@ -67,6 +67,7 @@ bool ExportTask::begin(const ExportEndpointConfig &config,
     runtime_->inputs.config = config;
     runtime_->input_snapshot.config = config;
     runtime_->sleephq.set_oximetry_sources(originals, saved_sensor);
+    runtime_->aerivue.set_oximetry_sources(originals, saved_sensor);
 
     for (auto *engine : {&runtime_->smb, &runtime_->nfs}) {
         engine->begin(config, scan_port, read_port, stream_port, write_port, path_port);

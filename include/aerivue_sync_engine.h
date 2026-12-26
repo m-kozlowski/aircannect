@@ -7,6 +7,7 @@
 #include "export_endpoint.h"
 #include "export_endpoint_config.h"
 #include "export_step.h"
+#include "oximetry_export_plan.h"
 #include "storage_export_inventory_session.h"
 #include "storage_stream_reader.h"
 
@@ -24,12 +25,18 @@ struct AerivueSyncStatus {
     uint64_t last_check_epoch = 0;
     uint32_t retry_due_ms = 0;
     char last_error[96] = {};
+
+    uint32_t oximetry_generation = 0;
+    bool prefer_oximetry_bin = false;
+    uint32_t oximetry_deadline = 0;
 };
 
 class AerivueSyncEngine {
 public:
     void begin(StorageScanPort &scan, StorageReadPort &read, StorageStreamPort &stream,
                StorageAtomicWritePort &write, StoragePathPort &path);
+    void set_oximetry_sources(OximetryExportPlan::DayProvider originals,
+                              OximetryExportPlan::SavedSensor saved_sensor);
 
     // These signals can arrive while the export worker is in TLS.
     uint32_t invalidate_account();
@@ -52,7 +59,7 @@ public:
 private:
     enum class Work {
         Check, Read, Decode, Quarantine, Select, PlanCatalog, PlanDay, Plan,
-        Catalog, Day, Inspect,
+        OximetryDay, OximetrySource, OximetryFile, Catalog, Day, Inspect,
         Create, Upload, Process, Status, VerifyMissing, Receipts, Remove
     };
 
@@ -73,6 +80,14 @@ private:
     ExportStep select();
     ExportStep load_plan();
     ExportStep plan();
+    ExportStep prepare_batch();
+
+    void rearm_oximetry();
+    ExportStep oximetry_day();
+    ExportStep oximetry_source();
+    ExportStep oximetry_file();
+    ExportStep collect_recording(const StorageExportInventoryEntryView &entry);
+
     ExportStep inventory();
     ExportStep inspect();
     const StorageExportInventory &owner(const AerivueBatch::File &file) const;
@@ -113,6 +128,11 @@ private:
     // The request survives a retry. The planner holds only this run's cursor.
     std::optional<ExportRequest> sync_;
     StorageExportPlanner planner_;
+    OximetryExportPlan::DayProvider originals_ = nullptr;
+    OximetryExportPlan::SavedSensor saved_sensor_ = nullptr;
+    uint32_t oximetry_generation_ = 0;
+    std::optional<OximetryExportPlan> oximetry_;
+
     AerivueBatch selection_;
     AerivueImport journal_;
     bool saved_ = false;
