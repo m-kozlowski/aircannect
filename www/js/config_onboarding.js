@@ -1170,15 +1170,19 @@
     }
 
     const ONBOARDING_STEP_KEY = "aircannect-onboarding-step";
-    const onboardingSteps = [
+    const onboardingSetupSteps = [
       {id: "network", title: AirCANnect.i18n.message("onboarding.network")},
       {id: "as11", title: AirCANnect.i18n.message("onboarding.connection")},
       {id: "time", title: AirCANnect.i18n.message("ui.time")},
       {id: "access", title: AirCANnect.i18n.message("onboarding.access")},
-      {id: "smb", title: AirCANnect.i18n.message("onboarding.smb")},
-      {id: "sleephq", title: AirCANnect.i18n.message("onboarding.shq")},
-      {id: "nfs", title: AirCANnect.i18n.message("config.field.nfs_en.label")},
+      {id: "exports", title: AirCANnect.i18n.message("onboarding.exports")},
     ];
+    const onboardingExportSteps = [
+      {id: "smb", title: AirCANnect.i18n.message("onboarding.smb")},
+      {id: "nfs", title: AirCANnect.i18n.message("config.field.nfs_en.label")},
+      {id: "sleephq", title: AirCANnect.i18n.message("onboarding.shq")},
+    ];
+    let onboardingSteps = onboardingSetupSteps;
     let onboardingStep = 0;
     let onboardingBusy = false;
     let onboardingTimezoneValue = null;
@@ -1219,6 +1223,9 @@
 
     function onboardingSetBusy(busy) {
       onboardingBusy = busy;
+      const exports = document.getElementById("onboardingExports");
+      if (exports) exports.disabled = busy;
+
       ["onboardingBack", "onboardingSkip", "onboardingNext"]
         .forEach((id) => {
           const button = document.getElementById(id);
@@ -1229,7 +1236,20 @@
         });
     }
 
-    function onboardingRenderProgress() {
+    function onboardingSelectExports(ids) {
+      onboardingSteps = onboardingSetupSteps.concat(
+        onboardingExportSteps.filter(step => ids.includes(step.id)));
+    }
+
+    function onboardingUpdateProgress() {
+      const total = onboardingSteps.length;
+      const next = onboardingStep + 1 === total ? "onboarding.finish" : "ui.next";
+
+      AirCANnect.i18n.text("onboardingCounter",
+        AirCANnect.i18n.message("onboarding.counter", {step: onboardingStep + 1, total}));
+
+      AirCANnect.i18n.text("onboardingNext", AirCANnect.i18n.message(next));
+
       const progress = document.getElementById("onboardingProgress");
       progress.innerHTML = "";
       onboardingSteps.forEach((step, index) => {
@@ -1238,6 +1258,13 @@
         if (index === onboardingStep) marker.className = "active";
         progress.appendChild(marker);
       });
+
+      try {
+        sessionStorage.setItem(ONBOARDING_STEP_KEY, JSON.stringify({
+          step: onboardingStep,
+          exports: onboardingSteps.slice(onboardingSetupSteps.length).map(step => step.id),
+        }));
+      } catch {}
     }
 
     async function onboardingRenderNetwork(root) {
@@ -1320,6 +1347,36 @@
       }
     }
 
+    function onboardingRenderExports(root) {
+      const choices = document.createElement("fieldset");
+      choices.id = "onboardingExports";
+      const legend = document.createElement("legend");
+      legend.className = "onboarding-note";
+      AirCANnect.i18n.text(legend, AirCANnect.i18n.message("onboarding.exports_hint"));
+      choices.appendChild(legend);
+
+      for (const step of onboardingExportSteps) {
+        const label = document.createElement("label");
+        label.className = "check";
+        const input = document.createElement("input");
+        input.type = "checkbox";
+        input.value = step.id;
+        input.checked = onboardingSteps.includes(step);
+
+        const caption = document.createElement("span");
+        AirCANnect.i18n.text(caption, AirCANnect.i18n.message("config.section." + step.id));
+        label.append(input, caption);
+        choices.appendChild(label);
+      }
+
+      choices.onchange = () => {
+        const checked = choices.querySelectorAll("input:checked");
+        onboardingSelectExports(Array.from(checked, input => input.value));
+        onboardingUpdateProgress();
+      };
+      root.appendChild(choices);
+    }
+
     function onboardingTestError(error) {
       const code = error.message || String(error);
       if (/http_40[01]|logon|authentication/i.test(code))
@@ -1397,18 +1454,18 @@
       const step = onboardingSteps[onboardingStep];
       const root = document.getElementById("onboardingBody");
       AirCANnect.i18n.text(document.getElementById("onboardingTitle"), step.title);
-      AirCANnect.i18n.text(document.getElementById("onboardingCounter"), AirCANnect.i18n.message("onboarding.counter", {step: onboardingStep + 1, total: onboardingSteps.length}));
-      document.getElementById("onboardingBack").disabled =
-        onboardingStep === 0;
-      AirCANnect.i18n.text(document.getElementById("onboardingNext"), onboardingStep === onboardingSteps.length - 1 ? AirCANnect.i18n.message("onboarding.finish") : AirCANnect.i18n.message("ui.next"));
+      document.getElementById("onboardingBack").disabled = onboardingStep === 0;
+      document.getElementById("onboardingSkip").hidden = step.id === "exports";
       root.innerHTML = "";
       AirCANnect.ui.clearMessage("onboardingMsg");
-      onboardingRenderProgress();
+      onboardingUpdateProgress();
 
       if (step.id === "network") await onboardingRenderNetwork(root);
       if (step.id === "as11") await onboardingRenderAs11(root);
       if (step.id === "time") onboardingRenderTime(root);
       if (step.id === "access") onboardingRenderAccess(root);
+      if (step.id === "exports") onboardingRenderExports(root);
+
       if (step.id === "smb" || step.id === "nfs") {
         onboardingNote(root, AirCANnect.i18n.message(
           step.id === "nfs" ? "onboarding.nfs_hint" : "onboarding.smb_hint"));
@@ -1421,11 +1478,11 @@
         onboardingRenderConfigFields(root, ["shq_en", "shq_id", "shq_secret"]);
         onboardingConnectionTest(root, step.id);
       }
-
-      sessionStorage.setItem(ONBOARDING_STEP_KEY, String(onboardingStep));
     }
 
     async function onboardingSaveCurrentStep() {
+      if (onboardingSteps[onboardingStep].id === "exports") return true;
+
       const root = document.getElementById("onboardingBody");
       if (onboardingSteps[onboardingStep].id === "access") {
         const changes = collectConfigChanges(root);
@@ -1554,7 +1611,7 @@
 
       try {
         await onboardingComplete();
-        sessionStorage.removeItem(ONBOARDING_STEP_KEY);
+        try { sessionStorage.removeItem(ONBOARDING_STEP_KEY); } catch {}
         onboardingRenderFinish();
       } catch (error) {
         AirCANnect.ui.message("onboardingMsg", AirCANnect.i18n.error(error), false);
@@ -1593,7 +1650,13 @@
 
         await ensureConfigSchema();
         configData = await fetchConfigData();
-        const storedStep = Number(sessionStorage.getItem(ONBOARDING_STEP_KEY));
+
+        let saved;
+        try { saved = JSON.parse(sessionStorage.getItem(ONBOARDING_STEP_KEY)); } catch {}
+        if (Array.isArray(saved?.exports)) onboardingSelectExports(saved.exports);
+
+        // Older wizards stored just a number. Resume their export forms at the chooser.
+        const storedStep = saved?.step ?? saved;
         onboardingStep = Number.isInteger(storedStep) ?
           Math.max(0, Math.min(onboardingSteps.length - 1, storedStep)) : 0;
 
