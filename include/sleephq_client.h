@@ -1,26 +1,14 @@
 #pragma once
 
-#include <Arduino.h>
-#include <esp_http_client.h>
-#include <stddef.h>
-#include <stdint.h>
 #include <string>
 
-#include "background_operation_control.h"
+#include "export_http_client.h"
 #include "large_allocator.h"
-#include "large_text_buffer.h"
 #include "sleephq_protocol.h"
-#if AC_STACK_PROFILE_ENABLED
-#include "tls_memory.h"
-#endif
 
 namespace aircannect {
 
-using SleepHqUploadReadCallback =
-    bool (*)(void *ctx, uint8_t *out, size_t len, size_t &read);
 using SleepHqUploadResetCallback = bool (*)(void *ctx);
-using SleepHqResponseBodyCallback =
-    bool (*)(void *ctx, const uint8_t *data, size_t size);
 
 struct SleepHqConfig {
     char client_id[AC_SLEEPHQ_SECRET_MAX] = {};
@@ -39,16 +27,9 @@ struct SleepHqImportInfo {
     bool accepts_files = false;
 };
 
-struct SleepHqUploadRequest {
+struct SleepHqUploadRequest : ExportUpload {
     uint32_t import_id = 0;
-    const char *name = nullptr;
-    const char *path = nullptr;
-    const char *content_hash = nullptr;
-    uint64_t size = 0;
-    SleepHqUploadReadCallback read = nullptr;
     SleepHqUploadResetCallback reset = nullptr;
-    void *ctx = nullptr;
-    const BackgroundOperationControl *operation = nullptr;
 };
 
 struct SleepHqAttachRequest {
@@ -58,32 +39,21 @@ struct SleepHqAttachRequest {
     const char *content_hash = nullptr;
 };
 
-struct SleepHqUploadResult {
-    uint64_t bytes = 0;
-    char content_hash[AC_SLEEPHQ_CONTENT_HASH_MAX] = {};
+struct SleepHqUploadResult : ExportUploadResult {
     bool attached = false;
-};
-
-struct SleepHqHttpResponse {
-    int status = 0;
-    bool unauthorized = false;
-    LargeTextBuffer body;
 };
 
 class SleepHqClient {
 public:
-    SleepHqClient() = default;
-    ~SleepHqClient();
-
     bool configure(const SleepHqConfig &config);
     bool configured() const;
 
-    void disconnect();
-    const char *last_error() const { return last_error_; }
-    const char *last_request() const { return last_request_; }
-    void clear_last_request() { last_request_[0] = 0; }
-    uint32_t retry_after_ms() const { return retry_after_ms_; }
-    bool reply_lost() const { return drop_ == Drop::IncompleteReply; }
+    void disconnect() { http_.disconnect(); }
+    const char *last_error() const { return http_.last_error(); }
+    const char *last_request() const { return http_.last_request(); }
+    void clear_last_request() { http_.clear_last_request(); }
+    uint32_t retry_after_ms() const { return http_.retry_after_ms(); }
+    bool reply_lost() const { return http_.drop() == ExportHttpClient::Drop::IncompleteReply; }
 
     bool authenticate(const BackgroundOperationControl *operation = nullptr);
     bool resolve_team_id(
@@ -141,58 +111,22 @@ public:
         const BackgroundOperationControl *operation = nullptr);
 
 private:
-    enum class Drop : uint8_t { None, BeforeBody, IncompleteReply };
-
     template <typename Attempt>
     bool with_reconnect(bool read_only, Attempt attempt);
     bool request(const char *method,
                  const char *path,
                  const char *body,
                  const char *content_type,
-                 bool authorize,
-                 SleepHqHttpResponse &out,
-                 SleepHqResponseBodyCallback body_callback = nullptr,
+                 ExportHttpResponse &out,
+                 ExportHttpBodyCallback body_callback = nullptr,
                  void *body_ctx = nullptr,
                  const BackgroundOperationControl *operation = nullptr);
-    bool raw_request(const char *method,
-                     const char *path,
-                     const char *body,
-                     const char *content_type,
-                     bool authorize,
-                     SleepHqHttpResponse &out,
-                     SleepHqResponseBodyCallback body_callback = nullptr,
-                     void *body_ctx = nullptr,
-                     const BackgroundOperationControl *operation = nullptr);
-    bool read_response(SleepHqHttpResponse &out,
-                       SleepHqResponseBodyCallback body_callback = nullptr,
-                       void *body_ctx = nullptr,
-                       const BackgroundOperationControl *operation = nullptr);
 
-    bool open_request(const char *method, const char *path,
-                      const char *content_type, bool authorize,
-                      uint64_t content_length,
-                      const BackgroundOperationControl *operation);
-    static esp_err_t http_event(esp_http_client_event_t *event);
-    bool tls_heap_available();
-    bool operation_allows(const BackgroundOperationControl *operation,
-                          const char *stage);
-#if AC_STACK_PROFILE_ENABLED
-    void trace_http(const char *stage) const;
-#endif
-    bool write_all(const char *data, size_t len,
-                   const BackgroundOperationControl *operation);
-    bool write_bytes(const uint8_t *data, size_t len,
-                     const BackgroundOperationControl *operation);
-    bool consume_body(SleepHqHttpResponse &out, const uint8_t *data,
-                      size_t len, SleepHqResponseBodyCallback body_callback,
-                      void *body_ctx, bool buffer_body);
-    bool append_body(SleepHqHttpResponse &out, const char *data, size_t len);
-
-    bool parse_token(const SleepHqHttpResponse &response);
+    bool parse_token(const ExportHttpResponse &response);
     bool resolve_oximetry_device(const BackgroundOperationControl *operation);
-    bool parse_team_id(const SleepHqHttpResponse &response,
+    bool parse_team_id(const ExportHttpResponse &response,
                        uint32_t &team_id);
-    bool parse_import(const SleepHqHttpResponse &response,
+    bool parse_import(const ExportHttpResponse &response,
                       SleepHqImportInfo &out);
     bool list_files(const char *path,
                     uint32_t per_page,
@@ -201,40 +135,24 @@ private:
                     size_t &count,
                     bool &has_more,
                     const BackgroundOperationControl *operation);
-    bool parse_machine_list(const SleepHqHttpResponse &response,
+    bool parse_machine_list(const ExportHttpResponse &response,
                             uint32_t per_page,
                             SleepHqMachineCallback callback,
                             void *ctx,
                             size_t &count,
                             bool &has_more);
-    bool parse_machine_date(const SleepHqHttpResponse &response,
+    bool parse_machine_date(const ExportHttpResponse &response,
                             SleepHqMachineDate &out);
-    bool upload_file_once(const SleepHqUploadRequest &request,
-                          SleepHqUploadResult &out,
-                          SleepHqHttpResponse &response);
 
     static bool form_encode_append(LargeTextBuffer &out, const char *value);
     static bool parse_uint32_field(const char *text, uint32_t &out);
 
-    void set_error(const char *error);
+    void set_error(const char *error) { http_.set_error(error); }
 
     SleepHqConfig config_;
     uint32_t oximetry_device_id_ = 0;
-    esp_http_client_handle_t client_ = nullptr;
-    size_t header_capacity_ = 0;
-    Drop drop_ = Drop::None;
-    bool reused_transport_ = false;
-#if AC_STACK_PROFILE_ENABLED
-    TlsMemory::Measurement tls_measurement_;
-    uint32_t request_started_ms_ = 0;
-    bool header_seen_ = false;
-    bool data_seen_ = false;
-#endif
-    const BackgroundOperationControl *operation_ = nullptr;
-    uint32_t retry_after_ms_ = 0;
+    ExportHttpClient http_{"sleephq.com", "SLEEPHQ"};
     LargeTextBuffer access_token_;
-    char last_error_[AC_SLEEPHQ_ERROR_MAX] = {};
-    char last_request_[128] = {};
 };
 
 }  // namespace aircannect

@@ -15,7 +15,6 @@ static constexpr size_t AC_SLEEPHQ_ID_MAX = 21;
 static constexpr size_t AC_SLEEPHQ_ERROR_MAX = 96;
 static constexpr size_t AC_SLEEPHQ_STATUS_MAX = 32;
 static constexpr size_t AC_SLEEPHQ_SERIAL_MAX = 33;
-static constexpr size_t AC_SLEEPHQ_HTTP_RESPONSE_MAX = 16 * 1024;
 static constexpr size_t AC_SLEEPHQ_CONTENT_HASH_MAX = 33;
 
 enum class SleepHqImportStatusKind : uint8_t {

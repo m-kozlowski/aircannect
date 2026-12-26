@@ -1,58 +1,20 @@
 #include "sleephq_client.h"
 
 #include <ArduinoJson.h>
-#include <algorithm>
 #include <ctype.h>
-#include <errno.h>
-#include <esp_rom_md5.h>
-#include <esp_tls_errors.h>
-#include <limits.h>
 #include <stdio.h>
 #include <string.h>
-#include <strings.h>
-#include <time.h>
 
-#include "calendar_utils.h"
 #include "debug_log.h"
-#include "hex_util.h"
 #include "json_util.h"
-#include "log_field.h"
-#include "memory_manager.h"
 #include "string_util.h"
-#include "tls_memory.h"
 
 namespace aircannect {
 namespace {
 
-static constexpr const char *SLEEPHQ_HOST = "sleephq.com";
-static constexpr uint32_t SLEEPHQ_CONNECT_TIMEOUT_MS = 10000;
-static constexpr uint32_t SLEEPHQ_READ_WAIT_MS = 500;
-static constexpr uint32_t SLEEPHQ_HTTP_TIMEOUT_MS = 15000;
-static constexpr size_t SLEEPHQ_READ_CHUNK = 384;
-static constexpr size_t SLEEPHQ_WRITE_CHUNK = 4096;
-static constexpr size_t SLEEPHQ_UPLOAD_CHUNK = SLEEPHQ_WRITE_CHUNK;
-static constexpr uint32_t SLEEPHQ_UPLOAD_PROGRESS_INTERVAL_MS = 60000;
 static constexpr size_t SLEEPHQ_TOKEN_RESERVE = 2048;
-static constexpr size_t SLEEPHQ_RESPONSE_BODY_INITIAL_RESERVE = 512;
 static constexpr size_t SLEEPHQ_AUTH_BODY_RESERVE = 384;
 static constexpr size_t SLEEPHQ_CREATE_IMPORT_BODY_RESERVE = 96;
-// SleepHQ currently serves a Google Trust Services WE1 chain rooted at GTS
-// Root R4. This intentionally fails closed if SleepHQ changes CA families; do
-// not replace it with setInsecure().
-static const char *SLEEPHQ_TRUST_ANCHOR_GTS_ROOT_R4_CA =
-    "-----BEGIN CERTIFICATE-----\n"
-    "MIICCTCCAY6gAwIBAgINAgPlwGjvYxqccpBQUjAKBggqhkjOPQQDAzBHMQswCQYD\n"
-    "VQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEUMBIG\n"
-    "A1UEAxMLR1RTIFJvb3QgUjQwHhcNMTYwNjIyMDAwMDAwWhcNMzYwNjIyMDAwMDAw\n"
-    "WjBHMQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2Vz\n"
-    "IExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjQwdjAQBgcqhkjOPQIBBgUrgQQAIgNi\n"
-    "AATzdHOnaItgrkO4NcWBMHtLSZ37wWHO5t5GvWvVYRg1rkDdc/eJkTBa6zzuhXyi\n"
-    "QHY7qca4R9gq55KRanPpsXI5nymfopjTX15YhmUPoYRlBtHci8nHc8iMai/lxKvR\n"
-    "HYqjQjBAMA4GA1UdDwEB/wQEAwIBhjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQW\n"
-    "BBSATNbrdP9JNqPV2Py1PsVq8JQdjDAKBggqhkjOPQQDAwNpADBmAjEA6ED/g94D\n"
-    "9J+uHXqnLrmvT/aDHQ4thQEd0dlq7A/Cr8deVl5c1RxYIigL9zC2L7F8AjEA8GE8\n"
-    "p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD\n"
-    "-----END CERTIFICATE-----\n";
 
 const char *json_string_or_empty(JsonVariantConst value) {
     return value.is<const char *>() ? value.as<const char *>() : "";
@@ -91,46 +53,7 @@ UrlEncodeResult append_url_encoded_component(LargeTextBuffer &out,
     return UrlEncodeResult::Invalid;
 }
 
-uint32_t parse_retry_after(const char *header) {
-    header += strspn(header, " \t");
-    size_t size = strlen(header);
-    while (size && (header[size - 1] == ' ' || header[size - 1] == '\t')) --size;
-    char value[32];
-    if (!size || size >= sizeof(value)) return 0;
-    memcpy(value, header, size);
-    value[size] = 0;
-
-    uint32_t delay;
-    int64_t seconds;
-    if (parse_uint32_decimal(value, delay)) {
-        seconds = delay;
-    } else {
-        struct tm date{};
-        const char *end = strptime(value, "%a, %d %b %Y %H:%M:%S GMT", &date);
-        if (!end || *end) return 0;
-
-        const int year = date.tm_year + 1900, month = date.tm_mon + 1;
-        if (date.tm_mday > calendar_days_in_month(year, month)) return 0;
-        const int64_t due = calendar_days_from_civil(year, month, date.tm_mday) * 86400 +
-                            date.tm_hour * 3600 + date.tm_min * 60 + date.tm_sec;
-        seconds = due - time(nullptr);
-    }
-
-    // Signed millis() comparisons require a delay below half the counter range.
-    if (seconds > INT32_MAX / 1000) return 0;
-    return seconds > 0 ? uint32_t(seconds) * 1000 : 1000;
-}
-
 }  // namespace
-
-SleepHqClient::~SleepHqClient() {
-    disconnect();
-}
-
-void SleepHqClient::set_error(const char *error) {
-    drop_ = Drop::None;
-    copy_cstr(last_error_, sizeof(last_error_), error ? error : "");
-}
 
 bool SleepHqClient::configure(const SleepHqConfig &config) {
     disconnect();
@@ -146,512 +69,38 @@ bool SleepHqClient::configured() const {
     return config_.client_id[0] && config_.client_secret[0];
 }
 
-void SleepHqClient::disconnect() {
-    operation_ = nullptr;
-    if (client_) {
-        esp_http_client_cleanup(client_);
-        client_ = nullptr;
-    }
-    header_capacity_ = 0;
-#if AC_STACK_PROFILE_ENABLED
-    tls_measurement_.stop();
-#endif
-}
-
-bool SleepHqClient::tls_heap_available() {
-    const TlsMemoryAdmission admission = TlsMemory::admission();
-    if (admission.available) return true;
-
-    set_error("tls_heap_guard");
-    Log::logf(CAT_EXPORT, LOG_WARN,
-              "[SLEEPHQ] TLS heap guard free=%u max_alloc=%u min_free=%u "
-              "min_max_alloc=%u psram_tls=%u\n",
-              static_cast<unsigned>(admission.internal_free),
-              static_cast<unsigned>(admission.internal_largest),
-              static_cast<unsigned>(admission.minimum_free),
-              static_cast<unsigned>(admission.minimum_largest),
-              admission.psram_allocator ? 1u : 0u);
-    return false;
-}
-
-bool SleepHqClient::operation_allows(
-    const BackgroundOperationControl *operation, const char *stage) {
-    if (!operation) return true;
-
-    const uint32_t now_ms = millis();
-    const BackgroundOperationStop reason = operation->stop_reason(now_ms);
-    if (reason == BackgroundOperationStop::None) return true;
-
-    if (reason == BackgroundOperationStop::Deadline &&
-        strcmp(last_error_, "operation_timeout") != 0) {
-        Log::logf(CAT_EXPORT, LOG_WARN,
-                  "[SLEEPHQ] timeout stage=%s operation_ms=%lu limit_ms=%lu\n",
-                  stage, static_cast<unsigned long>(now_ms - operation->started_ms),
-                  static_cast<unsigned long>(operation->timeout_ms));
-    }
-
-    set_error(background_operation_stop_error(reason));
-    return false;
-}
-
-#if AC_STACK_PROFILE_ENABLED
-void SleepHqClient::trace_http(const char *stage) const {
-    Log::logf(CAT_EXPORT, LOG_INFO,
-              "[SLEEPHQ] HTTP stage=%s elapsed_ms=%lu\n", stage,
-              static_cast<unsigned long>(millis() - request_started_ms_));
-}
-#endif
-
-esp_err_t SleepHqClient::http_event(esp_http_client_event_t *event) {
-    auto *self = static_cast<SleepHqClient *>(event->user_data);
-    if (!self) return ESP_OK;
-
-    // IDF can establish a new connection on an existing handle.
-    if (event->event_id == HTTP_EVENT_ON_CONNECTED) self->reused_transport_ = false;
-
-    if (event->event_id == HTTP_EVENT_ON_HEADER && event->header_key && event->header_value &&
-        !strcasecmp(event->header_key, "Retry-After")) {
-        self->retry_after_ms_ = parse_retry_after(event->header_value);
-    }
-
-#if AC_STACK_PROFILE_ENABLED
-    switch (event->event_id) {
-        case HTTP_EVENT_ON_CONNECTED: self->trace_http("connected"); break;
-        case HTTP_EVENT_HEADERS_SENT: self->trace_http("headers_sent"); break;
-        case HTTP_EVENT_ON_HEADER:
-            if (!self->header_seen_) self->trace_http("first_header");
-            self->header_seen_ = true;
-            break;
-        case HTTP_EVENT_ON_DATA:
-            if (!self->data_seen_ && event->data_len > 0) {
-                self->trace_http("first_data");
-                self->data_seen_ = true;
-            }
-            break;
-        default: break;
-    }
-#endif
-
-    if (event->event_id == HTTP_EVENT_ON_CONNECTED ||
-        event->event_id == HTTP_EVENT_ON_HEADER ||
-        event->event_id == HTTP_EVENT_ON_DATA) {
-        const char *stage = event->event_id == HTTP_EVENT_ON_CONNECTED
-            ? "connected" : event->event_id == HTTP_EVENT_ON_HEADER
-            ? "headers" : "body";
-
-        if (!self->operation_allows(self->operation_, stage)) {
-            // IDF ignores callback errors during synchronous reads.
-            esp_http_client_close(event->client);
-            return ESP_FAIL;
-        }
-    }
-
-    return ESP_OK;
-}
-
-bool SleepHqClient::open_request(
-    const char *method,
-    const char *path,
-    const char *content_type,
-    bool authorize,
-    uint64_t content_length,
-    const BackgroundOperationControl *operation) {
-    retry_after_ms_ = 0;
-
-    // The client builds these paths, including the day filter and page number.
-    // Credentials travel only in headers and bodies.
-    if (!path) path = "/";
-    snprintf(last_request_, sizeof(last_request_), "%s %s", method, path);
-
-    if (!operation_allows(operation, "prepare")) {
-        disconnect();
-        return false;
-    }
-    if (content_length > INT_MAX) {
-        set_error("request_too_large");
-        return false;
-    }
-    if (!configured()) {
-        set_error("not_configured");
-        return false;
-    }
-
-    char url[192];
-    const int length = snprintf(url, sizeof(url), "https://%s%s",
-                                SLEEPHQ_HOST, path);
-    if (length < 0 || static_cast<size_t>(length) >= sizeof(url)) {
-        set_error("request_url_too_long");
-        return false;
-    }
-
-#if AC_STACK_PROFILE_ENABLED
-    request_started_ms_ = millis();
-    header_seen_ = data_seen_ = false;
-    Log::logf(CAT_EXPORT, LOG_INFO, "[SLEEPHQ] HTTP begin request=%s\n", last_request_);
-#endif
-
-    // IDF must fit each complete header in its transmit buffer.
-    const size_t header_capacity = std::max<size_t>(
-        512, authorize ? access_token_.length() + 32 : 0);
-    if (client_ && header_capacity > header_capacity_) disconnect();
-
-    reused_transport_ = client_ != nullptr;
-    if (!client_) {
-        if (!tls_heap_available()) return false;
-
-#if AC_STACK_PROFILE_ENABLED
-        tls_measurement_.start("shq");
-#endif
-
-        esp_http_client_config_t config = {};
-        config.url = url;
-        config.cert_pem = SLEEPHQ_TRUST_ANCHOR_GTS_ROOT_R4_CA;
-        config.user_agent = "AirCANnect";
-        config.timeout_ms = SLEEPHQ_CONNECT_TIMEOUT_MS;
-        config.buffer_size = 512;
-        config.buffer_size_tx = header_capacity;
-        config.disable_auto_redirect = true;
-        config.max_authorization_retries = -1;
-        config.event_handler = http_event;
-        config.user_data = this;
-        client_ = esp_http_client_init(&config);
-        if (!client_) {
-            set_error("http_client_alloc_failed");
-            disconnect();
-            return false;
-        }
-        header_capacity_ = header_capacity;
-    }
-
-    operation_ = operation;
-    LargeTextBuffer authorization;
-    if (authorize && access_token_.length()) {
-        if (!authorization.append("Bearer ") ||
-            !authorization.append(access_token_.c_str(), access_token_.length())) {
-            set_error("request_header_alloc_failed");
-            disconnect();
-            return false;
-        }
-    }
-
-    const esp_http_client_method_t http_method =
-        method && strcmp(method, "POST") == 0 ? HTTP_METHOD_POST
-                                             : HTTP_METHOD_GET;
-
-    const esp_err_t auth_header = authorization.length()
-        ? esp_http_client_set_header(client_, "Authorization",
-                                     authorization.c_str())
-        : esp_http_client_delete_header(client_, "Authorization");
-
-    const bool prepared =
-        esp_http_client_set_url(client_, url) == ESP_OK &&
-        esp_http_client_set_method(client_, http_method) == ESP_OK &&
-        esp_http_client_set_timeout_ms(client_, SLEEPHQ_CONNECT_TIMEOUT_MS) == ESP_OK &&
-        esp_http_client_set_header(client_, "Accept",
-            "application/vnd.api+json, application/json") == ESP_OK &&
-        esp_http_client_set_header(client_, "Accept-Encoding", "identity") == ESP_OK &&
-        esp_http_client_set_header(client_, "Connection",
-            "keep-alive") == ESP_OK &&
-        esp_http_client_set_header(client_, "Content-Type",
-            content_type ? content_type : "application/json") == ESP_OK &&
-        (auth_header == ESP_OK ||
-         (!authorization.length() && auth_header == ESP_ERR_NOT_FOUND));
-
-    if (!prepared) {
-        set_error("request_header_failed");
-        disconnect();
-        return false;
-    }
-
-    const uint32_t connect_started_ms = millis();
-    const esp_err_t opened =
-        esp_http_client_open(client_, static_cast<int>(content_length));
-    if (!operation_allows(operation, "open") || opened != ESP_OK || last_error_[0]) {
-        if (!last_error_[0]) set_error("connect_failed");
-
-        if (strcmp(last_error_, "preempted") != 0) {
-            const int socket_error = esp_http_client_get_errno(client_);
-            int tls_error = 0;
-            int tls_flags = 0;
-            const esp_err_t tls_result =
-                esp_http_client_get_and_clear_last_tls_error(
-                    client_, &tls_error, &tls_flags);
-
-            // open() sends headers only. A bodyless POST may already
-            // have reached the server when a header write fails.
-            if (reused_transport_ && !strcmp(last_error_, "connect_failed")) {
-                if (opened == ESP_ERR_HTTP_WRITE_DATA) {
-                    drop_ = content_length ? Drop::BeforeBody : Drop::IncompleteReply;
-                } else if (http_method == HTTP_METHOD_GET && opened == ESP_ERR_HTTP_CONNECT &&
-                           socket_error == ECONNRESET && !tls_error && !tls_flags) {
-                    drop_ = Drop::IncompleteReply;
-                }
-            }
-
-            Log::logf(CAT_EXPORT, LOG_WARN,
-                      "[SLEEPHQ] HTTP open failed method=%s path=%.*s error=%s\n",
-                      method, int(strcspn(path, "?")), path, last_error_);
-            Log::logf(CAT_EXPORT, LOG_WARN,
-                      "[SLEEPHQ] connect failed esp=%s(0x%x) "
-                      "errno=%d/%.32s tls=%s(0x%x) code=%d "
-                      "verify=0x%x elapsed_ms=%u\n",
-                      esp_err_to_name(opened), static_cast<unsigned>(opened),
-                      socket_error,
-                      socket_error ? strerror(socket_error) : "none",
-                      esp_err_to_name(tls_result),
-                      static_cast<unsigned>(tls_result), tls_error,
-                      static_cast<unsigned>(tls_flags),
-                      static_cast<unsigned>(millis() - connect_started_ms));
-        }
-        disconnect();
-        return false;
-    }
-
-    esp_http_client_set_timeout_ms(client_, SLEEPHQ_HTTP_TIMEOUT_MS);
-    return true;
-}
-
-bool SleepHqClient::write_all(
-    const char *data,
-    size_t len,
-    const BackgroundOperationControl *operation) {
-    return write_bytes(reinterpret_cast<const uint8_t *>(data), len,
-                       operation);
-}
-
-bool SleepHqClient::write_bytes(
-    const uint8_t *data,
-    size_t len,
-    const BackgroundOperationControl *operation) {
-    size_t offset = 0;
-    while (offset < len) {
-        if (!operation_allows(operation, "write")) return false;
-
-        const size_t chunk = std::min(len - offset, SLEEPHQ_WRITE_CHUNK);
-        const int written = esp_http_client_write(
-            client_, reinterpret_cast<const char *>(data + offset), chunk);
-        if (!operation_allows(operation, "write")) return false;
-        if (written <= 0) {
-            // A failed IDF write may already have sent part of this chunk.
-            set_error("write_failed");
-            return false;
-        }
-
-        offset += static_cast<size_t>(written);
-    }
-
-    return true;
-}
-
-bool SleepHqClient::append_body(SleepHqHttpResponse &out,
-                                const char *data,
-                                size_t len) {
-    if (out.body.length() + len > AC_SLEEPHQ_HTTP_RESPONSE_MAX) {
-        set_error("response_too_large");
-        return false;
-    }
-    return out.body.append(data, len);
-}
-
-bool SleepHqClient::consume_body(
-    SleepHqHttpResponse &out,
-    const uint8_t *data,
-    size_t len,
-    SleepHqResponseBodyCallback body_callback,
-    void *body_ctx,
-    bool buffer_body) {
-    if (body_callback && !body_callback(body_ctx, data, len)) {
-        set_error("response_body_callback_failed");
-        return false;
-    }
-    if (!buffer_body) return true;
-    return append_body(out, reinterpret_cast<const char *>(data), len);
-}
-
 template <typename Attempt>
 bool SleepHqClient::with_reconnect(bool read_only, Attempt attempt) {
     if (attempt()) return true;
-    if (drop_ == Drop::None || (!read_only && reply_lost())) return false;
+    if (http_.drop() == ExportHttpClient::Drop::None || (!read_only && reply_lost())) return false;
 
     // The failed transport was closed. A new open checks both the operation
     // deadline and TLS memory admission again. Never replay a submitted POST.
-    Log::logf(CAT_EXPORT, LOG_DEBUG, "[SLEEPHQ] reconnecting after %s\n", last_error_);
+    Log::logf(CAT_EXPORT, LOG_DEBUG, "[SLEEPHQ] reconnecting after %s\n", last_error());
     return attempt();
-}
-
-bool SleepHqClient::raw_request(const char *method,
-                                const char *path,
-                                const char *body,
-                                const char *content_type,
-                                bool authorize,
-                                SleepHqHttpResponse &out,
-                                SleepHqResponseBodyCallback body_callback,
-                                void *body_ctx,
-                                const BackgroundOperationControl *operation) {
-    out.status = 0;
-    out.unauthorized = false;
-    out.body.clear();
-    const size_t body_len = body ? strlen(body) : 0;
-    return with_reconnect(method && !strcmp(method, "GET"), [&] {
-        set_error("");
-        if (!open_request(method, path, content_type, authorize, body_len, operation))
-            return false;
-        if (body_len && !write_all(body, body_len, operation)) {
-            disconnect();
-            return false;
-        }
-
-#if AC_STACK_PROFILE_ENABLED
-        trace_http("request_sent");
-#endif
-
-        return read_response(out, body_callback, body_ctx, operation);
-    });
-}
-
-bool SleepHqClient::read_response(SleepHqHttpResponse &out,
-                                  SleepHqResponseBodyCallback body_callback,
-                                  void *body_ctx,
-                                  const BackgroundOperationControl *operation) {
-    esp_http_client_set_timeout_ms(client_, SLEEPHQ_READ_WAIT_MS);
-    uint32_t progress_ms = millis();
-    int64_t content_length = -1;
-    while (true) {
-        if (!operation_allows(operation, "headers")) {
-            disconnect();
-            return false;
-        }
-
-        content_length = esp_http_client_fetch_headers(client_);
-        if (!operation_allows(operation, "headers") || last_error_[0]) {
-            disconnect();
-            return false;
-        }
-        if (content_length >= 0) break;
-        if (content_length != -ESP_ERR_HTTP_EAGAIN ||
-            static_cast<uint32_t>(millis() - progress_ms) >=
-                SLEEPHQ_HTTP_TIMEOUT_MS) {
-            set_error("response_header_failed");
-            // Until headers are complete no body has reached the GET consumer.
-            if (reused_transport_ && content_length == ESP_FAIL) {
-                const int error = esp_http_client_get_errno(client_);
-                const esp_err_t tls = esp_http_client_get_and_clear_last_tls_error(
-                    client_, nullptr, nullptr);
-
-                if (tls == ESP_ERR_ESP_TLS_TCP_CLOSED_FIN || error == ECONNRESET ||
-                    error == ECONNABORTED || error == ENOTCONN)
-                    drop_ = Drop::IncompleteReply;
-            }
-
-            disconnect();
-            return false;
-        }
-
-        vTaskDelay(1);
-    }
-
-    out.status = esp_http_client_get_status_code(client_);
-    if (out.status == 429) {
-        set_error("http_429");
-        disconnect();
-        return false;
-    }
-    retry_after_ms_ = 0;
-    out.unauthorized = out.status == 401;
-    const bool successful_status = out.status >= 200 && out.status < 300;
-    const bool buffer_body = body_callback == nullptr;
-    const bool body_too_large =
-        static_cast<uint64_t>(content_length) > AC_SLEEPHQ_HTTP_RESPONSE_MAX;
-
-    if (buffer_body &&
-        (body_too_large ||
-         !out.body.reserve(SLEEPHQ_RESPONSE_BODY_INITIAL_RESERVE))) {
-        set_error(body_too_large ? "response_too_large"
-                                 : "response_alloc_failed");
-        disconnect();
-        return false;
-    }
-
-    progress_ms = millis();
-    uint8_t buf[SLEEPHQ_READ_CHUNK];
-    while (true) {
-        if (!operation_allows(operation, "body")) {
-            disconnect();
-            return false;
-        }
-
-        // Drain bytes cached while fetching headers even if IDF reports
-        // the message complete already.
-        const int count = esp_http_client_read(
-            client_, reinterpret_cast<char *>(buf), sizeof(buf));
-        if (!operation_allows(operation, "body") || last_error_[0]) {
-            disconnect();
-            return false;
-        }
-        if (count > 0) {
-            if (!consume_body(out, buf, static_cast<size_t>(count),
-                              successful_status ? body_callback : nullptr,
-                              body_ctx, buffer_body)) {
-                disconnect();
-                return false;
-            }
-
-            progress_ms = millis();
-            continue;
-        }
-        if (count == 0 && esp_http_client_is_complete_data_received(client_)) {
-            break;
-        }
-        if ((count < 0 && count != -ESP_ERR_HTTP_EAGAIN) ||
-            static_cast<uint32_t>(millis() - progress_ms) >=
-                SLEEPHQ_HTTP_TIMEOUT_MS) {
-            set_error("response_incomplete");
-            disconnect();
-            return false;
-        }
-
-        vTaskDelay(1);
-    }
-
-    operation_ = nullptr;
-#if AC_STACK_PROFILE_ENABLED
-    trace_http("response_complete");
-#endif
-
-    if (!successful_status) {
-        snprintf(last_error_, sizeof(last_error_), "http_%d", out.status);
-        disconnect();
-        return false;
-    }
-    if (!esp_http_client_is_persistent_connection(client_)) disconnect();
-
-    return true;
 }
 
 bool SleepHqClient::request(const char *method,
                             const char *path,
                             const char *body,
                             const char *content_type,
-                            bool authorize,
-                            SleepHqHttpResponse &out,
-                            SleepHqResponseBodyCallback body_callback,
+                            ExportHttpResponse &out,
+                            ExportHttpBodyCallback body_callback,
                             void *body_ctx,
                             const BackgroundOperationControl *operation) {
-    if (authorize && access_token_.length() == 0 &&
-        !authenticate(operation)) {
-        return false;
-    }
-    if (raw_request(method, path, body, content_type, authorize, out,
-                    body_callback, body_ctx, operation)) {
-        return true;
-    }
-    if (!authorize || !out.unauthorized) return false;
+    if (!access_token_.length() && !authenticate(operation)) return false;
+
+    auto send = [&] {
+        return http_.request(method, path, body, content_type, access_token_.c_str(),
+                             out, operation, body_callback, body_ctx);
+    };
+    const bool read_only = !strcmp(method, "GET");
+    if (with_reconnect(read_only, send)) return true;
+    if (out.status != 401) return false;
 
     access_token_.clear();
     disconnect();
-    if (!authenticate(operation)) return false;
-    return raw_request(method, path, body, content_type, true, out,
-                       body_callback, body_ctx, operation);
+    return authenticate(operation) && with_reconnect(read_only, send);
 }
 
 bool SleepHqClient::form_encode_append(LargeTextBuffer &out,
@@ -692,18 +141,20 @@ bool SleepHqClient::authenticate(
     body += "&client_secret=";
     if (!form_encode_append(body, config_.client_secret)) return false;
 
-    SleepHqHttpResponse response;
-    if (!raw_request("POST", "/oauth/token", body.c_str(),
-                     "application/x-www-form-urlencoded", false, response,
-                     nullptr, nullptr, operation)) {
+    ExportHttpResponse response;
+    if (!with_reconnect(false, [&] {
+            return http_.request("POST", "/oauth/token", body.c_str(),
+                                 "application/x-www-form-urlencoded", nullptr,
+                                 response, operation);
+        })) {
         // The authorized request has not been submitted.
-        drop_ = Drop::None;
+        http_.clear_drop();
         return false;
     }
     return parse_token(response);
 }
 
-bool SleepHqClient::parse_token(const SleepHqHttpResponse &response) {
+bool SleepHqClient::parse_token(const ExportHttpResponse &response) {
     JsonDocument doc;
     DeserializationError err = deserializeJson(doc, response.body.c_str());
     if (err) {
@@ -753,15 +204,15 @@ bool SleepHqClient::resolve_team_id(
         return true;
     }
 
-    SleepHqHttpResponse response;
-    if (!request("GET", "/api/v1/me", nullptr, nullptr, true, response,
+    ExportHttpResponse response;
+    if (!request("GET", "/api/v1/me", nullptr, nullptr, response,
                  nullptr, nullptr, operation)) {
         return false;
     }
     return parse_team_id(response, team_id);
 }
 
-bool SleepHqClient::parse_team_id(const SleepHqHttpResponse &response,
+bool SleepHqClient::parse_team_id(const ExportHttpResponse &response,
                                   uint32_t &team_id) {
     JsonDocument doc;
     DeserializationError err = deserializeJson(doc, response.body.c_str());
@@ -793,13 +244,17 @@ bool SleepHqClient::resolve_oximetry_device(const BackgroundOperationControl *op
         char path[72];
         snprintf(path, sizeof(path), "/api/v1/devices?page=%u&per_page=%u", page, page_size);
 
-        SleepHqHttpResponse response;
-        if (!request("GET", path, nullptr, nullptr, true, response,
+        ExportHttpResponse response;
+        if (!request("GET", path, nullptr, nullptr, response,
                      nullptr, nullptr, operation)) return false;
 
         size_t count = 0;
+        char error[AC_SLEEPHQ_ERROR_MAX] = {};
         if (!sleephq_parse_devices_page(response.body.c_str(), ring_id, count,
-                                        last_error_, sizeof(last_error_))) return false;
+                                        error, sizeof(error))) {
+            set_error(error);
+            return false;
+        }
 
         if (count < page_size) break;
     }
@@ -844,9 +299,9 @@ bool SleepHqClient::create_import(
         if (!form_encode_append(body, mask_id)) return false;
     }
 
-    SleepHqHttpResponse response;
+    ExportHttpResponse response;
     if (!request("POST", path, body.c_str(),
-                 "application/x-www-form-urlencoded", true, response,
+                 "application/x-www-form-urlencoded", response,
                  nullptr, nullptr, operation)) {
         return false;
     }
@@ -864,15 +319,17 @@ bool SleepHqClient::list_masks(
                  static_cast<unsigned long>(team_id),
                  static_cast<unsigned long>(page));
 
-        SleepHqHttpResponse response;
-        if (!request("GET", path, nullptr, nullptr, true, response,
+        ExportHttpResponse response;
+        if (!request("GET", path, nullptr, nullptr, response,
                      nullptr, nullptr, operation)) {
             return false;
         }
 
         const size_t before = masks.size();
+        char error[AC_SLEEPHQ_ERROR_MAX] = {};
         if (!sleephq_parse_mask_list_json(response.body.c_str(), masks,
-                                         last_error_, sizeof(last_error_))) {
+                                         error, sizeof(error))) {
+            set_error(error);
             return false;
         }
         if (masks.size() - before < 20) return true;
@@ -941,9 +398,9 @@ bool SleepHqClient::attach_file(const SleepHqAttachRequest &attach,
         set_error("multipart_size_failed");
         return false;
     }
-    SleepHqHttpResponse response;
+    ExportHttpResponse response;
     const bool request_ok = request("POST", api_path, body.c_str(),
-                                    content_type, true, response,
+                                    content_type, response,
                                     nullptr, nullptr, operation);
     if (!request_ok) {
         disconnect();
@@ -956,223 +413,28 @@ bool SleepHqClient::attach_file(const SleepHqAttachRequest &attach,
     return true;
 }
 
-bool SleepHqClient::upload_file_once(const SleepHqUploadRequest &request,
-                                     SleepHqUploadResult &out,
-                                     SleepHqHttpResponse &response) {
-    out = SleepHqUploadResult{};
-    response.status = 0;
-    response.unauthorized = false;
-    response.body.clear();
-    set_error("");
-
-    if (!request.import_id || !request.name || !request.name[0] ||
-        !request.path || !request.path[0] || !request.read) {
-        set_error("bad_upload_request");
-        return false;
-    }
-    if (request.size > INT_MAX) {
-        set_error("request_too_large");
-        return false;
-    }
-
-    char api_path[64];
-    snprintf(api_path, sizeof(api_path), "/api/v1/imports/%lu/files",
-             static_cast<unsigned long>(request.import_id));
-    char boundary[40];
-    snprintf(boundary, sizeof(boundary), "----AirCANnect%08lx",
-             static_cast<unsigned long>(millis()));
-
-    const int name_len = snprintf(
-        nullptr, 0,
-        "--%s\r\n"
-        "Content-Disposition: form-data; name=\"name\"\r\n\r\n"
-        "%s\r\n",
-        boundary, request.name);
-    const int path_len = snprintf(
-        nullptr, 0,
-        "--%s\r\n"
-        "Content-Disposition: form-data; name=\"path\"\r\n\r\n"
-        "%s\r\n",
-        boundary, request.path);
-    const int file_head_len = snprintf(
-        nullptr, 0,
-        "--%s\r\n"
-        "Content-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\n"
-        "Content-Type: application/octet-stream\r\n\r\n",
-        boundary, request.name);
-    const int hash_head_len = snprintf(
-        nullptr, 0,
-        "\r\n--%s\r\n"
-        "Content-Disposition: form-data; name=\"content_hash\"\r\n\r\n",
-        boundary);
-    const int tail_len = snprintf(nullptr, 0, "\r\n--%s--\r\n", boundary);
-    if (name_len < 0 || path_len < 0 || file_head_len < 0 ||
-        hash_head_len < 0 || tail_len < 0) {
-        set_error("multipart_size_failed");
-        return false;
-    }
-    const uint64_t content_length =
-        static_cast<uint64_t>(name_len) +
-        static_cast<uint64_t>(path_len) +
-        static_cast<uint64_t>(file_head_len) +
-        request.size +
-        static_cast<uint64_t>(hash_head_len) +
-        32ULL +
-        static_cast<uint64_t>(tail_len);
-
-    char content_type[96];
-    snprintf(content_type, sizeof(content_type),
-             "multipart/form-data; boundary=%s", boundary);
-    if (!open_request("POST", api_path, content_type, true, content_length,
-                      request.operation)) {
-        return false;
-    }
-
-    int len = 0;
-    char part[384];
-    len = snprintf(part, sizeof(part),
-                   "--%s\r\n"
-                   "Content-Disposition: form-data; name=\"name\"\r\n\r\n"
-                   "%s\r\n",
-                   boundary, request.name);
-    if (len <= 0 || static_cast<size_t>(len) >= sizeof(part) ||
-        !write_all(part, static_cast<size_t>(len), request.operation)) {
-        disconnect();
-        return false;
-    }
-    len = snprintf(part, sizeof(part),
-                   "--%s\r\n"
-                   "Content-Disposition: form-data; name=\"path\"\r\n\r\n"
-                   "%s\r\n",
-                   boundary, request.path);
-    if (len <= 0 || static_cast<size_t>(len) >= sizeof(part) ||
-        !write_all(part, static_cast<size_t>(len), request.operation)) {
-        disconnect();
-        return false;
-    }
-    len = snprintf(part, sizeof(part),
-                   "--%s\r\n"
-                   "Content-Disposition: form-data; name=\"file\"; "
-                   "filename=\"%s\"\r\n"
-                   "Content-Type: application/octet-stream\r\n\r\n",
-                   boundary, request.name);
-    if (len <= 0 || static_cast<size_t>(len) >= sizeof(part) ||
-        !write_all(part, static_cast<size_t>(len), request.operation)) {
-        disconnect();
-        return false;
-    }
-
-    uint8_t *buffer = static_cast<uint8_t *>(
-        Memory::alloc_large(SLEEPHQ_UPLOAD_CHUNK, false));
-    if (!buffer) {
-        set_error("upload_buffer_alloc");
-        disconnect();
-        return false;
-    }
-    const bool hash_precomputed =
-        request.content_hash && strlen(request.content_hash) == 32;
-    md5_context_t md5;
-    if (!hash_precomputed) esp_rom_md5_init(&md5);
-    uint64_t sent = 0;
-    const uint32_t upload_started_ms = millis();
-    uint32_t next_progress_ms =
-        upload_started_ms + SLEEPHQ_UPLOAD_PROGRESS_INTERVAL_MS;
-    bool ok = true;
-    while (sent < request.size) {
-        if (!operation_allows(request.operation, "upload_read")) {
-            ok = false;
-            disconnect();
-            break;
-        }
-        const uint64_t remaining = request.size - sent;
-        const size_t wanted =
-            remaining > SLEEPHQ_UPLOAD_CHUNK
-                ? SLEEPHQ_UPLOAD_CHUNK
-                : static_cast<size_t>(remaining);
-        size_t read = 0;
-        if (!request.read(request.ctx, buffer, wanted, read) ||
-            read != wanted) {
-            set_error("local_read_short");
-            ok = false;
-            break;
-        }
-        if (!hash_precomputed) esp_rom_md5_update(&md5, buffer, read);
-        if (!write_bytes(buffer, read, request.operation)) {
-            ok = false;
-            disconnect();
-            break;
-        }
-        sent += read;
-        out.bytes = sent;
-
-        const uint32_t now_ms = millis();
-        if (static_cast<int32_t>(now_ms - next_progress_ms) >= 0) {
-            Log::logf(CAT_EXPORT, LOG_INFO,
-                      "[SLEEPHQ] upload progress import=%lu bytes=%llu/%llu "
-                      "elapsed_ms=%lu\n",
-                      static_cast<unsigned long>(request.import_id),
-                      static_cast<unsigned long long>(sent),
-                      static_cast<unsigned long long>(request.size),
-                      static_cast<unsigned long>(now_ms - upload_started_ms));
-            Log::field(CAT_EXPORT, LOG_INFO, "[SLEEPHQ] file", request.name);
-            next_progress_ms = now_ms + SLEEPHQ_UPLOAD_PROGRESS_INTERVAL_MS;
-        }
-        taskYIELD();
-    }
-    Memory::free(buffer);
-    if (!ok) {
-        disconnect();
-        return false;
-    }
-
-    if (hash_precomputed) {
-        copy_cstr(out.content_hash, sizeof(out.content_hash),
-                  request.content_hash);
-    } else {
-        esp_rom_md5_update(&md5,
-                           reinterpret_cast<const uint8_t *>(request.name),
-                           strlen(request.name));
-        uint8_t digest[16];
-        esp_rom_md5_final(digest, &md5);
-        (void)hex_encode(digest, sizeof(digest), out.content_hash,
-                         sizeof(out.content_hash), HexCase::Lower);
-    }
-
-    len = snprintf(part, sizeof(part),
-                   "\r\n--%s\r\n"
-                   "Content-Disposition: form-data; name=\"content_hash\"\r\n"
-                   "\r\n%s\r\n--%s--\r\n",
-                   boundary, out.content_hash, boundary);
-    if (len <= 0 || static_cast<size_t>(len) >= sizeof(part) ||
-        !write_all(part, static_cast<size_t>(len), request.operation)) {
-        disconnect();
-        return false;
-    }
-    const bool response_ok = read_response(response, nullptr, nullptr,
-                                           request.operation);
-    const uint32_t upload_elapsed_ms = millis() - upload_started_ms;
-    if (response_ok &&
-        upload_elapsed_ms >= SLEEPHQ_UPLOAD_PROGRESS_INTERVAL_MS) {
-        Log::logf(CAT_EXPORT, LOG_INFO,
-                  "[SLEEPHQ] upload complete import=%lu bytes=%llu elapsed_ms=%lu\n",
-                  static_cast<unsigned long>(request.import_id),
-                  static_cast<unsigned long long>(out.bytes),
-                  static_cast<unsigned long>(upload_elapsed_ms));
-        Log::field(CAT_EXPORT, LOG_INFO, "[SLEEPHQ] file", request.name);
-    }
-    return response_ok;
-}
-
 bool SleepHqClient::upload_file(const SleepHqUploadRequest &request,
                                 SleepHqUploadResult &out) {
     if (access_token_.length() == 0 && !authenticate(request.operation)) {
         return false;
     }
 
-    SleepHqHttpResponse response;
-    auto upload = [&] { return upload_file_once(request, out, response); };
+    out = {};
+    if (!request.import_id || !request.path || !request.path[0]) {
+        set_error("bad_upload_request");
+        return false;
+    }
+
+    char api_path[64];
+    snprintf(api_path, sizeof(api_path), "/api/v1/imports/%lu/files",
+             static_cast<unsigned long>(request.import_id));
+
+    ExportHttpResponse response;
+    auto upload = [&] {
+        return http_.upload_file(api_path, access_token_.c_str(), request, out, response);
+    };
     if (with_reconnect(false, upload)) return true;
-    if (!response.unauthorized) return false;
+    if (response.status != 401) return false;
 
     access_token_.clear();
     disconnect();
@@ -1303,8 +565,8 @@ bool SleepHqClient::list_files(
         return stream_parser && stream_parser->feed(data, size);
     };
 
-    SleepHqHttpResponse response;
-    if (!request("GET", path, nullptr, nullptr, true, response,
+    ExportHttpResponse response;
+    if (!request("GET", path, nullptr, nullptr, response,
                  feed_parser, &parser, operation)) {
         char parser_error[AC_SLEEPHQ_ERROR_MAX] = {};
         size_t ignored_count = 0;
@@ -1312,7 +574,7 @@ bool SleepHqClient::list_files(
         if (!parser.finish(ignored_count, ignored_has_more,
                            parser_error, sizeof(parser_error)) &&
             parser_error[0] &&
-            strcmp(last_error_, "response_body_callback_failed") == 0) {
+            strcmp(last_error(), "response_body_callback_failed") == 0) {
             set_error(parser_error);
         }
         return false;
@@ -1345,8 +607,8 @@ bool SleepHqClient::list_team_machines(uint32_t team_id,
              static_cast<unsigned long>(team_id),
              static_cast<unsigned long>(page ? page : 1),
              static_cast<unsigned long>(per_page));
-    SleepHqHttpResponse response;
-    if (!request("GET", path, nullptr, nullptr, true, response,
+    ExportHttpResponse response;
+    if (!request("GET", path, nullptr, nullptr, response,
                  nullptr, nullptr, operation)) {
         return false;
     }
@@ -1368,8 +630,8 @@ bool SleepHqClient::get_machine_date(uint32_t machine_id,
              "/api/v1/machines/%lu/machine_dates/%s",
              static_cast<unsigned long>(machine_id),
              date);
-    SleepHqHttpResponse response;
-    if (!request("GET", path, nullptr, nullptr, true, response,
+    ExportHttpResponse response;
+    if (!request("GET", path, nullptr, nullptr, response,
                  nullptr, nullptr, operation)) {
         return false;
     }
@@ -1382,8 +644,8 @@ bool SleepHqClient::process_import(uint32_t import_id,
     char path[64];
     snprintf(path, sizeof(path), "/api/v1/imports/%lu/process_files",
              static_cast<unsigned long>(import_id));
-    SleepHqHttpResponse response;
-    if (!request("POST", path, nullptr, nullptr, true, response,
+    ExportHttpResponse response;
+    if (!request("POST", path, nullptr, nullptr, response,
                  nullptr, nullptr, operation)) {
         return false;
     }
@@ -1398,8 +660,8 @@ bool SleepHqClient::get_import(
     char path[48];
     snprintf(path, sizeof(path), "/api/v1/imports/%lu",
              static_cast<unsigned long>(import_id));
-    SleepHqHttpResponse response;
-    if (!request("GET", path, nullptr, nullptr, true, response,
+    ExportHttpResponse response;
+    if (!request("GET", path, nullptr, nullptr, response,
                  nullptr, nullptr, operation)) {
         return false;
     }
@@ -1409,7 +671,7 @@ bool SleepHqClient::get_import(
     return false;
 }
 
-bool SleepHqClient::parse_machine_list(const SleepHqHttpResponse &response,
+bool SleepHqClient::parse_machine_list(const ExportHttpResponse &response,
                                        uint32_t per_page,
                                        SleepHqMachineCallback callback,
                                        void *ctx,
@@ -1428,7 +690,7 @@ bool SleepHqClient::parse_machine_list(const SleepHqHttpResponse &response,
     return ok;
 }
 
-bool SleepHqClient::parse_machine_date(const SleepHqHttpResponse &response,
+bool SleepHqClient::parse_machine_date(const ExportHttpResponse &response,
                                        SleepHqMachineDate &out) {
     char error[AC_SLEEPHQ_ERROR_MAX] = {};
     const bool ok = sleephq_parse_machine_date_json(response.body.c_str(),
@@ -1439,7 +701,7 @@ bool SleepHqClient::parse_machine_date(const SleepHqHttpResponse &response,
     return ok;
 }
 
-bool SleepHqClient::parse_import(const SleepHqHttpResponse &response,
+bool SleepHqClient::parse_import(const ExportHttpResponse &response,
                                  SleepHqImportInfo &out) {
     JsonDocument doc;
     DeserializationError err = deserializeJson(doc, response.body.c_str());
