@@ -21,20 +21,12 @@ ExportTaskControlSnapshot ExportCoordinator::control_snapshot() const {
     return task_ ? task_->control_snapshot() : ExportTaskControlSnapshot();
 }
 
-StorageSyncStatus ExportCoordinator::smb_status() const {
-    return smb_snapshot().sync;
+bool ExportCoordinator::endpoint_status_snapshot(ExportStatusSnapshot &out) const {
+    return task_ && task_->status_snapshot(out);
 }
 
-SleepHqSyncStatus ExportCoordinator::sleephq_status() const {
-    return sleephq_snapshot().sync;
-}
-
-ExportStatusSnapshot ExportCoordinator::endpoint_status_snapshot() const {
-    return task_ ? task_->status_snapshot() : ExportStatusSnapshot();
-}
-
-ExportSmbStatusSnapshot ExportCoordinator::smb_snapshot() const {
-    return task_ ? task_->smb_status() : ExportSmbStatusSnapshot();
+StorageSyncStatus ExportCoordinator::file_status(ExportEndpoint endpoint) const {
+    return task_ ? task_->file_status(endpoint) : StorageSyncStatus();
 }
 
 ExportSleepHqStatusSnapshot ExportCoordinator::sleephq_snapshot() const {
@@ -116,6 +108,11 @@ bool ExportCoordinator::request(const ExportRequest &work, const char **error) {
         if (id == work.endpoint) definition = current.endpoint(id).definition;
     }
     if (!definition || !work.supported(*definition)) return false;
+
+    if (!work.test && !current.endpoint(work.endpoint).configured) {
+        if (error) *error = "export_not_configured";
+        return false;
+    }
 
     if (work.test && (!current.network_ready || current.busy || current.runtime_blocked)) {
         if (error) *error = current.network_ready ? "export_busy" : "network_unavailable";

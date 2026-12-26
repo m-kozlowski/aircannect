@@ -31,7 +31,7 @@ void ManagementConsole::print_help(Print &out, const String &topic_arg) {
         out.println("  oxi               oximetry source and BLE injector status");
         out.println("  report            therapy report preparation and catalog");
         out.println("  storage           persistent storage and file operations");
-        out.println("  sync              SMB and SleepHQ export operations");
+        out.println("  sync              SMB, NFS and SleepHQ export operations");
         out.println("  ota               AirCANnect firmware OTA status");
         out.println("  resmed-ota        AS11 firmware upload/apply workflow");
         return;
@@ -147,10 +147,13 @@ void ManagementConsole::print_help(Print &out, const String &topic_arg) {
 
     if (topic == "sync") {
         out.println("[HELP sync]");
-        out.println("  sync                      show SMB and SleepHQ status");
+        out.println("  sync                      show SMB, NFS and SleepHQ status");
         out.println("  sync smb [status]         show SMB sync status");
         out.println("  sync smb verify           verify the SMB destination");
         out.println("  sync smb run              queue an SMB sync");
+        out.println("  sync nfs [status]         show NFS sync status");
+        out.println("  sync nfs verify           verify the NFS destination");
+        out.println("  sync nfs run              queue an NFS sync");
         out.println("  sync sleephq [status]     show SleepHQ sync status");
         out.println("  sync sleephq check        check SleepHQ connectivity");
         out.println("  sync sleephq run          queue a SleepHQ sync");

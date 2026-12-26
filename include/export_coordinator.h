@@ -34,10 +34,8 @@ public:
     ExportTaskControlSnapshot status_snapshot() const {
         return status_snapshot_;
     }
-    StorageSyncStatus smb_status() const;
-    SleepHqSyncStatus sleephq_status() const;
-    ExportStatusSnapshot endpoint_status_snapshot() const;
-    ExportSmbStatusSnapshot smb_snapshot() const;
+    bool endpoint_status_snapshot(ExportStatusSnapshot &out) const;
+    StorageSyncStatus file_status(ExportEndpoint endpoint) const;
     ExportSleepHqStatusSnapshot sleephq_snapshot() const;
 
     // external requests

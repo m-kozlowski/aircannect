@@ -35,7 +35,7 @@ const char *storage_sync_state_name(StorageSyncState state);
 struct StorageSyncConfigStatus {
     bool enabled = false;
     bool configured = false;
-    bool endpoint_set = false;
+    char endpoint[AC_FILE_EXPORT_ENDPOINT_MAX] = {};
     bool user_set = false;
     bool password_set = false;
     bool network_available = false;
@@ -57,10 +57,6 @@ struct StorageSyncResultStatus {
     char last_failure_error[AC_STORAGE_ERROR_MAX] = {};
 };
 
-struct StorageSyncPersistentStatus
-    : StorageSyncConfigStatus,
-      StorageSyncResultStatus {};
-
 struct StorageSyncTransientStatus {
     StorageSyncState state = StorageSyncState::Disabled;
     bool pending = false;
@@ -81,7 +77,8 @@ struct StorageSyncTransientStatus {
 };
 
 struct StorageSyncStatus
-    : StorageSyncPersistentStatus,
+    : StorageSyncConfigStatus,
+      StorageSyncResultStatus,
       StorageSyncTransientStatus {};
 
 struct StorageSyncRuntimeStatus {
@@ -259,7 +256,6 @@ private:
     void confirm_datalog_day_locked(const char *day);
     void preempt_run_locked();
     void fail_locked(const char *error);
-    void clear_result_metadata_locked();
     void parse_result_metadata_locked(char *buffer);
     bool queue_result_metadata_save_locked();
     bool service_result_metadata_save_locked(ExportStep &result);

@@ -57,19 +57,16 @@ struct ExportTaskControlSnapshot {
     }
 };
 
-struct ExportSmbStatusSnapshot {
-    char smb_endpoint[AC_SMB_EXPORT_ENDPOINT_MAX] = {};
-    StorageSyncStatus sync;
-};
-
 struct ExportSleepHqStatusSnapshot {
+    bool enabled = false;
     char sleephq_team_id[AC_SLEEPHQ_ID_MAX] = {};
     char sleephq_device_id[AC_SLEEPHQ_ID_MAX] = {};
     SleepHqSyncStatus sync;
 };
 
 struct ExportStatusSnapshot {
-    ExportSmbStatusSnapshot smb;
+    StorageSyncStatus smb;
+    StorageSyncStatus nfs;
     ExportSleepHqStatusSnapshot sleephq;
     ExportConnectionResult test;
 };
@@ -114,8 +111,8 @@ public:
     // copied status
     bool endpoint_work_claimed() const;
     ExportTaskControlSnapshot control_snapshot() const;
-    ExportStatusSnapshot status_snapshot() const;
-    ExportSmbStatusSnapshot smb_status() const;
+    bool status_snapshot(ExportStatusSnapshot &out) const;
+    StorageSyncStatus file_status(ExportEndpoint endpoint) const;
     ExportSleepHqStatusSnapshot sleephq_status() const;
 #if AC_STACK_PROFILE_ENABLED
     uint32_t stack_high_water_bytes() const;

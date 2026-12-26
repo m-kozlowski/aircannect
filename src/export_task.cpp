@@ -36,9 +36,7 @@ struct ExportTask::Runtime {
     PublishedInputs inputs;
     PublishedInputs input_snapshot;
     ExportTaskControlSnapshot control_status;
-    ExportSmbStatusSnapshot smb_status;
-    ExportSleepHqStatusSnapshot sleephq_status;
-    ExportConnectionResult test_result;
+    ExportStatusSnapshot published;
     bool task_stack_external = false;
 };
 
@@ -65,6 +63,7 @@ bool ExportTask::begin(const ExportEndpointConfig &config,
 
     runtime_ = new (memory) Runtime();
     runtime_->inputs.config = config;
+    runtime_->input_snapshot.config = config;
     runtime_->sleephq.set_oximetry_sources(originals, saved_sensor);
 
     for (auto *engine : {&runtime_->smb, &runtime_->nfs}) {
@@ -397,7 +396,7 @@ void ExportTask::finish_command(const Command &command, bool failed) {
     if ((failed || command.request.test) && status_lock_ &&
         xSemaphoreTake(status_lock_, portMAX_DELAY) == pdTRUE) {
         if (failed) runtime_->control_status.command_failures++;
-        if (command.request.test) runtime_->test_result = command.request.test->result;
+        if (command.request.test) runtime_->published.test = command.request.test->result;
         xSemaphoreGive(status_lock_);
     }
 }
@@ -479,45 +478,34 @@ bool ExportTask::publish_work_claim() {
 void ExportTask::publish_status() {
     if (!runtime_) return;
 
-    bool command_pending = false;
-    char smb_endpoint[AC_SMB_EXPORT_ENDPOINT_MAX] = {};
-    char sleephq_team_id[AC_SLEEPHQ_ID_MAX] = {};
-    char sleephq_device_id[AC_SLEEPHQ_ID_MAX] = {};
-    if (lock_inputs()) {
-        command_pending =
-            runtime_->inputs.command.sequence != 0;
-        copy_cstr(smb_endpoint, sizeof(smb_endpoint),
-                  runtime_->inputs.config.smb.endpoint);
-        copy_cstr(sleephq_team_id, sizeof(sleephq_team_id),
-                  runtime_->inputs.config.sleephq.team_id);
-        copy_cstr(sleephq_device_id, sizeof(sleephq_device_id),
-                  runtime_->inputs.config.sleephq.device_id);
-        unlock_inputs();
-    }
+    if (!lock_inputs()) return;
+    const bool command_pending = runtime_->inputs.command.sequence != 0;
+    unlock_inputs();
+
     if (!status_lock_ ||
         xSemaphoreTake(status_lock_, pdMS_TO_TICKS(20)) != pdTRUE) {
         return;
     }
 
     ExportTaskControlSnapshot &control = runtime_->control_status;
-    ExportSmbStatusSnapshot &smb = runtime_->smb_status;
-    ExportSleepHqStatusSnapshot &sleephq = runtime_->sleephq_status;
+    auto &published = runtime_->published;
+    const auto &shq = runtime_->input_snapshot.config.sleephq;
 
     control.initialized = true;
     control.task_started = task_ != nullptr;
     control.network_ready = network_ready_;
     control.runtime_blocked = runtime_blocked_;
     control.command_pending = command_pending;
-    copy_cstr(smb.smb_endpoint, sizeof(smb.smb_endpoint),
-              smb_endpoint);
-    copy_cstr(sleephq.sleephq_team_id,
-              sizeof(sleephq.sleephq_team_id),
-              sleephq_team_id);
-    copy_cstr(sleephq.sleephq_device_id,
-              sizeof(sleephq.sleephq_device_id),
-              sleephq_device_id);
-    smb.sync = runtime_->smb.status();
-    sleephq.sync = runtime_->sleephq.status();
+
+    published.smb = runtime_->smb.status();
+    published.nfs = runtime_->nfs.status();
+    published.sleephq.sync = runtime_->sleephq.status();
+    published.sleephq.enabled = shq.enabled;
+
+    copy_cstr(published.sleephq.sleephq_team_id,
+              sizeof(published.sleephq.sleephq_team_id), shq.team_id);
+    copy_cstr(published.sleephq.sleephq_device_id,
+              sizeof(published.sleephq.sleephq_device_id), shq.device_id);
 
     control.active = false;
     control.busy = command_pending;
@@ -584,23 +572,23 @@ ExportTaskControlSnapshot ExportTask::control_snapshot() const {
     return out;
 }
 
-ExportStatusSnapshot ExportTask::status_snapshot() const {
-    ExportStatusSnapshot out;
-    if (runtime_ && status_lock_ &&
-        xSemaphoreTake(status_lock_, pdMS_TO_TICKS(20)) == pdTRUE) {
-        out.smb = runtime_->smb_status;
-        out.sleephq = runtime_->sleephq_status;
-        out.test = runtime_->test_result;
-        xSemaphoreGive(status_lock_);
+bool ExportTask::status_snapshot(ExportStatusSnapshot &out) const {
+    if (!runtime_ || !status_lock_ ||
+        xSemaphoreTake(status_lock_, pdMS_TO_TICKS(20)) != pdTRUE) {
+        return false;
     }
-    return out;
+
+    out = runtime_->published;
+    xSemaphoreGive(status_lock_);
+    return true;
 }
 
-ExportSmbStatusSnapshot ExportTask::smb_status() const {
-    ExportSmbStatusSnapshot out;
+StorageSyncStatus ExportTask::file_status(ExportEndpoint endpoint) const {
+    StorageSyncStatus out;
     if (runtime_ && status_lock_ &&
         xSemaphoreTake(status_lock_, pdMS_TO_TICKS(20)) == pdTRUE) {
-        out = runtime_->smb_status;
+        if (endpoint == ExportEndpoint::Smb) out = runtime_->published.smb;
+        if (endpoint == ExportEndpoint::Nfs) out = runtime_->published.nfs;
         xSemaphoreGive(status_lock_);
     }
     return out;
@@ -610,7 +598,7 @@ ExportSleepHqStatusSnapshot ExportTask::sleephq_status() const {
     ExportSleepHqStatusSnapshot out;
     if (runtime_ && status_lock_ &&
         xSemaphoreTake(status_lock_, pdMS_TO_TICKS(20)) == pdTRUE) {
-        out = runtime_->sleephq_status;
+        out = runtime_->published.sleephq;
         xSemaphoreGive(status_lock_);
     }
     return out;

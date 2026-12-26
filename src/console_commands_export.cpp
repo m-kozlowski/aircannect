@@ -17,13 +17,17 @@ void print_uint64(Print &out, uint64_t value) {
     out.print(buffer);
 }
 
-void handle_smb(Print &out, String rest, ExportCoordinator &exports) {
+void handle_file_sync(Print &out, String rest, ExportCoordinator &exports,
+                      ExportEndpoint endpoint) {
+    const bool nfs = endpoint == ExportEndpoint::Nfs;
+    const char *tag = nfs ? "[NFS] " : "[SMB] ";
     trim_inplace(rest);
     to_lower_inplace(rest);
 
     if (!rest.length() || rest == "status") {
-        const StorageSyncStatus status = exports.smb_status();
-        out.print("[SMB] state=");
+        const auto status = exports.file_status(endpoint);
+        out.print(tag);
+        out.print("state=");
         out.print(storage_sync_state_name(status.state));
         out.print(" configured=");
         out.print(status.configured ? "yes" : "no");
@@ -38,9 +42,12 @@ void handle_smb(Print &out, String rest, ExportCoordinator &exports) {
             out.print(reason);
         }
         out.print(" endpoint=");
-        out.print(status.endpoint_set ? "set" : "--");
-        out.print(" user=");
-        out.print(status.user_set ? "set" : "--");
+        out.print(status.endpoint[0] ? "set" : "--");
+        if (!nfs) {
+            out.print(" user=");
+            out.print(status.user_set ? "set" : "--");
+        }
+
         out.print(" last_verify=");
         print_uint64(out, status.last_verify_epoch);
         out.print(" last_sync=");
@@ -71,27 +78,21 @@ void handle_smb(Print &out, String rest, ExportCoordinator &exports) {
         return;
     }
 
-    if (rest == "verify" || rest == "check") {
+    const bool verify = rest == "verify" || rest == "check";
+    if (verify || rest == "run") {
+        const auto operation = verify ? ExportOperation::Reconcile : ExportOperation::Sync;
         const char *error = nullptr;
-        const bool queued = exports.request(
-            {ExportEndpoint::Smb, ExportOperation::Reconcile, ExportReason::Manual}, &error);
+        const bool queued = exports.request({endpoint, operation, ExportReason::Manual}, &error);
 
-        out.print("[SMB] verify ");
+        out.print(tag);
+        out.print(verify ? "verify " : "sync ");
         out.println(queued ? "queued" : error ? error : "rejected");
         return;
     }
 
-    if (rest == "run") {
-        const bool queued = exports.request(
-            {ExportEndpoint::Smb, ExportOperation::Sync, ExportReason::Manual});
-
-        out.print("[SMB] sync ");
-        out.println(queued ? "queued" : "rejected");
-        return;
-    }
-
-    print_unknown_command(out, "SMB",
-                          "sync smb status, sync smb verify, sync smb run");
+    print_unknown_command(out, nfs ? "NFS" : "SMB",
+                          nfs ? "sync nfs status, sync nfs verify, sync nfs run"
+                              : "sync smb status, sync smb verify, sync smb run");
 }
 
 void handle_sleephq(Print &out,
@@ -101,7 +102,7 @@ void handle_sleephq(Print &out,
     to_lower_inplace(rest);
 
     if (!rest.length() || rest == "status") {
-        const SleepHqSyncStatus status = exports.sleephq_status();
+        const auto status = exports.sleephq_snapshot().sync;
         out.print("[SLEEPHQ] state=");
         out.print(sleephq_sync_state_name(status.state));
         out.print(" configured=");
@@ -208,8 +209,9 @@ void handle_sleephq(Print &out,
 void handle_sync(Print &out, String rest, ExportCoordinator &exports) {
     trim_inplace(rest);
 
-    if (!rest.length()) {
-        handle_smb(out, "status", exports);
+    if (!rest.length() || rest.equalsIgnoreCase("status")) {
+        handle_file_sync(out, "status", exports, ExportEndpoint::Smb);
+        handle_file_sync(out, "status", exports, ExportEndpoint::Nfs);
         handle_sleephq(out, "status", exports);
         return;
     }
@@ -221,13 +223,10 @@ void handle_sync(Print &out, String rest, ExportCoordinator &exports) {
 
     String action = rest.substring(position);
     trim_inplace(action);
-    if (endpoint == "status" && !action.length()) {
-        handle_smb(out, "status", exports);
-        handle_sleephq(out, "status", exports);
-        return;
-    }
-    if (endpoint == "smb") {
-        handle_smb(out, action, exports);
+
+    if (endpoint == "smb" || endpoint == "nfs") {
+        handle_file_sync(out, action, exports,
+                         endpoint == "nfs" ? ExportEndpoint::Nfs : ExportEndpoint::Smb);
         return;
     }
     if (endpoint == "sleephq") {
@@ -236,7 +235,7 @@ void handle_sync(Print &out, String rest, ExportCoordinator &exports) {
     }
 
     print_unknown_command(out, "SYNC",
-                          "sync status, sync smb ..., sync sleephq ...");
+                          "sync status, sync smb ..., sync nfs ..., sync sleephq ...");
 }
 
 }  // namespace

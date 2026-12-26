@@ -79,7 +79,7 @@ hostname, use `http://<hostname>.local/`.
 
 Default login: `admin` / `aircannect`. If you used SoftAP setup, you are already
 in the wizard. A fresh device walks through Wi-Fi and hostname, the AS11
-connection, time, access credentials, SMB, and SleepHQ. Every step is optional.
+connection, time, access credentials, SMB, SleepHQ, and NFS. Every step is optional.
 Open `http://aircannect.local/wizard` to run it again without resetting the stored
 configuration.
 

@@ -129,6 +129,7 @@ DisplaySnapshot compose_display_snapshot(
     }
 
     out.smb = display_state(exports.endpoint(ExportEndpoint::Smb));
+    out.nfs = display_state(exports.endpoint(ExportEndpoint::Nfs));
     out.sleephq = display_state(exports.endpoint(ExportEndpoint::SleepHq));
 
     out.storage_low_space = system.storage_low_space;

@@ -32,6 +32,11 @@ struct NfsExportConfig {
     bool operator==(const NfsExportConfig &other) const;
 };
 
+static constexpr size_t AC_FILE_EXPORT_ENDPOINT_MAX =
+    sizeof(NfsExportConfig::host) + sizeof(NfsExportConfig::export_path) +
+    sizeof(NfsExportConfig::directory);
+static_assert(AC_FILE_EXPORT_ENDPOINT_MAX >= AC_SMB_EXPORT_ENDPOINT_MAX);
+
 struct SleepHqExportConfig {
     bool enabled = true;
     char client_id[AC_SLEEPHQ_SECRET_MAX] = {};

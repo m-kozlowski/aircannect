@@ -39,7 +39,7 @@ private:
     struct Session;
 
     NfsExportConfig config_;
-    char endpoint_[sizeof(config_.host) + sizeof(config_.export_path) + sizeof(config_.directory)] = {};
+    char endpoint_[AC_FILE_EXPORT_ENDPOINT_MAX] = {};
     StorageRemoteHost resolver_;
     Session *session_ = nullptr;
 };

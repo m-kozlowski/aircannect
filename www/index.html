@@ -485,87 +485,48 @@
               </div>
             </div>
 
-            <div class="card">
-              <div class="card-head">
-                <span class="label" data-i18n="ui.smb.sync"></span>
-                <span class="badge" id="edfSyncBadge">--</span>
-              </div>
-              <div class="row">
-                <label data-i18n="ui.endpoint"></label>
-                <span class="value wrap" id="edfSyncEndpoint">--</span>
-              </div>
-              <div class="row">
-                <label data-i18n="ui.status"></label>
-                <span class="value wrap" id="edfSyncResult">--</span>
-              </div>
-              <div class="row">
-                <label data-i18n="ui.last.sync"></label>
-                <span class="value wrap" id="edfSyncLast">--</span>
-              </div>
-              <div class="row">
-                <label data-i18n="ui.last.check"></label>
-                <span class="value wrap" id="edfSyncCheck">--</span>
-              </div>
-              <div class="row">
-                <label data-i18n="ui.activity"></label>
-                <span class="value wrap" id="edfSyncCurrent">--</span>
-              </div>
-              <div class="btns">
-                <button class="btn primary" id="edfSyncBtn" data-action="sync.smb-start" data-i18n="ui.sync.smb"></button>
-                <button class="btn" id="edfVerifyBtn" data-action="sync.smb-verify" data-i18n="ui.verify.share"></button>
-                <button class="btn" id="edfSmbEditBtn" data-action="config.endpoint-toggle" data-value="smb" data-i18n="ui.edit"></button>
-              </div>
-              <div class="msg" id="edfSmbMsg"></div>
-              <div class="endpoint-config" id="edfSmbConfig" hidden>
-                <div id="edfSmbConfigFields"></div>
-                <div class="btns">
-                  <button class="btn primary" id="edfSmbSaveBtn" data-action="config.endpoint-save" data-value="smb" data-i18n="ui.save"></button>
-                  <button class="btn" data-action="config.endpoint-cancel" data-value="smb" data-i18n="ui.cancel"></button>
+            <template id="edfExportCard">
+              <div class="card">
+                <div class="card-head">
+                  <span class="label" data-status="Title"></span>
+                  <span class="badge" data-status="Badge">--</span>
                 </div>
-                <div class="msg" id="edfSmbConfigMsg"></div>
-              </div>
-            </div>
-
-            <div class="card">
-              <div class="card-head">
-                <span class="label" data-i18n="ui.sleephq.sync"></span>
-                <span class="badge" id="edfSleepHqBadge">--</span>
-              </div>
-              <div class="row">
-                <label data-i18n="ui.endpoint"></label>
-                <span class="value wrap" id="edfSleepHqEndpoint">--</span>
-              </div>
-              <div class="row">
-                <label data-i18n="ui.status"></label>
-                <span class="value wrap" id="edfSleepHqResult">--</span>
-              </div>
-              <div class="row">
-                <label data-i18n="ui.last.sync"></label>
-                <span class="value wrap" id="edfSleepHqLast">--</span>
-              </div>
-              <div class="row">
-                <label data-i18n="ui.last.check"></label>
-                <span class="value wrap" id="edfSleepHqCheck">--</span>
-              </div>
-              <div class="row">
-                <label data-i18n="ui.activity"></label>
-                <span class="value wrap" id="edfSleepHqCurrent">--</span>
-              </div>
-              <div class="btns">
-                <button class="btn primary" id="edfSleepHqSyncBtn" data-action="sync.sleephq-start" data-i18n="ui.sync.sleephq"></button>
-                <button class="btn" id="edfSleepHqCheckBtn" data-action="sync.sleephq-check" data-i18n="ui.check.account"></button>
-                <button class="btn" id="edfSleepHqEditBtn" data-action="config.endpoint-toggle" data-value="sleephq" data-i18n="ui.edit"></button>
-              </div>
-              <div class="msg" id="edfSleepHqMsg"></div>
-              <div class="endpoint-config" id="edfSleepHqConfig" hidden>
-                <div id="edfSleepHqConfigFields"></div>
-                <div class="btns">
-                  <button class="btn primary" id="edfSleepHqSaveBtn" data-action="config.endpoint-save" data-value="sleephq" data-i18n="ui.save"></button>
-                  <button class="btn" data-action="config.endpoint-cancel" data-value="sleephq" data-i18n="ui.cancel"></button>
+                <div class="row">
+                  <label data-i18n="ui.endpoint"></label>
+                  <span class="value wrap" data-status="Endpoint">--</span>
                 </div>
-                <div class="msg" id="edfSleepHqConfigMsg"></div>
+                <div class="row">
+                  <label data-i18n="ui.status"></label>
+                  <span class="value wrap" data-status="Result">--</span>
+                </div>
+                <div class="row">
+                  <label data-i18n="ui.last.sync"></label>
+                  <span class="value wrap" data-status="Last">--</span>
+                </div>
+                <div class="row">
+                  <label data-i18n="ui.last.check"></label>
+                  <span class="value wrap" data-status="Check">--</span>
+                </div>
+                <div class="row">
+                  <label data-i18n="ui.activity"></label>
+                  <span class="value wrap" data-status="Current">--</span>
+                </div>
+                <div class="btns">
+                  <button class="btn primary" data-action="sync.start" disabled></button>
+                  <button class="btn" data-action="sync.verify" disabled></button>
+                  <button class="btn" data-control="EditBtn" data-action="config.endpoint-toggle" data-i18n="ui.edit"></button>
+                </div>
+                <div class="msg" data-control="Msg"></div>
+                <div class="endpoint-config" data-control="Config" hidden>
+                  <div data-control="ConfigFields"></div>
+                  <div class="btns">
+                    <button class="btn primary" data-control="SaveBtn" data-action="config.endpoint-save" data-i18n="ui.save"></button>
+                    <button class="btn" data-action="config.endpoint-cancel" data-i18n="ui.cancel"></button>
+                  </div>
+                  <div class="msg" data-control="ConfigMsg"></div>
+                </div>
               </div>
-            </div>
+            </template>
           </div>
         </section>
 

@@ -57,6 +57,7 @@ struct DisplaySnapshot {
     DisplayWifiState wifi = DisplayWifiState::Offline;
     char wifi_value[DISPLAY_WIFI_VALUE_MAX] = {};
     DisplayExportState smb = DisplayExportState::Disabled;
+    DisplayExportState nfs = DisplayExportState::Disabled;
     DisplayExportState sleephq = DisplayExportState::Disabled;
 
     bool storage_low_space = false;

@@ -15,17 +15,16 @@
 namespace aircannect {
 namespace {
 
-static constexpr size_t SMB_STATUS_JSON_RESERVE = 1536;
+static constexpr size_t FILE_STATUS_JSON_RESERVE = 1536;
 static constexpr size_t SLEEPHQ_STATUS_JSON_RESERVE = 1024;
 
-void append_smb_sync_json(LargeTextBuffer &json,
-                          const ExportSmbStatusSnapshot &snapshot) {
-    const StorageSyncStatus &status = snapshot.sync;
+void append_file_sync_json(LargeTextBuffer &json,
+                           const StorageSyncStatus &status) {
     json_add_bool(json, "ok", true, false);
     json_add_string(json, "state", storage_sync_state_name(status.state));
     json_add_bool(json, "enabled", status.enabled);
     json_add_bool(json, "configured", status.configured);
-    json_add_string(json, "endpoint", snapshot.smb_endpoint);
+    json_add_string(json, "endpoint", status.endpoint);
     json_add_bool(json, "network_available", status.network_available);
     json_add_bool(json, "pending", status.pending);
     json_add_bool(json, "last_run_verify", status.last_run_verify);
@@ -70,19 +69,19 @@ void append_smb_sync_json(LargeTextBuffer &json,
 }
 
 void append_sleephq_sync_json(LargeTextBuffer &json,
-                              const SleepHqSyncStatus &status,
-                              const char *configured_team_id,
-                              const char *device_id) {
+                              const ExportSleepHqStatusSnapshot &snapshot) {
+    const auto &status = snapshot.sync;
     json_add_bool(json, "ok", true, false);
     json_add_string(json, "state", sleephq_sync_state_name(status.state));
+    json_add_bool(json, "enabled", snapshot.enabled);
     json_add_bool(json, "configured", status.configured);
     json_add_bool(json, "network_available", status.network_available);
     json_add_bool(json, "pending", status.pending);
     json_add_string(json, "pending_reason", status.pending_reason);
     json_add_string(json, "error", status.last_error);
     json_add_string(json, "current_path", status.current_path);
-    json_add_string(json, "configured_team_id", configured_team_id);
-    json_add_string(json, "device_id", device_id);
+    json_add_string(json, "configured_team_id", snapshot.sleephq_team_id);
+    json_add_string(json, "device_id", snapshot.sleephq_device_id);
     json_add_string(json, "masks_error", status.masks ? status.masks->error : "");
     json += ",\"masks\":";
     if (status.masks && !status.masks->error[0]) {
@@ -166,51 +165,47 @@ bool ExportHttpController::begin(ExportCoordinator &coordinator, ReportTask &rep
 }
 
 void ExportHttpController::register_routes(HttpRouteRegistry &server) {
-    server.on(AsyncURIMatcher::exact("/api/storage/sync/start"), HTTP_POST,
-              [this](AsyncWebServerRequest *request) {
-        send_smb_sync_start(request);
-    });
+    const auto register_sync = [&](const String &base, ExportEndpoint endpoint) {
+        server.on(AsyncURIMatcher::exact(base + "/start"), HTTP_POST,
+                  [this, endpoint](AsyncWebServerRequest *request) {
+            send_request(request, endpoint, ExportOperation::Sync);
+        });
 
-    server.on(AsyncURIMatcher::exact("/api/storage/sync/verify"), HTTP_POST,
-              [this](AsyncWebServerRequest *request) {
-        send_smb_sync_verify(request);
-    });
+        const bool account = endpoint == ExportEndpoint::SleepHq;
+        const auto verify = account ? ExportOperation::Check : ExportOperation::Reconcile;
 
-    server.on(AsyncURIMatcher::exact("/api/storage/sync/status"), HTTP_GET,
-              [this](AsyncWebServerRequest *request) {
-        send_smb_sync_status(request);
-    });
+        server.on(AsyncURIMatcher::exact(base + (account ? "/check" : "/verify")), HTTP_POST,
+                  [this, endpoint, verify](AsyncWebServerRequest *request) {
+            send_request(request, endpoint, verify);
+        });
 
-    server.on(AsyncURIMatcher::exact("/api/sleephq/sync/start"), HTTP_POST,
-              [this](AsyncWebServerRequest *request) {
-        send_sleephq_sync_start(request);
-    });
+        server.on(AsyncURIMatcher::exact(base + "/status"), HTTP_GET,
+                  [this, endpoint](AsyncWebServerRequest *request) {
+            if (endpoint == ExportEndpoint::SleepHq) send_sleephq_sync_status(request);
+            else send_file_status(request, endpoint);
+        });
+    };
 
-    server.on(AsyncURIMatcher::exact("/api/sleephq/sync/check"), HTTP_POST,
-              [this](AsyncWebServerRequest *request) {
-        send_sleephq_sync_check(request);
-    });
-
-    server.on(AsyncURIMatcher::exact("/api/sleephq/sync/status"), HTTP_GET,
-              [this](AsyncWebServerRequest *request) {
-        send_sleephq_sync_status(request);
-    });
+    register_sync("/api/storage/sync", ExportEndpoint::Smb);
+    register_sync("/api/nfs/sync", ExportEndpoint::Nfs);
+    register_sync("/api/sleephq/sync", ExportEndpoint::SleepHq);
 }
 
-bool ExportHttpController::build_status_snapshot(
-    LargeTextBuffer &json) const {
-    if (!coordinator_) return false;
+bool ExportHttpController::build_status_snapshot(LargeTextBuffer &json) {
+    if (!snapshot_) snapshot_.reset(LargeObject::create<ExportStatusSnapshot>());
+    if (!coordinator_ || !snapshot_ || !coordinator_->endpoint_status_snapshot(*snapshot_)) {
+        return false;
+    }
 
-    const ExportStatusSnapshot status =
-        coordinator_->endpoint_status_snapshot();
-
+    const auto &status = *snapshot_;
     json.clear();
     json = "{\"smb\":{";
-    append_smb_sync_json(json, status.smb);
+    append_file_sync_json(json, status.smb);
+    json += "},\"nfs\":{";
+    append_file_sync_json(json, status.nfs);
     json += "},\"sleephq\":{";
-    append_sleephq_sync_json(json, status.sleephq.sync,
-                             status.sleephq.sleephq_team_id,
-                             status.sleephq.sleephq_device_id);
+    append_sleephq_sync_json(json, status.sleephq);
+
     if (status.test.id) {
         json += "},\"test\":{";
         json_add_uint64(json, "id", status.test.id, false);
@@ -221,27 +216,9 @@ bool ExportHttpController::build_status_snapshot(
     return !json.overflowed();
 }
 
-void ExportHttpController::send_smb_sync_start(
-    AsyncWebServerRequest *request) const {
-    if (!coordinator_) {
-        request->send(503, "application/json",
-                      "{\"ok\":false,\"error\":\"sync_unavailable\"}");
-        return;
-    }
-
-    if (!coordinator_->request(
-            {ExportEndpoint::Smb, ExportOperation::Sync, ExportReason::Manual})) {
-        request->send(409, "application/json",
-                      "{\"ok\":false,\"error\":\"sync_not_ready\"}");
-        return;
-    }
-
-    request->send(202, "application/json",
-                  "{\"ok\":true,\"queued\":true}");
-}
-
-void ExportHttpController::send_smb_sync_verify(
-    AsyncWebServerRequest *request) const {
+void ExportHttpController::send_request(AsyncWebServerRequest *request,
+                                        ExportEndpoint endpoint,
+                                        ExportOperation operation) const {
     if (!coordinator_) {
         request->send(503, "application/json",
                       "{\"ok\":false,\"error\":\"sync_unavailable\"}");
@@ -249,72 +226,34 @@ void ExportHttpController::send_smb_sync_verify(
     }
 
     const char *error = nullptr;
-    if (!coordinator_->request(
-            {ExportEndpoint::Smb, ExportOperation::Reconcile, ExportReason::Manual}, &error)) {
-        auto response = http_json_error_response(409, error ? error : "sync_not_ready");
+    if (!coordinator_->request({endpoint, operation, ExportReason::Manual}, &error)) {
+        if (!error) error = operation == ExportOperation::Check ? "check_not_ready" : "sync_not_ready";
+
+        auto response = http_json_error_response(409, error);
         if (response) request->send(response.release());
         else request->send(503);
         return;
     }
 
-    request->send(202, "application/json",
+    request->send(endpoint == ExportEndpoint::SleepHq ? 200 : 202, "application/json",
                   "{\"ok\":true,\"queued\":true}");
 }
 
-void ExportHttpController::send_smb_sync_status(
-    AsyncWebServerRequest *request) const {
+void ExportHttpController::send_file_status(AsyncWebServerRequest *request,
+                                            ExportEndpoint endpoint) const {
     if (!coordinator_) {
         request->send(503, "application/json",
                       "{\"ok\":false,\"error\":\"sync_unavailable\"}");
         return;
     }
 
-    const ExportSmbStatusSnapshot snapshot = coordinator_->smb_snapshot();
     LargeTextBuffer json;
-    json.reserve(SMB_STATUS_JSON_RESERVE);
+    json.reserve(FILE_STATUS_JSON_RESERVE);
     json = "{";
-    append_smb_sync_json(json, snapshot);
+    append_file_sync_json(json, coordinator_->file_status(endpoint));
     json += '}';
 
     (void)send_status_json(request, json);
-}
-
-void ExportHttpController::send_sleephq_sync_start(
-    AsyncWebServerRequest *request) const {
-    if (!coordinator_) {
-        request->send(503, "application/json",
-                      "{\"ok\":false,\"error\":\"sleephq_unavailable\"}");
-        return;
-    }
-
-    if (!coordinator_->request(
-            {ExportEndpoint::SleepHq, ExportOperation::Sync, ExportReason::Manual})) {
-        request->send(409, "application/json",
-                      "{\"ok\":false,\"error\":\"sync_not_ready\"}");
-        return;
-    }
-
-    request->send(200, "application/json",
-                  "{\"ok\":true,\"queued\":true}");
-}
-
-void ExportHttpController::send_sleephq_sync_check(
-    AsyncWebServerRequest *request) const {
-    if (!coordinator_) {
-        request->send(503, "application/json",
-                      "{\"ok\":false,\"error\":\"sleephq_unavailable\"}");
-        return;
-    }
-
-    if (!coordinator_->request(
-            {ExportEndpoint::SleepHq, ExportOperation::Check, ExportReason::Manual})) {
-        request->send(409, "application/json",
-                      "{\"ok\":false,\"error\":\"check_not_ready\"}");
-        return;
-    }
-
-    request->send(200, "application/json",
-                  "{\"ok\":true,\"queued\":true}");
 }
 
 void ExportHttpController::send_sleephq_sync_status(
@@ -327,13 +266,10 @@ void ExportHttpController::send_sleephq_sync_status(
 
     const ExportSleepHqStatusSnapshot snapshot =
         coordinator_->sleephq_snapshot();
-    const SleepHqSyncStatus &status = snapshot.sync;
     LargeTextBuffer json;
     json.reserve(SLEEPHQ_STATUS_JSON_RESERVE);
     json = "{";
-    append_sleephq_sync_json(json, status,
-                             snapshot.sleephq_team_id,
-                             snapshot.sleephq_device_id);
+    append_sleephq_sync_json(json, snapshot);
     if (request->hasParam("sources")) {
         json += ",\"oximetry_sources\":[";
         OximetrySensorDevice known[AC_OXIMETRY_SENSOR_MAX_KNOWN];

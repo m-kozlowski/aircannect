@@ -485,9 +485,13 @@ bool StorageNfsClient::update_config(const ExportEndpointConfig &config,
     if (config_ == config.nfs) return false;
     config_ = config.nfs;
 
-    const bool separate = config_.directory[0] && strcmp(config_.export_path, "/");
-    snprintf(endpoint_, sizeof(endpoint_), "%s:%s%s%s", config_.host,
-             config_.export_path, separate ? "/" : "", config_.directory);
+    if (config_.host[0] && config_.export_path[0]) {
+        const bool separate = config_.directory[0] && strcmp(config_.export_path, "/");
+        snprintf(endpoint_, sizeof(endpoint_), "%s:%s%s%s", config_.host,
+                 config_.export_path, separate ? "/" : "", config_.directory);
+    } else {
+        endpoint_[0] = '\0';
+    }
 
     target.endpoint = endpoint_;
     target.enabled = config_.enabled;

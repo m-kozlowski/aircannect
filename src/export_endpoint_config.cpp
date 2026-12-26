@@ -11,7 +11,7 @@ ExportEndpointConfig make_export_endpoint_config(
     const AppConfigData &config) {
     ExportEndpointConfig out;
 
-    out.smb.enabled = config.smb_enabled && config.smb_endpoint.length() != 0;
+    out.smb.enabled = config.smb_enabled;
     copy_cstr(out.smb.endpoint,
               sizeof(out.smb.endpoint),
               config.smb_endpoint.c_str());

@@ -214,7 +214,7 @@ to the Wi-Fi gateway and retries with backoff.
 | `log_ota` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | OTA log category level. |
 | `log_oxi` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | Oximetry log category level. |
 | `log_storage` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | Storage log category level. |
-| `log_export` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | Export coordination, SMB, and SleepHQ log category level. |
+| `log_export` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | Log level for SMB, NFS, and SleepHQ exports. |
 | `log_report` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | Report log category level. |
 | `log_edf` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | EDF capture/report log category level. |
 | `log_config` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | Configuration log category level. |

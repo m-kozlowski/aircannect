@@ -490,7 +490,8 @@ void ConfigHttpController::register_routes(HttpRouteRegistry &server) {
 
     for (size_t i = 0; i < SectionCount; ++i) {
         const AppConfigGroup group = static_cast<AppConfigGroup>(i);
-        if (group == AppConfigGroup::Smb || group == AppConfigGroup::SleepHq) {
+        if (group == AppConfigGroup::Smb || group == AppConfigGroup::Nfs ||
+            group == AppConfigGroup::SleepHq) {
             String test = "/api/onboarding/test/";
             test += app_config_group_id(group);
             server.on(AsyncURIMatcher::exact(test), HTTP_POST,
@@ -612,13 +613,16 @@ void ConfigHttpController::execute(Command &command) {
     if (testing) {
         auto draft = config_->prepare_transaction();
         if (!draft.valid() || draft.result().accepted_fields != root.size()) {
-            publish_update_result(command.update_revision, false, config_->revision(), "invalid_value");
+            const char *error = draft.result().error;
+            publish_update_result(command.update_revision, false, config_->revision(),
+                                  error ? error : "invalid_value");
             return;
         }
 
-        const bool smb = command.test_group == AppConfigGroup::Smb;
-        ExportRequest work{smb ? ExportEndpoint::Smb : ExportEndpoint::SleepHq,
-                           ExportOperation::Check, ExportReason::ConnectionTest};
+        ExportRequest work;
+        work.operation = ExportOperation::Check;
+        work.reason = ExportReason::ConnectionTest;
+
         try {
             work.test = std::allocate_shared<ExportConnectionTest>(LargeAllocator<ExportConnectionTest>());
         } catch (const std::bad_alloc &) {
@@ -627,8 +631,24 @@ void ConfigHttpController::execute(Command &command) {
         }
 
         const auto candidate = make_export_endpoint_config(draft.data());
-        if (smb) work.test->config.smb = candidate.smb;
-        else work.test->config.sleephq = candidate.sleephq;
+        switch (command.test_group) {
+            case AppConfigGroup::Smb:
+                work.endpoint = ExportEndpoint::Smb;
+                work.test->config.smb = candidate.smb;
+                break;
+            case AppConfigGroup::Nfs:
+                work.endpoint = ExportEndpoint::Nfs;
+                work.test->config.nfs = candidate.nfs;
+                break;
+            case AppConfigGroup::SleepHq:
+                work.endpoint = ExportEndpoint::SleepHq;
+                work.test->config.sleephq = candidate.sleephq;
+                break;
+            default:
+                publish_update_result(command.update_revision, false, config_->revision(), "invalid_group");
+                return;
+        }
+
         work.test->result.id = command.update_revision;
 
         const char *error = nullptr;

@@ -33,8 +33,8 @@ See [hardware](docs/hardware.md) for supported boards.
   - back up and restore therapy settings and AirCANnect configuration on SD
 - **Recording and sync**
   - record therapy and oximetry to ResMed-style EDF files on SD card
-  - automatically copy each night to a shared folder (SMB) on your PC, Mac, or
-    NAS, ready to import into OSCAR
+  - automatically copy each night to an SMB or NFS share on your PC, Mac,
+    or NAS, ready to import into OSCAR
   - automatically upload each night to SleepHQ
   - browse and download the recorded files in the Web UI
 - **Oximetry**

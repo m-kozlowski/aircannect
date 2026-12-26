@@ -21,21 +21,37 @@
     let storageRenameBusy = false;
     let storageUploadBusy = false;
     let storageUploadOperation = null;
-    let smbSyncBusy = false;
-    let smbSyncEnabled = false;
-    let smbSyncConfigured = false;
-    let smbSyncCompleteMessage = i18n.message("storage.smb_complete");
-    let sleepHqSyncBusy = false;
-    let sleepHqSyncConfigured = false;
-    let sleepHqSyncCompleteMessage = i18n.message("storage.shq_complete");
 
-    function storageErrorText(text, status) {
-      try {
-        const data = JSON.parse(text);
-        if (data && data.error) return data.error;
-      } catch (_) {}
-      return text || ("HTTP " + status);
+    function exportCard(id, name, prefix, base) {
+      const account = id === "sleephq";
+      const status = id === "smb" ? "edfSync" : prefix;
+      const template = document.getElementById("edfExportCard");
+      const card = template.content.firstElementChild.cloneNode(true);
+      i18n.translate(card);
+      card.querySelectorAll("[data-status]").forEach(node => node.id = status + node.dataset.status);
+      card.querySelectorAll("[data-control]").forEach(node => node.id = prefix + node.dataset.control);
+      card.querySelectorAll("[data-action]").forEach(node => node.dataset.value = id);
+
+      const start = card.querySelector('[data-action="sync.start"]');
+      const verify = card.querySelector('[data-action="sync.verify"]');
+      start.id = id === "smb" ? "edfSyncBtn" : prefix + "SyncBtn";
+      verify.id = id === "smb" ? "edfVerifyBtn" : prefix + "CheckBtn";
+      i18n.text(card.querySelector(".label"), i18n.message("ui.export.sync", {name}));
+      i18n.text(start, i18n.message("ui.sync.export", {name}));
+      i18n.text(verify, i18n.message(account ? "ui.check.account" : "ui.verify.share"));
+      template.before(card);
+
+      return {id, name, base, account, status, start, verify, msg: prefix + "Msg",
+        busy: false, configured: false, checking: false};
     }
+
+    const destinations = {
+      smb: exportCard("smb", "SMB", "edfSmb", "/api/storage/sync/"),
+      nfs: exportCard("nfs", "NFS", "edfNfs", "/api/nfs/sync/"),
+      sleephq: exportCard("sleephq", "SleepHQ", "edfSleepHq", "/api/sleephq/sync/"),
+    };
+
+    const storageErrorText = AirCANnect.http.responseError;
 
     async function fetchStorageList(path, offset, limit, refresh, signal) {
       const url = "/api/storage/list?path=" + encodeURIComponent(path) +
@@ -100,7 +116,7 @@
       const selected = storageSelectedNames.size;
       const storageJobBusy = storageArchiveBusy || storageDeleteBusy ||
         storageRenameBusy || storageUploadBusy || storageUsbState !== "local";
-      const exportBusy = smbSyncBusy || sleepHqSyncBusy;
+      const exportBusy = Object.values(destinations).some(target => target.busy);
       const archiveBusy = storageJobBusy || exportBusy;
       const destructiveBusy = storageJobBusy || exportBusy;
       const endpointBusy = storageJobBusy || exportBusy;
@@ -140,14 +156,9 @@
         const button = document.getElementById(id);
         if (button) button.disabled = storageUsbState !== "local" || unavailable;
       }
-      const syncBtn = document.getElementById("edfSyncBtn");
-      if (syncBtn) syncBtn.disabled = endpointBusy || !smbSyncEnabled || !smbSyncConfigured;
-      const verifyBtn = document.getElementById("edfVerifyBtn");
-      if (verifyBtn) verifyBtn.disabled = endpointBusy || !smbSyncEnabled || !smbSyncConfigured;
-      const sleepSyncBtn = document.getElementById("edfSleepHqSyncBtn");
-      if (sleepSyncBtn) sleepSyncBtn.disabled = endpointBusy || !sleepHqSyncConfigured;
-      const sleepCheckBtn = document.getElementById("edfSleepHqCheckBtn");
-      if (sleepCheckBtn) sleepCheckBtn.disabled = endpointBusy || !sleepHqSyncConfigured;
+      for (const target of Object.values(destinations)) {
+        target.start.disabled = target.verify.disabled = endpointBusy || !target.configured;
+      }
       document.querySelectorAll("[data-storage-action]").forEach((button) => {
         button.disabled = storageJobBusy ||
           ((button.dataset.storageAction === "archive" ||
@@ -494,16 +505,6 @@
       }
     }
 
-    function smbSyncSetBusy(busy) {
-      smbSyncBusy = !!busy;
-      storageSelectionUi();
-    }
-
-    function sleepHqSyncSetBusy(busy) {
-      sleepHqSyncBusy = !!busy;
-      storageSelectionUi();
-    }
-
     function runtimeAgeText(ms) {
       const status = AirCANnect.snapshots.read("status").data;
       const current = status && Number(status.uptime) > 0 ?
@@ -573,6 +574,7 @@
 
     function syncBadgeText(data, configured) {
       if (!data || data.ok === false) return "--";
+      if (data.enabled === false) return i18n.message("ui.off");
       if (!configured) return i18n.message("storage.setup");
       const state = data.state || "unknown";
       if (state === "working") return i18n.message("storage.syncing");
@@ -584,6 +586,7 @@
 
     function syncBadgeClass(data, configured) {
       const state = data && data.state ? data.state : "unknown";
+      if (data?.enabled === false) return "badge";
       if (state === "error") return "badge bad";
       if (!configured || state === "working" || state === "pending") {
         return "badge warn";
@@ -591,47 +594,51 @@
       return "badge good";
     }
 
-    async function queueSyncAction(url, startMessage, messageId,
-                                   inProgressMessage, setBusy, loadStatus) {
-      setBusy(true);
-      AirCANnect.ui.message(messageId, startMessage, true, false);
+    async function queueSyncAction(target, checking) {
+      const {name, msg, account} = target;
+      const action = checking ? (account ? "check" : "verify") : "start";
+      const message = checking ? (account ? "storage.shq_checking" : "storage.file_checking") :
+        "storage.export_starting";
+      target.checking = checking;
+      target.busy = true;
+      storageSelectionUi();
+      AirCANnect.ui.message(msg, i18n.message(message, {name}), true, false);
+
       try {
-        const response = await AirCANnect.http.request(url, {
-          method: "POST",
-          cache: "no-store",
-        });
+        const response = await AirCANnect.http.request(target.base + action, {method: "POST", cache: "no-store"});
         const text = await response.text();
-        if (!response.ok) {
-          throw new Error(storageErrorText(text, response.status));
-        }
+        if (!response.ok) throw new Error(storageErrorText(text, response.status));
       } catch (error) {
-        const current = await loadStatus();
-        if (syncStatusActive(current)) {
-          AirCANnect.ui.message(messageId, inProgressMessage, true, false);
-          return;
+        await loadSyncStatus(target);
+        if (target.busy) {
+          AirCANnect.ui.message(msg, i18n.message("storage.export_busy", {name}), true, false);
+        } else {
+          AirCANnect.ui.message(msg, i18n.error(error), false, true);
         }
-        setBusy(false);
-        AirCANnect.ui.message(messageId, i18n.error(error), false, true);
       }
     }
 
-    function smbFriendlyError(error) {
+    function fileSyncError(error) {
       const text = String(error || "");
       if (!text) return i18n.message("storage.sync_failed");
-      if (/timed out/i.test(text)) return i18n.message("storage.connection_timeout");
+      if (/3ERR_(ACCES|PERM|ROFS)/.test(text)) return i18n.message("storage.nfs_denied");
+      if (/3ERR_NOENT|nfs_directory_missing|nfs_not_directory/.test(text)) return i18n.message("storage.path_not_found");
+      if (/timed out|timeout/i.test(text)) return i18n.message("storage.connection_timeout");
       if (/auth|access|denied|logon/i.test(text)) return i18n.message("storage.authentication_failed");
       if (/resolve|address|host/i.test(text)) return i18n.message("storage.host_not_found");
       if (/No such file|not found|PATH_NOT_FOUND/i.test(text)) return i18n.message("storage.path_not_found");
       return text.replace(/^[a-z_]+:/i, "");
     }
 
-    function smbSyncCheckingShare(data) {
-      return !!data && data.pending_reason === "verify_recent";
+    function checkingShare(data) {
+      return data.pending_reason === "manual_reconcile" ||
+        data.pending_reason === "full_reconcile" ||
+        (data.state === "working" && data.last_run_reconcile);
     }
 
-    function smbSyncResultText(data) {
+    function fileSyncResultText(data, id) {
       if (!data || data.ok === false) return i18n.message("status.unavailable");
-      if (!data.enabled || !data.configured) return i18n.message("storage.configure_smb");
+      if (!data.configured) return i18n.message(id === "nfs" ? "storage.configure_nfs" : "storage.configure_smb");
       const state = data.state || "unknown";
       const seen = Number(data.files_seen) || 0;
       const uploaded = Number(data.files_uploaded) || 0;
@@ -640,7 +647,7 @@
       const verify = !!data.last_run_verify ||
         data.pending_reason === "startup_check";
       if (state === "working") {
-        if (smbSyncCheckingShare(data)) {
+        if (checkingShare(data)) {
           return seen ? i18n.message("storage.checking_share_count", {count: seen}) :
             i18n.message("storage.checking_share");
         }
@@ -649,7 +656,7 @@
           i18n.message("storage.starting_sync");
       }
       if (state === "pending") {
-        if (smbSyncCheckingShare(data)) {
+        if (checkingShare(data)) {
           return data.network_available ? i18n.message("storage.waiting_share") :
             i18n.message("storage.waiting_network");
         }
@@ -663,7 +670,7 @@
         const retry = retryInText(data.retry_due_ms);
         const age = runtimeAgeText(data.updated_ms);
         return i18n.message("storage.last_failed", {
-          age, error: smbFriendlyError(data.error || data.last_error), retry,
+          age, error: fileSyncError(data.error || data.last_error), retry,
         });
       }
       if (!data.started_ms) return i18n.message("storage.not_checked");
@@ -694,12 +701,12 @@
         i18n.message("status.ready");
     }
 
-    function smbSyncNowText(data) {
+    function fileSyncNowText(data) {
       if (!data || data.ok === false) return "--";
       if (!data.enabled || !data.configured) return "--";
       const state = data.state || "unknown";
       if (state === "working") {
-        if (smbSyncCheckingShare(data)) {
+        if (checkingShare(data)) {
           return data.current_path ? i18n.message("storage.checking_path", {path: data.current_path}) :
             i18n.message("storage.checking_share");
         }
@@ -707,19 +714,14 @@
         return data.current_path ? i18n.message("storage.syncing_path", {path: data.current_path}) : i18n.message("storage.syncing");
       }
       if (state === "pending") {
-        if (smbSyncCheckingShare(data)) {
-          return data.network_available ? i18n.message("status.queued") : i18n.message("storage.waiting_network");
-        }
-        if (data.pending_reason === "startup_check") {
-          return data.network_available ? i18n.message("status.queued") : i18n.message("storage.waiting_network");
-        }
+        if (!data.network_available) return i18n.message("storage.waiting_network");
         return i18n.message("status.queued");
       }
       if (state === "error") return retryInText(data.retry_due_ms) || "--";
       return "--";
     }
 
-    function smbSyncCheckText(data) {
+    function fileSyncCheckText(data) {
       if (!data || data.ok === false || !data.enabled || !data.configured) {
         return "--";
       }
@@ -744,82 +746,9 @@
       return text;
     }
 
-    function renderSmbSyncStatus(data) {
-      const configured = !!(data && data.enabled && data.configured);
-      AirCANnect.ui.text(
-        "edfSyncEndpoint", data && data.endpoint ? data.endpoint : "--");
-      AirCANnect.ui.text("edfSyncResult", smbSyncResultText(data));
-      AirCANnect.ui.text("edfSyncLast", syncLastText(data, configured));
-      AirCANnect.ui.text("edfSyncCheck", smbSyncCheckText(data));
-      AirCANnect.ui.text("edfSyncCurrent", smbSyncNowText(data));
-      const badge = document.getElementById("edfSyncBadge");
-      if (badge) {
-        i18n.text(badge, syncBadgeText(data, configured));
-        badge.className = syncBadgeClass(data, configured);
-      }
-    }
-
-    function applySmbSyncStatus(data) {
-      const wasActive = smbSyncBusy;
-      const active = syncStatusActive(data);
-      if (active && !wasActive) {
-        smbSyncCompleteMessage = data.pending_reason === "startup_check" ||
-          data.pending_reason === "verify_recent" || data.last_run_verify ?
-          i18n.message("storage.smb_checked") : i18n.message("storage.smb_complete");
-      }
-
-      smbSyncEnabled = !!(data && data.enabled);
-      smbSyncConfigured = !!(data && data.configured);
-      renderSmbSyncStatus(data);
-      smbSyncSetBusy(active);
-
-      if (data && data.state === "error") {
-        AirCANnect.ui.message("edfSmbMsg", data.error || i18n.message("storage.smb_failed"), false, true);
-      } else if (data && wasActive && !active && data.state === "idle") {
-        AirCANnect.ui.message("edfSmbMsg", smbSyncCompleteMessage, true, false);
-      }
-    }
-
-    async function loadSmbSyncStatus() {
-      try {
-        const response = await AirCANnect.http.request("/api/storage/sync/status", {cache: "no-store"});
-        const text = await response.text();
-        if (!response.ok) throw new Error(storageErrorText(text, response.status));
-        const data = JSON.parse(text);
-        applySmbSyncStatus(data);
-        return data;
-      } catch (error) {
-        smbSyncEnabled = false;
-        smbSyncConfigured = false;
-        AirCANnect.ui.text("edfSyncResult", i18n.error(error));
-        AirCANnect.ui.text("edfSyncLast", "--");
-        AirCANnect.ui.text("edfSyncCheck", "--");
-        AirCANnect.ui.text("edfSyncCurrent", "--");
-        smbSyncSetBusy(false);
-        return null;
-      }
-    }
-
-    async function smbQueueAction(url, startMessage, completeMessage) {
-      smbSyncCompleteMessage = completeMessage || i18n.message("storage.smb_complete");
-      await queueSyncAction(url, startMessage, "edfSmbMsg",
-        i18n.message("storage.smb_busy"), smbSyncSetBusy,
-        loadSmbSyncStatus);
-    }
-
-    async function smbStartSync() {
-      await smbQueueAction("/api/storage/sync/start",
-        i18n.message("storage.smb_starting"), i18n.message("storage.smb_complete"));
-    }
-
-    async function smbVerifyRecent() {
-      await smbQueueAction("/api/storage/sync/verify",
-        i18n.message("storage.smb_checking"), i18n.message("storage.smb_checked"));
-    }
-
     function sleepHqEndpointText(data) {
       if (!data || data.ok === false) return "--";
-      if (!data.configured) return i18n.message("storage.configure_shq");
+      if (!data.configured && data.enabled !== false) return i18n.message("storage.configure_shq");
       const team = data.team_id || data.configured_team_id;
       return team ? i18n.message("storage.team", {team: String(team)}) : i18n.message("storage.shq_account");
     }
@@ -896,77 +825,62 @@
       return "--";
     }
 
-    function renderSleepHqSyncStatus(data) {
-      const configured = !!(data && data.configured);
-      AirCANnect.ui.text("edfSleepHqEndpoint", sleepHqEndpointText(data));
-      AirCANnect.ui.text("edfSleepHqResult", sleepHqSyncResultText(data));
-      AirCANnect.ui.text("edfSleepHqLast", syncLastText(data, configured));
-      AirCANnect.ui.text("edfSleepHqCheck", sleepHqSyncCheckText(data));
-      AirCANnect.ui.text("edfSleepHqCurrent", sleepHqSyncNowText(data));
-      const badge = document.getElementById("edfSleepHqBadge");
-      if (badge) {
-        i18n.text(badge, syncBadgeText(data, configured));
-        badge.className = syncBadgeClass(data, configured);
-      }
-    }
-
-    function applySleepHqSyncStatus(data) {
-      const wasActive = sleepHqSyncBusy;
-      const active = syncStatusActive(data);
-      if (active && !wasActive) {
-        sleepHqSyncCompleteMessage = data.pending_reason === "startup_check" ?
-          i18n.message("storage.shq_checked") : i18n.message("storage.shq_complete");
+    function applySyncStatus(target, data) {
+      const {account, id, status, msg, name} = target;
+      const wasBusy = target.busy;
+      target.busy = syncStatusActive(data);
+      target.configured = !!data?.configured && data.enabled !== false;
+      if (target.busy && !wasBusy) {
+        target.checking = data.pending_reason === "startup_check" ||
+          checkingShare(data) || data.last_run_verify;
       }
 
-      sleepHqSyncConfigured = !!(data && data.configured);
-      renderSleepHqSyncStatus(data);
-      sleepHqSyncSetBusy(active);
+      const result = account ? sleepHqSyncResultText(data) : fileSyncResultText(data, id);
+      AirCANnect.ui.text(status + "Endpoint", account ? sleepHqEndpointText(data) : data?.endpoint || "--");
+      AirCANnect.ui.text(status + "Result", data?.enabled === false ? i18n.message("ui.off") : result);
+      AirCANnect.ui.text(status + "Last", syncLastText(data, target.configured));
+      AirCANnect.ui.text(status + "Check", account ? sleepHqSyncCheckText(data) : fileSyncCheckText(data));
+      AirCANnect.ui.text(status + "Current", account ? sleepHqSyncNowText(data) : fileSyncNowText(data));
 
-      if (data && data.state === "error") {
-        AirCANnect.ui.message("edfSleepHqMsg", data.error || i18n.message("storage.shq_failed"), false, true);
-      } else if (data && !active && data.masks_error) {
-        AirCANnect.ui.message("edfSleepHqMsg", i18n.message(
+      const badge = document.getElementById(status + "Badge");
+      i18n.text(badge, syncBadgeText(data, target.configured));
+      badge.className = syncBadgeClass(data, target.configured);
+
+      if (!target.configured) {
+        AirCANnect.ui.clearMessage(msg);
+      } else if (data.state === "error") {
+        AirCANnect.ui.message(msg, data.error || i18n.message("storage.export_failed", {name}), false, true);
+      } else if (!target.busy && data.masks_error) {
+        AirCANnect.ui.message(msg, i18n.message(
           "storage.mask_error", {error: i18n.error(data.masks_error)}), false, true);
-      } else if (data && wasActive && !active && data.state === "idle") {
-        AirCANnect.ui.message("edfSleepHqMsg", sleepHqSyncCompleteMessage, true, false);
+      } else if (wasBusy && !target.busy && data.state === "idle") {
+        const key = target.checking ? (account ? "storage.shq_checked" : "storage.file_checked") :
+          "storage.export_complete";
+        AirCANnect.ui.message(msg, i18n.message(key, {name}), true, false);
       }
     }
 
-    async function loadSleepHqSyncStatus() {
+    async function loadSyncStatus(target) {
+      const {serial} = AirCANnect.snapshots.read("exports");
       try {
-        const response = await AirCANnect.http.request("/api/sleephq/sync/status", {cache: "no-store"});
-        const text = await response.text();
-        if (!response.ok) throw new Error(storageErrorText(text, response.status));
-        const data = JSON.parse(text);
-        applySleepHqSyncStatus(data);
-        return data;
+        const response = await AirCANnect.http.request(target.base + "status", {cache: "no-store"});
+        if (!response.ok) throw new Error(storageErrorText(await response.text(), response.status));
+        const data = await response.json();
+        if (serial !== AirCANnect.snapshots.read("exports").serial) return;
+        applySyncStatus(target, data);
       } catch (error) {
-        sleepHqSyncConfigured = false;
-        AirCANnect.ui.text("edfSleepHqResult", i18n.error(error));
-        AirCANnect.ui.text("edfSleepHqLast", "--");
-        AirCANnect.ui.text("edfSleepHqCheck", "--");
-        AirCANnect.ui.text("edfSleepHqCurrent", "--");
-        sleepHqSyncSetBusy(false);
-        return null;
+        if (serial !== AirCANnect.snapshots.read("exports").serial) return;
+        applySyncStatus(target, null);
+        AirCANnect.ui.text(target.status + "Result", i18n.error(error));
       }
+      storageSelectionUi();
     }
 
-    async function sleepHqQueueAction(url, startMessage, completeMessage) {
-      sleepHqSyncCompleteMessage = completeMessage ||
-        i18n.message("storage.shq_complete");
-      await queueSyncAction(url, startMessage, "edfSleepHqMsg",
-        i18n.message("storage.shq_busy"), sleepHqSyncSetBusy,
-        loadSleepHqSyncStatus);
-    }
-
-    async function sleepHqStartSync() {
-      await sleepHqQueueAction("/api/sleephq/sync/start",
-        i18n.message("storage.shq_starting"), i18n.message("storage.shq_complete"));
-    }
-
-    async function sleepHqCheckAccount() {
-      await sleepHqQueueAction("/api/sleephq/sync/check",
-        i18n.message("storage.shq_checking"), i18n.message("storage.shq_checked"));
+    function loadExportStatus(refresh) {
+      const {data} = AirCANnect.snapshots.read("exports");
+      for (const target of Object.values(destinations)) {
+        if (refresh || !data?.[target.id]) loadSyncStatus(target);
+      }
     }
 
     function storageArchiveDownload(id) {
@@ -1243,16 +1157,13 @@
       storageArchiveSelected());
     AirCANnect.actions.register("storage.prev", () => storagePrevPage());
     AirCANnect.actions.register("storage.next", () => storageNextPage());
-    AirCANnect.actions.register("sync.smb-start", () => smbStartSync());
-    AirCANnect.actions.register("sync.smb-verify", () => smbVerifyRecent());
-    AirCANnect.actions.register("sync.sleephq-start", () =>
-      sleepHqStartSync());
-    AirCANnect.actions.register("sync.sleephq-check", () =>
-      sleepHqCheckAccount());
-    AirCANnect.pages.onLoad("edf", () => {
+    AirCANnect.actions.register("sync.start", (_event, button) =>
+      queueSyncAction(destinations[button.dataset.value], false));
+    AirCANnect.actions.register("sync.verify", (_event, button) =>
+      queueSyncAction(destinations[button.dataset.value], true));
+    AirCANnect.pages.onLoad("edf", (refresh) => {
       renderEdfOverview(AirCANnect.snapshots.read("status").data);
-      loadSmbSyncStatus();
-      loadSleepHqSyncStatus();
+      loadExportStatus(refresh);
     });
     AirCANnect.pages.onLeave("storage", () => storageListController?.abort());
     AirCANnect.pages.onLoad("storage", (refresh) => {
@@ -1264,11 +1175,13 @@
       document.getElementById("storagePath").value = path;
       loadStorageList(refresh || storageRefreshOnOpen);
       storageRefreshOnOpen = false;
-      loadSmbSyncStatus();
+      loadExportStatus(false);
     });
     AirCANnect.events.subscribe("exports", (data) => {
-      if (data.smb) applySmbSyncStatus(data.smb);
-      if (data.sleephq) applySleepHqSyncStatus(data.sleephq);
+      for (const target of Object.values(destinations)) {
+        if (data[target.id]) applySyncStatus(target, data[target.id]);
+      }
+      storageSelectionUi();
     });
     AirCANnect.events.subscribe(
       "storage_operation", applyStorageOperationSnapshot);

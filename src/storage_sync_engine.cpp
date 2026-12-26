@@ -153,8 +153,8 @@ bool StorageSyncEngine::release_media() {
     pending_metadata_bytes_.reset();
     retry_due_ms_ = 0;
     status_.pending = false;
-    status_.state = status_.enabled ? StorageSyncState::Idle
-                                   : StorageSyncState::Disabled;
+    status_.state = status_.configured ? StorageSyncState::Idle
+                                      : StorageSyncState::Disabled;
     publish_runtime_locked();
     unlock();
     return true;
@@ -200,26 +200,9 @@ void StorageSyncEngine::reset_run_locked(bool keep_status) {
     pending_state_bytes_.reset();
     day_load_resume_phase_ = WorkPhase::NextFile;
     if (!keep_status) {
-        const StorageSyncPersistentStatus preserved = status_;
-        status_ = StorageSyncStatus();
+        static_cast<StorageSyncTransientStatus &>(status_) = {};
         confirmed_days_ = 0;
-        static_cast<StorageSyncPersistentStatus &>(status_) = preserved;
     }
-}
-
-void StorageSyncEngine::clear_result_metadata_locked() {
-    status_.last_sync_epoch = 0;
-    status_.last_sync_files_seen = 0;
-    status_.last_sync_files_uploaded = 0;
-    status_.last_sync_files_skipped = 0;
-    status_.last_sync_files_failed = 0;
-    status_.last_sync_bytes_uploaded = 0;
-    status_.last_verify_epoch = 0;
-    status_.last_verify_files_seen = 0;
-    status_.last_reconcile_epoch = 0;
-    status_.last_reconcile_files_seen = 0;
-    status_.last_failure_epoch = 0;
-    status_.last_failure_error[0] = '\0';
 }
 
 void StorageSyncEngine::parse_result_metadata_locked(char *buffer) {
@@ -419,19 +402,21 @@ bool StorageSyncEngine::service_result_metadata_save_locked(ExportStep &result) 
 }
 
 void StorageSyncEngine::apply_config_locked() {
+    status_ = {};
     status_.enabled = target_.enabled;
     status_.configured = target_.configured;
-    status_.endpoint_set = target_.endpoint[0];
+    copy_cstr(status_.endpoint, sizeof(status_.endpoint), target_.endpoint);
     status_.user_set = target_.user_set;
     status_.password_set = target_.password_set;
     status_.network_available = network_available_.load();
     status_.config_generation = next_config_generation_++;
     status_.updated_ms = nonzero_millis(millis());
-    clear_result_metadata_locked();
+
     metadata_file_.reset();
     metadata_loaded_ = false;
     state_dir_[0] = '\0';
     if (status_.configured) {
+        status_.state = StorageSyncState::Idle;
         const int length = snprintf(state_dir_, sizeof(state_dir_),
                                     "/aircannect/sync/%s/%08lx", client_.state_group,
                                     static_cast<unsigned long>(target_.identity));
@@ -442,38 +427,8 @@ void StorageSyncEngine::apply_config_locked() {
         }
     }
 
-    if (!status_.enabled) {
-        status_.state = StorageSyncState::Disabled;
-        status_.pending = false;
-        status_.pending_reason[0] = '\0';
-        status_.last_error[0] = '\0';
-    } else if (!status_.configured) {
-        status_.state = StorageSyncState::Error;
-        copy_cstr(status_.last_error, sizeof(status_.last_error),
-                  "missing_endpoint");
-    } else if (status_.state == StorageSyncState::Disabled ||
-               status_.state == StorageSyncState::Error) {
-        status_.state = status_.pending ? StorageSyncState::Pending
-                                        : StorageSyncState::Idle;
-        status_.last_error[0] = '\0';
-    }
-    if (status_.enabled && status_.configured) {
-        status_.state = StorageSyncState::Idle;
-        status_.pending = false;
-        pending_run_kind_ = RunKind::Manual;
-        status_.pending_reason[0] = '\0';
-        status_.last_error[0] = '\0';
-        status_.current_path[0] = '\0';
-        status_.files_seen = 0;
-        status_.files_uploaded = 0;
-        status_.files_skipped = 0;
-        status_.files_failed = 0;
-        status_.bytes_uploaded = 0;
-        status_.started_ms = 0;
-        status_.last_run_verify = false;
-        status_.last_run_reconcile = false;
-        completed_sequence_ = 0;
-    }
+    pending_run_kind_ = RunKind::Manual;
+    completed_sequence_ = 0;
     retry_due_ms_ = 0;
     retry_attempt_ = 0;
     cancel_scheduled_reconcile_requested_.store(false);

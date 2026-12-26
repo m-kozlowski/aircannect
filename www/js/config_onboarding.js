@@ -1103,6 +1103,13 @@
         "configMsg", loadConfig);
     }
 
+    function exportConfigPanel(section, prefix) {
+      return {
+        section, panel: prefix + "Config", fields: prefix + "ConfigFields",
+        msg: prefix + "ConfigMsg", save: prefix + "SaveBtn",
+      };
+    }
+
     const endpointConfigPanels = {
       ota: {
         section: "ota",
@@ -1111,57 +1118,47 @@
         msg: "otaChannelMsg",
         save: "otaChannelSave",
       },
-      smb: {
-        section: "smb",
-        panel: "edfSmbConfig",
-        fields: "edfSmbConfigFields",
-        msg: "edfSmbConfigMsg",
-        save: "edfSmbSaveBtn",
-        refreshPage: "edf",
-      },
-      sleephq: {
-        section: "sleephq",
-        panel: "edfSleepHqConfig",
-        fields: "edfSleepHqConfigFields",
-        msg: "edfSleepHqConfigMsg",
-        save: "edfSleepHqSaveBtn",
-        refreshPage: "edf",
-      },
+      smb: exportConfigPanel("smb", "edfSmb"),
+      nfs: exportConfigPanel("nfs", "edfNfs"),
+      sleephq: exportConfigPanel("sleephq", "edfSleepHq"),
     };
 
-    async function loadEndpointConfig(id, clearMessage) {
-      await ensureConfigSchema();
-      const panel = endpointConfigPanels[id];
-      if (!panel) return false;
-      const section = configSectionById[panel.section];
-      const root = document.getElementById(panel.fields);
-      if (!section || !root) return false;
-      if (clearMessage) AirCANnect.ui.clearMessage(panel.msg);
-      try {
-        const data = await fetchConfigSection(panel.section);
-        configData = Object.assign({}, configData || {}, data);
-        root.innerHTML = "";
-        section.fields.forEach((field) =>
-          renderConfigField(root, section, field, configData));
-        return true;
-      } catch (error) {
-        AirCANnect.ui.message(panel.msg, AirCANnect.i18n.error(error), false, true);
-        return false;
-      }
-    }
-
-    async function toggleEndpointConfig(id) {
+    async function editEndpointConfig(id, saving) {
       const panel = endpointConfigPanels[id];
       if (!panel) return;
       const element = document.getElementById(panel.panel);
-      if (!element) return;
-      if (!element.hidden) {
-        element.hidden = true;
-        AirCANnect.ui.clearMessage(panel.msg);
-        return;
-      }
+      const root = document.getElementById(panel.fields);
+      const save = document.getElementById(panel.save);
+      if (!element || !root || !save) return;
+      if (!saving && !element.hidden) return cancelEndpointConfig(id);
+
       element.hidden = false;
-      await loadEndpointConfig(id, true);
+      if (root.inert) return;
+      root.inert = true;
+      save.disabled = true;
+      AirCANnect.ui.clearMessage(panel.msg);
+
+      async function loadFields() {
+        root.replaceChildren();
+        await ensureConfigSchema();
+        const section = configSectionById[panel.section];
+        if (!section) return;
+
+        const data = await fetchConfigSection(panel.section);
+        configData = Object.assign({}, configData || {}, data);
+        section.fields.forEach((field) =>
+          renderConfigField(root, section, field, configData));
+      }
+
+      try {
+        if (saving) await saveConfigFields(root, panel.msg, loadFields);
+        else await loadFields();
+      } catch (error) {
+        AirCANnect.ui.message(panel.msg, AirCANnect.i18n.error(error), false, true);
+      } finally {
+        root.inert = false;
+        save.disabled = !root.childElementCount;
+      }
     }
 
     function cancelEndpointConfig(id) {
@@ -1172,23 +1169,6 @@
       AirCANnect.ui.clearMessage(panel.msg);
     }
 
-    async function saveEndpointConfig(id) {
-      const panel = endpointConfigPanels[id];
-      if (!panel) return;
-      const root = document.getElementById(panel.fields);
-      const save = document.getElementById(panel.save);
-      if (save) save.disabled = true;
-      try {
-        await saveConfigFields(root, panel.msg, async () => {
-          await loadEndpointConfig(id, false);
-          if (panel.refreshPage) AirCANnect.pages.load(panel.refreshPage, true);
-        });
-      } finally {
-        if (save) save.disabled = false;
-      }
-    }
-
-
     const ONBOARDING_STEP_KEY = "aircannect-onboarding-step";
     const onboardingSteps = [
       {id: "network", title: AirCANnect.i18n.message("onboarding.network")},
@@ -1197,6 +1177,7 @@
       {id: "access", title: AirCANnect.i18n.message("onboarding.access")},
       {id: "smb", title: AirCANnect.i18n.message("onboarding.smb")},
       {id: "sleephq", title: AirCANnect.i18n.message("onboarding.shq")},
+      {id: "nfs", title: AirCANnect.i18n.message("config.field.nfs_en.label")},
     ];
     let onboardingStep = 0;
     let onboardingBusy = false;
@@ -1345,6 +1326,9 @@
         return AirCANnect.i18n.message("storage.authentication_failed");
       if (/http_40[34]|team_id/.test(code))
         return AirCANnect.i18n.message("onboarding.team_denied");
+      if (/3ERR_(ACCES|PERM|ROFS)/.test(code)) return AirCANnect.i18n.message("storage.nfs_denied");
+      if (/3ERR_NOENT|nfs_directory_missing|nfs_not_directory/.test(code))
+        return AirCANnect.i18n.message("storage.path_not_found");
       if (/STATUS_ACCESS_DENIED/.test(code)) return AirCANnect.i18n.message("onboarding.share_denied");
       if (/dns_lookup|bad_smb_host/.test(code)) return AirCANnect.i18n.message("storage.host_not_found");
       if (/path_not_found|bad_network_name/i.test(code)) return AirCANnect.i18n.message("storage.path_not_found");
@@ -1370,11 +1354,15 @@
       button.onclick = async () => {
         if (onboardingBusy || button.disabled) return;
         const draft = collectConfigChanges(root, true);
-        const smb = section === "smb";
         const msg = "onboardingMsg";
-        if (smb ? !draft.smb_ep : !draft.shq_id?.trim() || !draft.shq_secret?.trim()) {
-          AirCANnect.ui.message(msg, AirCANnect.i18n.message(
-            smb ? "storage.configure_smb" : "storage.configure_shq"), false);
+        let missing;
+        if (section === "smb" && !draft.smb_ep) missing = "storage.configure_smb";
+        if (section === "nfs" && (!draft.nfs_host?.trim() || !draft.nfs_export?.trim()))
+          missing = "storage.configure_nfs";
+        if (section === "sleephq" && (!draft.shq_id?.trim() || !draft.shq_secret?.trim()))
+          missing = "storage.configure_shq";
+        if (missing) {
+          AirCANnect.ui.message(msg, AirCANnect.i18n.message(missing), false);
           return;
         }
         if (!validateConfigChanges(draft, msg)) return;
@@ -1392,8 +1380,10 @@
           if (result.test.error) throw new Error(result.test.error);
           if (!button.isConnected || edit !== testedEdit) return;
 
-          AirCANnect.ui.message(msg, smb ? AirCANnect.i18n.message("onboarding.smb_ok") :
-            AirCANnect.i18n.message("onboarding.shq_ok", {team: String(result.test.team_id)}), true, true);
+          const message = section === "sleephq" ?
+            AirCANnect.i18n.message("onboarding.shq_ok", {team: String(result.test.team_id)}) :
+            AirCANnect.i18n.message("onboarding.write_ok");
+          AirCANnect.ui.message(msg, message, true, true);
         } catch (error) {
           if (button.isConnected && edit === testedEdit)
             AirCANnect.ui.message(msg, onboardingTestError(error), false, true);
@@ -1419,16 +1409,16 @@
       if (step.id === "as11") await onboardingRenderAs11(root);
       if (step.id === "time") onboardingRenderTime(root);
       if (step.id === "access") onboardingRenderAccess(root);
-      if (step.id === "smb") {
-        onboardingNote(root,
-          AirCANnect.i18n.message("onboarding.smb_hint"));
-        onboardingSectionFields(root, "smb");
+      if (step.id === "smb" || step.id === "nfs") {
+        onboardingNote(root, AirCANnect.i18n.message(
+          step.id === "nfs" ? "onboarding.nfs_hint" : "onboarding.smb_hint"));
+        onboardingSectionFields(root, step.id);
         onboardingConnectionTest(root, step.id);
       }
       if (step.id === "sleephq") {
         onboardingNote(root,
           AirCANnect.i18n.message("onboarding.shq_hint"));
-        onboardingRenderConfigFields(root, ["shq_id", "shq_secret"]);
+        onboardingRenderConfigFields(root, ["shq_en", "shq_id", "shq_secret"]);
         onboardingConnectionTest(root, step.id);
       }
 
@@ -1686,10 +1676,10 @@
       importWireguardConf(element));
     AirCANnect.actions.register(
       "config.endpoint-toggle", (_event, element) =>
-        toggleEndpointConfig(element.dataset.value));
+        editEndpointConfig(element.dataset.value, false));
     AirCANnect.actions.register(
       "config.endpoint-save", (_event, element) =>
-        saveEndpointConfig(element.dataset.value));
+        editEndpointConfig(element.dataset.value, true));
     AirCANnect.actions.register(
       "config.endpoint-cancel", (_event, element) =>
         cancelEndpointConfig(element.dataset.value));
