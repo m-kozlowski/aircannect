@@ -15,6 +15,7 @@ public:
                StorageReadPort &reads, StorageRangeWritePort &ranges,
                StorageAtomicWritePort &writes, StorageDeletePort &deletes, StoragePathPort &paths);
     bool poll(bool allowed, bool pressure, uint32_t now_ms);
+    bool scan_in_flight() const { return scan_.valid(); }
     bool active() const { return scan_.valid() || levels_[0].listing || entries_ || delete_id_; }
     bool deleting() const { return delete_id_ != 0 || remove_directory_.valid(); }
     bool settled() const {

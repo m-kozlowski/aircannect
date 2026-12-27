@@ -2722,12 +2722,20 @@ void NightCatalogStoreService::cancel() {
     status_.error[0] = '\0';
 }
 
-void NightCatalogStoreService::forget_media() {
+void NightCatalogStoreService::forget_index() {
     discard_parked_staging();
     missing_first_ = missing_last_ = {};
     cancel();
     if (runtime_) runtime_->accepted_wire.reset();
 
+    stored_.reset();
+    legacy_directory_.reset();
+    published_.reset();
+    status_ = {};
+}
+
+void NightCatalogStoreService::forget_media() {
+    forget_index();
     if (runtime_) runtime_->layout_ready = false;
     layout_issues_building_.reset();
     layout_issues_.reset();
@@ -2736,11 +2744,6 @@ void NightCatalogStoreService::forget_media() {
         runtime_->cleanup_pending = true;
         runtime_->staging_root_clean = false;
     }
-
-    stored_.reset();
-    legacy_directory_.reset();
-    published_.reset();
-    status_ = {};
 }
 
 }  // namespace aircannect

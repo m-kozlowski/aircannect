@@ -118,14 +118,19 @@ struct OximetryPublicationDays {
 
 struct RemovedStorageFiles {
     enum Owner : uint8_t {
-        NightSources = 1, NightStore = 2, SummaryJournal = 4, Firmware = 8, MonthlyIndex = 16
+        NightSources = 1, NightStore = 2, SummaryJournal = 4, Firmware = 8,
+        MonthlyIndex = 16, ReportLayout = 32
     };
     uint8_t owners = 0;
     SleepDayId first_source, last_source;
 
     void note_monthly_index_change(const char *path, StoragePathChange change) {
-        if (change == StoragePathChange::UserMutation &&
-            storage_path_in_tree(path, "/aircannect/report/index-v1", true)) owners |= MonthlyIndex;
+        constexpr char root[] = "/aircannect/report/index-v1";
+        if (change != StoragePathChange::UserMutation || !storage_path_in_tree(path, root, true)) return;
+
+        owners |= MonthlyIndex;
+        // Only a move of a parent directory can also change the v9 layout.
+        if (!storage_path_in_tree(path, root, false)) owners |= ReportLayout;
     }
 
     void merge(const RemovedStorageFiles &other) {

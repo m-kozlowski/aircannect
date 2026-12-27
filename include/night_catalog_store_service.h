@@ -88,6 +88,7 @@ public:
                StorageDeletePort *delete_port = nullptr);
     bool poll(bool allow_layout_mutation = true);
     void cancel();
+    void forget_index();
     void forget_media();
     void invalidate_sources(SleepDayId first, SleepDayId last);
 

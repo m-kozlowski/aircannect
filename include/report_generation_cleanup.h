@@ -37,6 +37,7 @@ public:
         return !pending() && !restart_ && !scan_after_readers_ && deferred_.empty() && !day_.valid() &&
                !scan_ticket_.valid() && oximetry_.settled();
     }
+    bool scan_in_flight() const { return scan_ticket_.valid() || oximetry_.scan_in_flight(); }
     bool waiting_for_storage() const {
         return scan_ticket_.valid() || metadata_.status().active() ||
                publication_.status().active() || delete_id_ != 0 || oximetry_.deleting();

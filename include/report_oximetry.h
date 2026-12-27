@@ -31,6 +31,7 @@ public:
     void reset();
     void returned_media(bool unchanged);
     void invalidate(const ReportOximetryChange &change);
+    bool scan_in_flight() const { return scan_ticket_.valid(); }
     bool scan_pending() const {
         return offsets_dirty_ || pending_.pending ||
                paged_work_pending() || month_result_ == MonthResult::Busy;

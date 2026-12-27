@@ -230,11 +230,13 @@ bool ReportGenerationCleanup::poll(bool allowed, uint32_t now_ms,
 
     const bool http_first = reclaim_requested_ && catalog_ && can_publish_ &&
         reclaim_cursor_ < catalog_->size();
-    if (oximetry_.active() || (!http_first && !delete_id_ && reclaim_phase_ == ReclaimPhase::Idle &&
+    const bool continuing_oximetry = oximetry_.active();
+    if (continuing_oximetry || (!http_first && !delete_id_ && reclaim_phase_ == ReclaimPhase::Idle &&
         !scan_ticket_.valid() && !day_.valid() && night_cursor_ >= work_size())) {
         const bool worked = oximetry_.poll(allowed && !http_first &&
             (!reclaim_requested_ || space.known), reclaim_requested_, now_ms);
-        if (worked || oximetry_.active()) return worked;
+        // Let ReportTask decide whether CPAP cleanup may start on the next turn.
+        if (continuing_oximetry || worked || oximetry_.active()) return worked;
     }
 
     if (delete_id_) {

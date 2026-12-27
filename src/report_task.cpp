@@ -960,6 +960,12 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         return OperationAdmission::Accepted;
     }
 
+    // A completed scan holds the only slot until its owner polls it.
+    // Neither owner runs while the index or the layout is being mounted.
+    bool background_scan_in_flight() const {
+        return oximetry_archive.scan_in_flight() || generation_cleanup.scan_in_flight();
+    }
+
     bool apply_pending_source_changes(uint32_t now_ms) {
         if (!lock()) return false;
         if (!pending_source_change_count && !pending_oximetry_change.pending && !pending_removals.owners) {
@@ -977,9 +983,11 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         pending_oximetry_change = {};
         auto removals = pending_removals;
         if (catalog_store.active() || catalog_store.staging()) removals.owners &= ~RemovedStorageFiles::NightStore;
-        if (catalog_store.active() || catalog_store.staging() || catalog_refresh.active() ||
+
+        if (background_scan_in_flight() || catalog_store.active() ||
+            catalog_store.staging() || catalog_refresh.active() ||
             date_repair.active() || pending_catalog_save || pending_source_update) {
-            removals.owners &= ~RemovedStorageFiles::MonthlyIndex;
+            removals.owners &= ~(RemovedStorageFiles::MonthlyIndex | RemovedStorageFiles::ReportLayout);
         }
         if (summary_archive.status().active) removals.owners &= ~RemovedStorageFiles::SummaryJournal;
         pending_removals.owners &= ~removals.owners;
@@ -997,7 +1005,8 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
                                RemovedStorageFiles::MonthlyIndex | RemovedStorageFiles::SummaryJournal)) {
             history_source_changed(removals.first_source, removals.last_source, now_ms);
         }
-        if (removals.owners & RemovedStorageFiles::MonthlyIndex) invalidate_month_index();
+        if (removals.owners & RemovedStorageFiles::MonthlyIndex)
+            invalidate_month_index(removals.owners & RemovedStorageFiles::ReportLayout);
         if (removals.owners & RemovedStorageFiles::SummaryJournal) summary_archive.forget_media();
         if (removals.owners & RemovedStorageFiles::NightStore)
             catalog_store.invalidate_sources(removals.first_source, removals.last_source);
@@ -1117,7 +1126,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         publish_state();
     }
 
-    void invalidate_month_index() {
+    void invalidate_month_index(bool layout_changed) {
         catalog_migration.cancel();
         legacy_view.forget_media();
         legacy_reader.forget_media();
@@ -1135,7 +1144,8 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
 
         period_service.cancel();
         period_service.clear_cache();
-        catalog_store.forget_media();
+        if (layout_changed) catalog_store.forget_media();
+        else catalog_store.forget_index();
         store_catalog_loader.cancel();
         store_catalog_loader.reset();
         store_catalog_load_pending = true;
@@ -1826,13 +1836,16 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
 
     bool poll_generation_cleanup(bool catalog_current, bool startup_allowed,
                                  uint32_t now_ms) {
+        // The oximetry walk is independent of CPAP metadata. Cancelling it
+        // on a reload would restart the walk at v9/nights.
+        const bool loading = (!activity.storage_low_space && store_catalog_load_pending) ||
+            store_catalog_loader.status().active();
         const bool allowed = catalog_current && startup_allowed &&
+            (!loading || generation_cleanup.oximetry().active()) &&
             !local_background_work_blocked() &&
             engine.idle() &&
             !rebuild_started && !capture_build.valid() &&
-            (activity.storage_low_space || !post_therapy_build.valid()) &&
-            (activity.storage_low_space || !store_catalog_load_pending) &&
-            !store_catalog_loader.status().active();
+            (activity.storage_low_space || !post_therapy_build.valid());
 
         const auto space = storage_status ? storage_status->space_snapshot() : StorageSpaceSnapshot{};
         if (!allowed) return generation_cleanup.poll(false, now_ms, space);
@@ -3261,7 +3274,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
             copy_cstr(out.error, sizeof(out.error), date_repair.status().error);
             return out;
         }
-        if (!catalog_store.layout_ready()) {
+        if (!catalog_store.layout_ready() || (catalog_load_pending && !catalog)) {
             out.operation = ReportTaskOperation::LoadingCatalog;
             if (catalog_store.status().state == NightCatalogStoreState::Error) {
                 out.condition = ReportTaskCondition::Waiting;
@@ -4871,6 +4884,9 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
     }
     if (runtime.date_repair.status().state == ReportDateRepairState::Complete &&
         !runtime.date_repair_observed) {
+        if (runtime.background_scan_in_flight())
+            return runtime.generation_cleanup.poll(false, now_ms) || worked;
+
         if (!runtime.lock(0)) return worked;
         runtime.clear_period_cache();
         runtime.unlock();
@@ -4878,7 +4894,7 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
         runtime.date_repair_observed = true;
         runtime.date_preview_generation = 0;
         runtime.date_preview_store.reset();
-        runtime.invalidate_month_index();
+        runtime.invalidate_month_index(true);
         runtime.schedule_reconcile(now_ms, false);
     }
     // Recover old date-repair journals before moving paths they may reference.
@@ -4954,6 +4970,7 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
 
     if (runtime.layout_retry_at_ms && deadline_due(now_ms, runtime.layout_retry_at_ms) &&
         startup_allowed && !local_blocked && runtime.catalog_storage_ready() &&
+        !runtime.background_scan_in_flight() &&
         runtime.store_purpose == CatalogStorePurpose::None &&
         !runtime.pending_catalog_save && !runtime.catalog_store.active() &&
         !runtime.catalog_store.staging() && !runtime.refresh_generation &&
