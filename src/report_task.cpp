@@ -1697,6 +1697,9 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         const auto state = published_state();
         const auto month = state ? state->month_for(sleep_day) : nullptr;
         const NightCatalogRecord *night = month ? month->find(sleep_day) : nullptr;
+        const auto *stored = state && state->store_catalog
+            ? state->store_catalog->find(sleep_day) : nullptr;
+        const bool repairing = stored && (stored->flags & REPORT_SIGNAL_STORE_NIGHT_REBUILD_PLOTS);
         const auto &entries = intent == ReportRequestIntent::LoadMetadata
             ? metadata_failures : failures;
 
@@ -1706,7 +1709,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
                 continue;
             }
 
-            if (intent == ReportRequestIntent::LoadMetadata && entry.retryable &&
+            if ((intent == ReportRequestIntent::LoadMetadata || repairing) && entry.retryable &&
                 deadline_due(last_step_ms, entry.retry_at_ms)) {
                 continue;
             }
@@ -1722,8 +1725,6 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         unlock();
         if (intent == ReportRequestIntent::LoadMetadata) return false;
 
-        const auto *stored = state && state->store_catalog
-            ? state->store_catalog->find(sleep_day) : nullptr;
         if (night && stored && stored->rejected_source_revision ==
                                    night->source_revision) {
             copy_cstr(out.error, sizeof(out.error), "report_source_changed_incomplete");
@@ -4540,14 +4541,15 @@ ReportNightQuery ReportTask::query_night(SleepDayId sleep_day) const {
         return out;
     }
 
-    out.outdated = stored->source_revision != source->source_revision;
-    if (out.outdated && (source->source_flags & NIGHT_CATALOG_SOURCE_EDF) &&
-        (stored->source_flags & NIGHT_CATALOG_SOURCE_EDF)) {
-        // A rejected source retains the published metadata and LOD bank.
-        // Other pending EDF appends can still be writing the numeric tail.
+    const bool interrupted = stored->flags & REPORT_SIGNAL_STORE_NIGHT_REBUILD_PLOTS;
+    out.outdated = !stored->ready(source->source_revision);
+    if (interrupted || (out.outdated && (source->source_flags & NIGHT_CATALOG_SOURCE_EDF) &&
+                        (stored->source_flags & NIGHT_CATALOG_SOURCE_EDF))) {
+        // After a failed rebuild the old generation remains readable except
+        // for the marked ranges. Never expose a write still in progress.
         ReportNightFailureStatus failure;
         if (!runtime_->find_failure(sleep_day, failure, 0) ||
-            strcmp(failure.error, "report_source_changed_incomplete") != 0) {
+            (!interrupted && strcmp(failure.error, "report_source_changed_incomplete") != 0)) {
             out.state = ReportStoreQueryState::StorePending;
             return out;
         }

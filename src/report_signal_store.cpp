@@ -308,7 +308,13 @@ bool report_signal_store_generation_path(SleepDayId sleep_day,
 }
 
 uint16_t ReportSignalStoreTrack::presence_page(size_t slot) const {
-    return presence && slot < block_slot_count ? LittleEndian::get_le16(presence + slot * 2) : 0;
+    if (!presence || slot >= block_slot_count) return 0;
+    return LittleEndian::get_le16(presence + slot * 2) & ~ReportSamplePresence::Rewriting;
+}
+
+bool ReportSignalStoreTrack::rewriting(size_t slot) const {
+    return presence && slot < block_slot_count &&
+        (LittleEndian::get_le16(presence + slot * 2) & ReportSamplePresence::Rewriting);
 }
 
 static bool signal_path(const ReportSignalStoreTrack &track, const char *plane,

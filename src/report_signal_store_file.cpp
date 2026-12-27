@@ -461,6 +461,13 @@ bool ReportSignalStoreFileCodec::plane_range(
         return false;
     }
 
+    // Keep the packed ordinals of the unaffected quarters unchanged.
+    if (track.presence) {
+        for (size_t i = first_slot; i < first_slot + block_count; ++i) {
+            if (track.rewriting(i)) return false;
+        }
+    }
+
     const size_t ordinal = count_bits(track.present_blocks, first_slot);
     const size_t present_in_range =
         count_bits(track.present_blocks, first_slot + block_count) - ordinal;

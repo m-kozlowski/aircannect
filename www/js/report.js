@@ -3902,6 +3902,8 @@
       const revisionValue = view.getBigUint64(24, true);
       const dayStart = Number(view.getBigInt64(32, true));
       const dayEnd = Number(view.getBigInt64(40, true));
+      const flags = view.getUint32(56, true);
+      const rebuildPlots = !!(flags & 8);
       const sessionCount = view.getUint16(64, true);
       const trackCount = view.getUint16(66, true);
       let expectedSize = headerBytes +
@@ -4000,10 +4002,17 @@
 
             const pages = new Set();
             for (let slot = 0; slot < SIGNAL_STORE_MAX_BLOCKS; slot++) {
-              const page = view.getUint16(presence + slot * 2, true);
+              const entry = view.getUint16(presence + slot * 2, true);
+              if (!entry) continue;
+              if (!signalStoreBlockPresent(track, slot)) return invalid;
+
+              // An interrupted write leaves the page reserved but its plot unavailable.
+              if (entry & 0x8000) {
+                (track.unavailable ||= new Set()).add(slot);
+              }
+              const page = entry & 0x7fff;
               if (!page) continue;
-              if (!signalStoreBlockPresent(track, slot) ||
-                  page > 2 * SIGNAL_STORE_MAX_BLOCKS || pages.has(page)) return invalid;
+              if (page > 2 * SIGNAL_STORE_MAX_BLOCKS || pages.has(page)) return invalid;
               pages.add(page);
             }
             expectedSize += indexBytes;
@@ -4032,8 +4041,9 @@
       const edfWindow = !!(sourceFlags & 1) && !!view.getUint8(70);
       const hasEdfOnly = tracks.some(track => track.edfOnly);
       if (hasEdfOnly && !edfWindow) return invalid;
+      if (rebuildPlots !== tracks.some(track => track.unavailable)) return invalid;
       // Reject ambiguous old browser copies as well as flagged server data.
-      if ((view.getUint32(56, true) & 4) ||
+      if ((flags & 4) ||
           (version < 6 && view.getInt32(60, true) >= 720 &&
            (sourceFlags & (4 | 8)) && !(sourceFlags & (1 | 64)))) {
         return {valid: false, error: "report_history_time_unresolved"};
@@ -4070,7 +4080,7 @@
 
       const result = {
         valid: true,
-        state: missingRequired || missingEventMask ? "partial" : "ready",
+        state: missingRequired || missingEventMask || rebuildPlots ? "partial" : "ready",
         error: "",
         source_revision: revisionValue.toString(16).padStart(16, "0"),
         generation,
@@ -4097,7 +4107,7 @@
         ua_count: view.getUint32(204, true),
         arousal_count: view.getUint32(208, true),
         csr_count: view.getUint32(212, true),
-        store: {tracks, tracksByName, edfWindow, hasEdfOnly, dataRevision},
+        store: {tracks, tracksByName, edfWindow, hasEdfOnly, dataRevision, rebuildPlots},
       };
       metrics.forEach(([field, index, value]) => {
         if (!(metricValid & (1 << index))) return;
@@ -4317,6 +4327,7 @@
 
     function signalStoreBlockPresent(track, slot) {
       return slot >= 0 && slot < track.blockSlots &&
+        !track.unavailable?.has(slot) &&
         !!(track.presentBlocks[Math.floor(slot / 8)] & (1 << (slot % 8)));
     }
 
@@ -4697,20 +4708,23 @@
       for (let cursor = from; cursor < to;) {
         const tile = signalStoreTransportTileRange(track, level, cursor);
         cursor = tile.to;
-        const requestedFrom = Math.max(from, tile.from);
-        const requestedTo = Math.min(to, tile.to);
-        if (!(requestedTo > requestedFrom)) continue;
 
+        // A wide overview can span an interrupted block. Load each safe side separately.
+        let runStart = tile.from;
         let missing = false;
-        for (let block = requestedFrom; block < requestedTo;
-             block += SIGNAL_STORE_BLOCK_MS) {
+        for (let block = tile.from; block <= tile.to; block += SIGNAL_STORE_BLOCK_MS) {
           const slot = (block - track.firstBlock) / SIGNAL_STORE_BLOCK_MS;
-          if (!signalStoreBlockPresent(track, slot)) continue;
+          if (block === tile.to || track.unavailable?.has(slot)) {
+            if (missing) runs.push({from: runStart, to: block});
+            runStart = block + SIGNAL_STORE_BLOCK_MS;
+            missing = false;
+            continue;
+          }
+          if (block < from || block >= to || !signalStoreBlockPresent(track, slot)) continue;
 
           const key = signalStoreCacheKey(track, level, block, context);
           if (!signalStoreTouchBlock(key, track, context)) missing = true;
         }
-        if (missing) runs.push(tile);
       }
 
       if (cacheOnly) return !runs.length;
@@ -5241,9 +5255,9 @@
             const tracks = new Set(keys
               .flatMap(key => signalStoreChartParts(reportChartDefinition(key)))
               .flatMap(name => reportSignalTracks(name, context.store))
-              // Keep mixed-source tracks on their saved RAW path. A
-              // missing fallback mapping would reject the entire batch.
-              .filter(track => !track.file && track.interval === 40 &&
+              // Keep interrupted tracks on the safe side of each gap.
+              // A missing mixed-source mapping would reject the entire batch.
+              .filter(track => !track.file && !track.unavailable && track.interval === 40 &&
                 (!context.store.hasEdfOnly || track.edfOnly)));
 
             // Panning can produce fractional milliseconds, and Oxi can extend past the EDF day.
@@ -5390,7 +5404,9 @@
 
         const changed = !keepView ||
           res.result.source_revision !== reportCurrentRevision ||
-          res.result.generation !== reportCurrentGeneration;
+          res.result.generation !== reportCurrentGeneration ||
+          (res.result.store !== reportSignalStore &&
+            (res.result.store?.rebuildPlots || reportSignalStore?.rebuildPlots));
         reportOffline = !!res.cached;
         if (changed) {
           const savedPin = keepView ? reportPinnedTime : null;

@@ -34,6 +34,7 @@ public:
                      const ReportBuildCheckpointInput &checkpoint = {},
                      std::shared_ptr<const ReportReadPlan> execution_plan = {},
                      StorageWritePayload previous_sessions = {});
+    const ReportSignalStoreMetadata *recovery_metadata() const;
     bool invalid_session_statistics() const { return invalid_session_statistics_; }
 
     bool configure_series(const ReportSeriesDescriptor &series,

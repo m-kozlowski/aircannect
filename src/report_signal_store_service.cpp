@@ -7,7 +7,6 @@
 #include "little_endian.h"
 #include "large_object.h"
 #include "report_build_checkpoint.h"
-#include "report_lod_copy.h"
 #include "report_night_histogram.h"
 #include "report_session_statistics.h"
 #include "string_util.h"
@@ -455,9 +454,28 @@ uint16_t ReportTrackPublication::allocate_page(size_t slot) const {
 void ReportSignalStoreService::prepare_planes() {
     if (publication_ && presence_block_ < block_count_) {
         phase_ = Phase::EncodePresence;
-    } else {
-        phase_ = write_header_ ? Phase::EncodeHeader : Phase::EncodeBlock;
+        return;
     }
+
+    // Existing slots are written individually. The old coverage is checked
+    // and new presence pages staged before any published plane is touched.
+    if (publication_ && publication_->published.block_present(slot_)) {
+        const auto &saved = *publication_->recovery;
+        auto marked = ReportSignalStoreNightCodec::mark_rewrite(
+            saved, publication_->metadata_index, slot_);
+
+        if (!marked.metadata) {
+            fail("report_plot_marker_allocation_failed");
+            return;
+        }
+        if (marked.metadata != saved.metadata) {
+            published_metadata_ = std::move(marked);
+            phase_ = Phase::SubmitMetadata;
+            return;
+        }
+    }
+
+    phase_ = write_header_ ? Phase::EncodeHeader : Phase::EncodeBlock;
 }
 
 bool ReportSignalStoreService::encode_presence() {
@@ -1003,6 +1021,7 @@ void ReportSignalStoreService::advance_level() {
 }
 
 StorageWritePayload ReportSignalStoreService::current_payload() const {
+    if (publication_) return {published_metadata_.metadata};
     if (!bundle_) return {};
 
     switch (phase_) {
@@ -1029,6 +1048,9 @@ StorageWritePayload ReportSignalStoreService::current_payload() const {
 bool ReportSignalStoreService::current_path(
     char *path,
     size_t path_size) const {
+    if (publication_) {
+        return report_signal_store_night_path(track_.sleep_day, path, path_size);
+    }
     if (!bundle_) return false;
 
     switch (phase_) {
@@ -1064,7 +1086,7 @@ bool ReportSignalStoreService::current_path(
 bool ReportSignalStoreService::submit_current() {
     char path[AC_STORAGE_PATH_MAX] = {};
     auto payload = current_payload();
-    if (!write_port_ || !bundle_ || !payload ||
+    if (!write_port_ || !payload ||
         !current_path(path, sizeof(path))) {
         fail("report_signal_store_publish_invalid");
         return true;
@@ -1107,7 +1129,7 @@ bool ReportSignalStoreService::submit_current() {
 }
 
 bool ReportSignalStoreService::finish_current() {
-    if (!write_port_ || !bundle_ || !write_ticket_.valid()) {
+    if (!write_port_ || !write_ticket_.valid()) {
         fail("report_signal_store_publish_invalid");
         return true;
     }
@@ -1146,6 +1168,12 @@ bool ReportSignalStoreService::finish_current() {
             phase_ = Phase::SubmitMetadata;
             break;
         case Phase::WaitMetadata:
+            if (publication_) {
+                *publication_->recovery = std::move(published_metadata_);
+                phase_ = write_header_ ? Phase::EncodeHeader : Phase::EncodeBlock;
+                break;
+            }
+
             published_metadata_ = {bundle_->metadata, bundle_->metadata_view};
             phase_ = Phase::Ready;
             status_.state = ReportSignalStoreState::Ready;
@@ -1159,38 +1187,12 @@ bool ReportSignalStoreService::finish_current() {
 }
 
 OperationTicket ReportSignalStoreService::storage_wait() const {
-    if (lod_copy_) return lod_copy_->storage_wait();
     if (read_ticket_.valid()) return read_ticket_;
     if (range_ticket_.valid()) return range_ticket_;
     return write_ticket_;
 }
 
 bool ReportSignalStoreService::poll() {
-    if (publication_ && track_.lod_bank != publication_->published.lod_bank &&
-        !publication_->lod_ready) {
-        if (!lod_copy_) {
-            lod_copy_ = LargeObject::create<ReportLodCopy>();
-            if (!lod_copy_ || !read_port_ || !lod_copy_->start(*read_port_, *range_write_port_,
-                    publication_->published, operation_generation_, lane_)) {
-                fail("report_lod_copy_start_failed");
-                return true;
-            }
-        }
-
-        const bool worked = lod_copy_->poll();
-        if (lod_copy_->active()) return worked;
-        status_.bytes_written += lod_copy_->bytes_written();
-        if (lod_copy_->error()[0]) {
-            fail(lod_copy_->error());
-            return true;
-        }
-
-        publication_->lod_ready = true;
-        LargeObject::destroy(lod_copy_);
-        lod_copy_ = nullptr;
-        return true;
-    }
-
     switch (phase_) {
         case Phase::SubmitRead:
             return submit_read();
@@ -1266,8 +1268,6 @@ void ReportSignalStoreService::cancel() {
 }
 
 void ReportSignalStoreService::release_io() {
-    LargeObject::destroy(lod_copy_);
-    lod_copy_ = nullptr;
     publication_ = nullptr;
     presence_bytes_.reset();
     presence_cell_ = presence_block_ = 0;

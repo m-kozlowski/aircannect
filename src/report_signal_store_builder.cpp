@@ -203,7 +203,9 @@ struct ReportSignalStoreBuilder::Runtime {
     ReportArtifactRequest request;
     const ReportReadPlan *plan = nullptr;
     std::shared_ptr<const ReportReadPlan> execution_plan;
+    // The published track views still borrow the original sample indexes.
     std::shared_ptr<const LargeByteBuffer> previous_metadata;
+    ReportSignalStoreMetadata recovery;
     TrackWork *tracks = nullptr;
     size_t track_count = 0;
     size_t track_capacity = 0;
@@ -284,6 +286,7 @@ struct ReportSignalStoreBuilder::Runtime {
         plan = nullptr;
         execution_plan.reset();
         previous_metadata.reset();
+        recovery = {};
         first_block_start_ms = 0;
         block_slot_count = 0;
         store_generation = 0;
@@ -625,6 +628,14 @@ void ReportSignalStoreBuilder::begin(ReportSignalStoreService &store) {
     store_ = &store;
 }
 
+const ReportSignalStoreMetadata *ReportSignalStoreBuilder::recovery_metadata() const {
+    if (!runtime_ || !runtime_->recovery.metadata ||
+        !(runtime_->recovery.view.night.flags & REPORT_SIGNAL_STORE_NIGHT_REBUILD_PLOTS)) {
+        return nullptr;
+    }
+    return &runtime_->recovery;
+}
+
 bool ReportSignalStoreBuilder::begin_build(
     const ReportArtifactRequest &request,
     const ReportReadPlan &plan,
@@ -668,6 +679,7 @@ bool ReportSignalStoreBuilder::begin_build(
         ? 2 : 1;
     runtime_->previous_checkpoint = checkpoint_input;
     runtime_->previous_metadata = previous.metadata;
+    runtime_->recovery = previous;
     for (size_t i = 0; i < plan.session_count(); ++i) {
         runtime_->closed_before_ms = std::max(
             runtime_->closed_before_ms,
@@ -704,6 +716,8 @@ bool ReportSignalStoreBuilder::begin_build(
 
             auto &state = *work.publication;
             state.published = work.track;
+            state.recovery = &runtime_->recovery;
+            state.metadata_index = i;
             state.direct_edf = execution_plan && execution_plan->direct_25hz(work.track.signal);
             memcpy(state.index.bytes, work.track.presence, sizeof(state.index.bytes));
             work.track.presence = state.index.bytes;
@@ -1270,14 +1284,6 @@ bool ReportSignalStoreBuilder::flush_blocks(bool include_partial,
                     // after only a few kilobytes. Gaps still end a batch.
                     continue;
                 }
-            }
-
-            // A new quarter extends the packed file beyond all published
-            // ranges. Switch banks only when rewriting a published quarter,
-            // and keep that bank for the rest of this chronological build.
-            if (work.publication &&
-                (work.publication->published.present_blocks[slot / 8] & (1u << (slot % 8)))) {
-                work.track.lod_bank = work.publication->published.lod_bank ^ 1;
             }
 
             OperationAdmission admitted = OperationAdmission::Rejected;

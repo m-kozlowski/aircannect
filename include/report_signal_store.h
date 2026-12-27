@@ -67,6 +67,8 @@ inline bool report_edf_detail_signal(ReportSignalId signal) {
 }
 
 struct ReportSamplePresence {
+    // The page stays reserved while its plot block is being overwritten.
+    static constexpr uint16_t Rewriting = 0x8000;
     static constexpr size_t IndexBytes = REPORT_SIGNAL_STORE_MAX_BLOCKS * 2;
     static constexpr size_t Cells = REPORT_SIGNAL_STORE_BLOCK_MS / 40;
     static constexpr size_t PageBytes = (Cells + 7) / 8;
@@ -141,6 +143,7 @@ struct ReportSignalStoreTrack {
                                              int64_t timestamp_ms);
     bool same_format(const ReportSignalStoreTrack &other) const;
     uint16_t presence_page(size_t slot) const;
+    bool rewriting(size_t slot) const;
 
     bool block_present(size_t slot) const {
         return slot < block_slot_count && (present_blocks[slot / 8] & (1u << (slot % 8))) != 0;
@@ -244,6 +247,7 @@ enum ReportSignalStoreNightFlag : uint32_t {
     REPORT_SIGNAL_STORE_NIGHT_SUMMARY_AVAILABLE = 1u << 0,
     REPORT_SIGNAL_STORE_NIGHT_OPEN_SESSION = 1u << 1,
     REPORT_SIGNAL_STORE_NIGHT_TIME_UNRESOLVED = 1u << 2,
+    REPORT_SIGNAL_STORE_NIGHT_REBUILD_PLOTS = 1u << 3,
 };
 
 struct ReportSignalStoreNight {
@@ -372,6 +376,8 @@ public:
         const ReportSignalStoreNight &summary);
 
     // Copy accepted metadata, preserving its report identity and record bytes.
+    static ReportSignalStoreMetadata mark_rewrite(
+        const ReportSignalStoreMetadata &saved, size_t track_index, size_t slot);
     static ReportSignalStoreMetadata reject_revision(
         const ReportSignalStoreMetadata &saved,
         SourceRevision revision);
@@ -384,7 +390,7 @@ private:
                               const ReportSignalStoreNight &night);
     static ReportSignalStoreMetadata rewrite(
         const ReportSignalStoreMetadata &saved,
-        ReportSignalStoreNightView &updated);
+        ReportSignalStoreNightView &updated, size_t mark_offset = 0);
 };
 
 struct ReportSignalStoreEventFileData {

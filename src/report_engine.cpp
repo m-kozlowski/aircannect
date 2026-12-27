@@ -396,6 +396,13 @@ bool ReportEngine::poll(uint32_t now_ms, size_t record_budget) {
             if (executor_.status().terminal()) {
                 worked = finish_execution(now_ms) || worked;
             }
+            // A cancelled or failed append must leave the same recovery
+            // information in the catalog that a restart would load from SD.
+            if (const auto *marked = builder_.recovery_metadata();
+                marked && marked->metadata != retained_metadata_.metadata) {
+                retained_metadata_ = *marked;
+                published_ = *marked;
+            }
             break;
 
         case ActivePhase::Publishing:
@@ -596,7 +603,9 @@ bool ReportEngine::start_known_request(
         return true;
     }
 
-    if (!active_request_.force_rebuild && stored &&
+    const bool interrupted = stored &&
+        (stored->view.night.flags & REPORT_SIGNAL_STORE_NIGHT_REBUILD_PLOTS);
+    if (!active_request_.force_rebuild && stored && !interrupted &&
         stored->view.night.source_revision == active_request_.artifact.source_revision) {
         const uint32_t generation = stored->view.night.generation;
         complete_active(OperationOutcome::succeeded(),
@@ -623,7 +632,7 @@ bool ReportEngine::start_known_request(
         (source->source_flags & NIGHT_CATALOG_SOURCE_EDF) &&
         ((stored->view.night.source_flags & NIGHT_CATALOG_SOURCE_EDF) ||
          stored->view.night.checkpoint_slot != 0);
-    previous_metadata_ = !active_request_.force_rebuild && edf_append
+    previous_metadata_ = !active_request_.force_rebuild && !interrupted && edf_append
         ? retained_metadata_ : ReportSignalStoreMetadata{};
     if (previous_metadata_.metadata) active_store_generation_ = stored->view.night.generation;
     return start_build(now_ms);
@@ -1497,8 +1506,7 @@ void ReportEngine::cancel_active_work() {
                             ReportExecutorError::None);
             break;
         case ActivePhase::Publishing:
-            // Once submitted, night.meta may already select the other LOD
-            // bank and pages. Drain the completion so the catalog sees it.
+            // Drain the final commit so the catalog sees the published pages.
             if (!store_.committing_metadata()) store_.cancel();
             break;
         case ActivePhase::Idle:

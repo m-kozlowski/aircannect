@@ -32,8 +32,6 @@ struct ReportSignalStoreStatus {
     bool terminal() const;
 };
 
-class ReportLodCopy;
-
 // Owned by one builder track across all of its flushes. Existing pages
 // remain reserved until night.meta publishes the staged index.
 struct ReportTrackPublication {
@@ -41,7 +39,10 @@ struct ReportTrackPublication {
     ReportSamplePresence index;
     uint8_t pending_replay[REPORT_SIGNAL_STORE_BLOCK_BITMAP_BYTES] = {};
     bool direct_edf = false;
-    bool lod_ready = false;
+
+    // Shared by the indexed tracks of this append. The builder owns it.
+    ReportSignalStoreMetadata *recovery = nullptr;
+    size_t metadata_index = 0;
 
     uint16_t allocate_page(size_t slot) const;
 };
@@ -199,7 +200,6 @@ private:
     // Block persistence
     ReportSignalStoreTrack track_;
     ReportTrackPublication *publication_ = nullptr;
-    ReportLodCopy *lod_copy_ = nullptr;
     size_t presence_block_ = 0;
     size_t presence_cell_ = 0;
     std::shared_ptr<LargeByteBuffer> presence_bytes_;

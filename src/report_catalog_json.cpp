@@ -70,7 +70,7 @@ std::shared_ptr<ReportCatalogJson> new_directory(
 void write_night(JsonObject row, const ReportCatalogJson &index, const NightCatalog &owner,
                  const NightCatalogRecord &night, bool detail) {
     const auto *stored = visible_store(index, night.sleep_day);
-    const bool ready = stored && stored->source_revision == night.source_revision;
+    const bool ready = stored && stored->ready(night.source_revision);
     set_day(row["id"].to<JsonVariant>(), night.sleep_day);
     row["duration_min"] = night_catalog_duration_minutes(owner, night);
     row["materialized"] = ready;

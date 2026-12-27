@@ -469,11 +469,12 @@ bool format_night_etag(const ReportNightQuery &query,
     const int written = snprintf(
         out,
         out_size,
-        "\"night-%s-%016llx-%08lx-%u\"",
+        "\"night-%s-%016llx-%08lx-%u%s\"",
         day,
         static_cast<unsigned long long>(query.source_revision.value()),
         static_cast<unsigned long>(query.generation),
-        static_cast<unsigned>(query.view.night.compression_version));
+        static_cast<unsigned>(query.view.night.compression_version),
+        query.view.night.flags & REPORT_SIGNAL_STORE_NIGHT_REBUILD_PLOTS ? "-repair" : "");
     return written > 0 && static_cast<size_t>(written) < out_size;
 }
 
@@ -1042,6 +1043,11 @@ void ReportHttpController::poll() {
                 version_changed = current.state != ReportStoreQueryState::Ready ||
                     (entry.window && current.outdated) ||
                     current.source_revision != entry.source_revision || current.generation != entry.generation;
+                if (!version_changed && (current.view.night.flags & REPORT_SIGNAL_STORE_NIGHT_REBUILD_PLOTS)) {
+                    const auto *prior = entry.generation_owner
+                        ? entry.generation_owner->cached(entry.sleep_day) : nullptr;
+                    version_changed = !prior || prior->metadata != current.metadata;
+                }
             }
         }
 

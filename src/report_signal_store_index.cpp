@@ -26,7 +26,8 @@ constexpr uint8_t EVENT_MAGIC[8] = {
 constexpr uint32_t KNOWN_NIGHT_FLAGS =
     REPORT_SIGNAL_STORE_NIGHT_SUMMARY_AVAILABLE |
     REPORT_SIGNAL_STORE_NIGHT_OPEN_SESSION |
-    REPORT_SIGNAL_STORE_NIGHT_TIME_UNRESOLVED;
+    REPORT_SIGNAL_STORE_NIGHT_TIME_UNRESOLVED |
+    REPORT_SIGNAL_STORE_NIGHT_REBUILD_PLOTS;
 constexpr size_t EVENT_BITMAP_OFFSET = 48;
 
 // Keep the v7 header and absolute presence offsets. Only a night whose
@@ -116,7 +117,8 @@ bool sessions_valid(const ReportSignalStoreNight &night) {
     return duration == night.closed_therapy_duration_ms;
 }
 
-bool presence_valid(const ReportSignalStoreTrack &track, const ReportSignalStoreNight &night) {
+bool presence_valid(const ReportSignalStoreTrack &track, const ReportSignalStoreNight &night,
+                    bool &rewriting) {
     if (track.storage == ReportSampleStorage::Raw) {
         return !track.presence && !track.lod_bank;
     }
@@ -134,10 +136,14 @@ bool presence_valid(const ReportSignalStoreTrack &track, const ReportSignalStore
 
     uint8_t used[ReportSamplePresence::MaxPages / 8] = {};
     for (size_t slot = 0; slot < REPORT_SIGNAL_STORE_MAX_BLOCKS; ++slot) {
-        const uint16_t page = get_le16(track.presence + slot * 2);
+        const uint16_t entry = get_le16(track.presence + slot * 2);
+        if (!entry) continue;
+        if (!track.block_present(slot)) return false;
+        if (entry & ReportSamplePresence::Rewriting) rewriting = true;
+
+        const uint16_t page = entry & ~ReportSamplePresence::Rewriting;
         if (!page) continue;
-        if (slot >= track.block_slot_count || !bit(track.present_blocks, slot) ||
-            page > ReportSamplePresence::MaxPages || bit(used, page - 1)) return false;
+        if (page > ReportSamplePresence::MaxPages || bit(used, page - 1)) return false;
 
         set_bit(used, page - 1);
     }
@@ -146,9 +152,10 @@ bool presence_valid(const ReportSignalStoreTrack &track, const ReportSignalStore
 
 bool tracks_valid(const ReportSignalStoreNight &night, size_t &indexed_tracks) {
     indexed_tracks = 0;
+    bool rewriting = false;
     for (size_t i = 0; i < night.track_count; ++i) {
         const ReportSignalStoreTrack &track = night.tracks[i];
-        if (!report_signal_store_track_valid(track) || !presence_valid(track, night) ||
+        if (!report_signal_store_track_valid(track) || !presence_valid(track, night, rewriting) ||
             track.sleep_day != night.sleep_day ||
             track.source_revision != night.data_revision() ||
             track.generation != night.generation) {
@@ -164,7 +171,7 @@ bool tracks_valid(const ReportSignalStoreNight &night, size_t &indexed_tracks) {
             }
         }
     }
-    return true;
+    return rewriting == bool(night.flags & REPORT_SIGNAL_STORE_NIGHT_REBUILD_PLOTS);
 }
 
 void encode_track(uint8_t *out, const ReportSignalStoreTrack &track) {
@@ -609,6 +616,7 @@ bool ReportSignalStoreNightCodec::decode(
         return false;
     }
 
+    bool rewriting = false;
     for (size_t i = 0; i < night.track_count; ++i) {
         // Check the offset before allowing track() to borrow the index.
         // Requiring packed order excludes holes, overlaps and aliases.
@@ -625,7 +633,7 @@ bool ReportSignalStoreNightCodec::decode(
 
         ReportSignalStoreTrack track;
         if (!view.track(i, track) || !report_signal_store_track_valid(track) ||
-            !presence_valid(track, night)) {
+            !presence_valid(track, night, rewriting)) {
             view = {};
             return false;
         }
@@ -639,7 +647,8 @@ bool ReportSignalStoreNightCodec::decode(
             }
         }
     }
-    if (expected != length) {
+    if (expected != length ||
+        rewriting != bool(night.flags & REPORT_SIGNAL_STORE_NIGHT_REBUILD_PLOTS)) {
         view = {};
         return false;
     }
@@ -709,6 +718,18 @@ ReportSignalStoreMetadata ReportSignalStoreNightCodec::with_daily_summary(
     return rewrite(saved, updated);
 }
 
+ReportSignalStoreMetadata ReportSignalStoreNightCodec::mark_rewrite(
+    const ReportSignalStoreMetadata &saved, size_t track_index, size_t slot) {
+    ReportSignalStoreTrack track;
+    if (!saved.view.track(track_index, track) || !track.presence ||
+        !track.block_present(slot)) return {};
+    if (track.rewriting(slot)) return saved;
+
+    auto updated = saved.view;
+    updated.night.flags |= REPORT_SIGNAL_STORE_NIGHT_REBUILD_PLOTS;
+    return rewrite(saved, updated, track.presence - saved.metadata->data() + 2 * slot);
+}
+
 ReportSignalStoreMetadata ReportSignalStoreNightCodec::reject_revision(
     const ReportSignalStoreMetadata &saved,
     SourceRevision revision) {
@@ -719,7 +740,7 @@ ReportSignalStoreMetadata ReportSignalStoreNightCodec::reject_revision(
 
 ReportSignalStoreMetadata ReportSignalStoreNightCodec::rewrite(
     const ReportSignalStoreMetadata &saved,
-    ReportSignalStoreNightView &updated) {
+    ReportSignalStoreNightView &updated, size_t mark_offset) {
     const auto &view = saved.view;
     const size_t records_size = saved.metadata->size() -
         (view.session_records - saved.metadata->data()) -
@@ -734,6 +755,10 @@ ReportSignalStoreMetadata ReportSignalStoreNightCodec::rewrite(
     memset(bytes, 0, HeaderBytes);
     encode_header(bytes, total_bytes, updated.night);
     memcpy(bytes + HeaderBytes, view.session_records, records_size);
+    if (mark_offset) {
+        auto *entry = bytes + mark_offset;
+        put_le16(entry, get_le16(entry) | ReportSamplePresence::Rewriting);
+    }
 
     uint8_t *tracks = bytes + HeaderBytes + view.night.session_count * SessionBytes;
     if (!view.presence_base) {
