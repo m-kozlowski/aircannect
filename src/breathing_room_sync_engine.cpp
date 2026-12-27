@@ -23,7 +23,14 @@ bool daily(const CloudBatch &batch, const File &file) {
 
 bool BreathingRoomSyncEngine::select_files(bool recovered) {
     auto &batch = journal_.batch;
-    if (batch.oximetry()) return false;
+    if (batch.oximetry()) {
+        for (const auto &file : batch.files) {
+            const char *name = storage_basename_from_path(batch.path(file));
+            const char *ext = strrchr(name, '.');
+            if (!ext || (file.offset ? strcmp(ext, ".csv") : strcmp(ext, ".bin"))) return false;
+        }
+        return true;
+    }
     auto &files = batch.files;
     const auto original = files.size();
     std::sort(files.begin(), files.end(), [&](const File &a, const File &b) {
@@ -125,6 +132,12 @@ struct BreathingRoomSyncEngine::Upload {
 };
 
 ExportStep BreathingRoomSyncEngine::transfer() {
+    if (journal_.batch.oximetry()) {
+        if (work_ == Work::Create) return next(Work::Upload);
+        if (work_ == Work::Upload) return upload_recording();
+        return fail("invalid_recording_phase");
+    }
+
     switch (work_) {
         case Work::Create: return upload(false);
         case Work::Status: return poll_sessions();

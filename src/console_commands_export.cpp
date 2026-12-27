@@ -147,6 +147,7 @@ void print_cloud_status(Print &out, const CloudSyncStatus &status) {
         out.print(record.reason);
     };
 
+    if (status.oximetry_requires_premium) out.print(" oximetry=premium_required");
     refusal(" rejected_cpap=", status.cpap_refusal);
     refusal(" rejected_oximetry=", status.oximetry_refusal);
     out.print(" files=");

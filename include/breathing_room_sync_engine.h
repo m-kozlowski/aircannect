@@ -22,6 +22,9 @@ private:
     ExportStep verify_sessions();
     ExportStep finish(const char *error = nullptr);
 
+    ExportStep upload_recording();
+    ExportStep stop_recordings();
+
     BreathingRoomClient client_;
 };
 

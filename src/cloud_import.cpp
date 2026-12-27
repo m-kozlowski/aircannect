@@ -140,6 +140,7 @@ std::shared_ptr<const LargeByteBuffer> CloudImport::encode(const char *account) 
         row["path"] = batch.path(file);
         row["name"] = batch.name(file);
         row["offset"] = file.offset;
+        if (file.offset_minutes) row["offset_minutes"] = file.offset_minutes;
         row["size"] = file.size;
         row["mtime"] = file.modified;
         row["hash"] = file.hash;
@@ -185,7 +186,7 @@ CloudImport::Decode CloudImport::decode(const char *account, const LargeByteBuff
     if (!uuid || (uuid.size() && !id.assign(uuid.c_str(), uuid.size()))) return Decode::Damaged;
 
     if (per_session) {
-        if (uuid.size() || phase == Phase::Receiving) return Decode::Damaged;
+        if (uuid.size() || (phase == Phase::Receiving && !batch.oximetry())) return Decode::Damaged;
         const auto ids = doc["sessions"].as<JsonArrayConst>();
         if (ids.size() > 1000 || (phase == Phase::Processing) != (ids.size() > 0) ||
             (batch.oximetry() && (ids.size() || phase == Phase::Verifying))) return Decode::Damaged;
@@ -215,6 +216,12 @@ CloudImport::Decode CloudImport::decode(const char *account, const LargeByteBuff
         file.size = row["size"].as<uint64_t>();
         file.modified = row["mtime"].as<uint64_t>();
         file.reason = row["reason"] | "";
+        if (!row["offset_minutes"].isNull()) {
+            if (!batch.oximetry() || !file.offset || !row["offset_minutes"].is<int16_t>())
+                return Decode::Damaged;
+            file.offset_minutes = row["offset_minutes"];
+            if (file.offset_minutes < -1440 || file.offset_minutes > 1440) return Decode::Damaged;
+        }
         if (!read_enum(row["state"], Outcomes, file.outcome) || file.offset > file.size) return Decode::Damaged;
 
         const auto hash = row["hash"].as<JsonString>();
@@ -226,7 +233,7 @@ CloudImport::Decode CloudImport::decode(const char *account, const LargeByteBuff
         if (file.outcome == Outcome::Rejected || file.outcome == Outcome::Deferred ||
             file.outcome == Outcome::ImportFailed) {
             if (file.reason.empty()) return Decode::Damaged;
-        } else if (file.size - file.offset > batch.file_limit()) return Decode::Damaged;
+        } else if (file.size - file.offset > batch.file_limit(file, per_session)) return Decode::Damaged;
 
         if ((terminal() && (file.outcome == Outcome::Pending || file.outcome == Outcome::Stored)) ||
             (!terminal() && (file.outcome == Outcome::Deferred || file.outcome == Outcome::Confirmed)) ||

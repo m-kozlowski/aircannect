@@ -20,6 +20,7 @@ public:
         uint64_t size;
         uint64_t modified;
         size_t offset;
+        int16_t offset_minutes = 0;
     };
     struct Selection {
         const ReportOximetryRecording *record;

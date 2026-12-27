@@ -15,13 +15,7 @@ void ReportOximetrySampleReader::begin(const ReportOximetryRecording &recording)
 
 bool ReportOximetrySampleReader::csv_row(ReportOximetrySample &sample) {
     char *field[8];
-    field[0] = row_;
-    for (size_t i = 1; i < 8; ++i) {
-        char *comma = strchr(field[i-1], ',');
-        if (!comma) return false;
-        *comma = 0;
-        field[i] = comma + 1;
-    }
+    if (!OximetryCsv::split_row(row_, field)) return false;
     if (!parse_utc_iso8601_ms(field[6], sample.time_ms) ||
         sample.time_ms < recording_->start_ms || sample.time_ms < last_ms_ ||
         sample.time_ms >= recording_->csv_end_ms) return false;

@@ -108,6 +108,7 @@ void append_cloud_json(LargeTextBuffer &json, const CloudSyncStatus &status) {
     json_add_bool(json, "checking", status.checking);
     json_add_uint64(json, "last_check_epoch", status.last_check_epoch);
 
+    if (status.oximetry_requires_premium) json_add_bool(json, "oximetry_requires_premium", true);
     json_add_string(json, "rejected_day", status.cpap_refusal.day);
     json_add_string(json, "rejected_reason", status.cpap_refusal.reason);
     json_add_string(json, "rejected_oximetry_day", status.oximetry_refusal.day);

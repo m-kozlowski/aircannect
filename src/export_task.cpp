@@ -77,6 +77,7 @@ bool ExportTask::begin(const ExportEndpointConfig &config,
     runtime_->sleephq.begin(config.sleephq, scan_port, read_port, stream_port,
                             write_port, path_port);
     runtime_->aerivue.set_oximetry_sources(originals, saved_sensor);
+    runtime_->breathingroom.set_oximetry_sources(originals, saved_sensor);
     runtime_->aerivue.begin(scan_port, read_port, stream_port, write_port, path_port);
     runtime_->breathingroom.begin(scan_port, read_port, stream_port, write_port, path_port);
     runtime_->aerivue.configure(config.aerivue, runtime_->inputs.aerivue_generation);

@@ -72,6 +72,7 @@ void CloudSyncEngine::configure(const CloudExportConfig &config, uint32_t genera
 }
 
 void CloudSyncEngine::rearm_oximetry() {
+    status_.oximetry_requires_premium = false;
     if (!++oximetry_generation_) ++oximetry_generation_;
     status_.oximetry_generation = originals_ && config_.oximetry_source[0] ? oximetry_generation_ : 0;
     status_.prefer_oximetry_bin = config_.prefer_oximetry_bin;
@@ -197,6 +198,7 @@ ExportStep CloudSyncEngine::check_account() {
 
     status_.completed_check_generation = status_.config_generation;
     status_.last_check_epoch = storage_export_current_epoch_seconds_or_zero();
+    if (status_.oximetry_requires_premium) rearm_oximetry();
     status_.checking = false;
     Log::logf(CAT_EXPORT, LOG_INFO, "[%s] check ok\n", tag_);
 
@@ -575,6 +577,7 @@ ExportStep CloudSyncEngine::select() {
         if (!planner_.started() || journal_.terminal()) inventory_.reset();
         journal_ = {};
         if (sync_->reason == ExportReason::Oximetry) {
+            if (!status_.oximetry_generation) return finish_sync();
             return next(oximetry_ ? Work::OximetrySource : Work::OximetryDay);
         }
         if (planner_.started()) return next(Work::Plan);
@@ -742,6 +745,7 @@ ExportStep CloudSyncEngine::oximetry_file() {
     auto &file = batch.files.back();
     file.size = entry.info.size;
     file.modified = entry.info.mtime;
+    if (!bin && scope_ == StorageExportPlannerScope::BreathingRoom) file.offset_minutes = csv.offset_minutes;
     return ExportStep::Working;
 }
 
@@ -768,6 +772,7 @@ ExportStep CloudSyncEngine::collect_recording(const StorageExportInventoryEntryV
 
     OximetryCsv::Header header;
     if (OximetryCsv::parse_header({prefix, size}, r->source, r->id, header, &csv.offset)) {
+        csv.offset_minutes = static_cast<int16_t>(header.offset_minutes);
         oximetry_->inspect(entry.path, false, &csv);
     }
 
@@ -826,7 +831,13 @@ void CloudSyncEngine::configure_stream(StorageStreamReader &reader, const File &
 
 bool CloudSyncEngine::hash_file(const File &file, char (&hash)[33]) {
     StorageStreamReader stream;
-    configure_stream(stream, file);
+    if (file.offset && scope_ == StorageExportPlannerScope::BreathingRoom) {
+        // The V2 header sets the local time in the converted CSV.
+        stream.configure(*stream_, journal_.batch.path(file), file.size, file.modified);
+    } else {
+        configure_stream(stream, file);
+    }
+
     const auto op = operation();
     ExportUploadReader reader(stream, op);
 
@@ -842,6 +853,15 @@ ExportStep CloudSyncEngine::inspect() {
         if (journal_.terminal()) return next(Work::Receipts);
 
         if (!preparing_ && changed_) {
+            if (batch.oximetry() && scope_ == StorageExportPlannerScope::BreathingRoom) {
+                // Each recording has its own reply. Finish the unchanged
+                // files and let the next selection read corrected headers.
+                files.erase(std::remove_if(files.begin(), files.end(),
+                                           [](const File &f) { return !f.included; }), files.end());
+
+                return next(files.empty() ? Work::Remove : Work::Create);
+            }
+
             // A lost file reply can leave that name occupied. Never replace
             // it with a different version in the receiving import.
             Log::logf(CAT_EXPORT, LOG_WARN,
@@ -923,7 +943,8 @@ ExportStep CloudSyncEngine::inspect() {
     file.outcome = Outcome::Pending;
     file.hash[0] = 0;
 
-    if (file.size - file.offset > batch.file_limit()) {
+    const bool breathing_room = scope_ == StorageExportPlannerScope::BreathingRoom;
+    if (file.size - file.offset > batch.file_limit(file, breathing_room)) {
         file.outcome = Outcome::Rejected;
         file.reason = "file_too_large";
     } else if (!hash_file(file, file.hash)) {

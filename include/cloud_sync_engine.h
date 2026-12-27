@@ -48,6 +48,7 @@ struct CloudSyncStatus {
 
     uint32_t oximetry_generation = 0;
     bool prefer_oximetry_bin = false;
+    bool oximetry_requires_premium = false;
     uint32_t oximetry_deadline = 0;
 };
 

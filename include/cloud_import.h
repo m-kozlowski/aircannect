@@ -14,6 +14,7 @@ namespace aircannect {
 // source and the local path. A CSV can start after its metadata line.
 struct CloudBatch {
     enum class Outcome { Pending, Stored, Confirmed, Rejected, Deferred, ImportFailed };
+    static constexpr uint64_t BreathingRoomRecordingLimit = 8ULL * 1024 * 1024;
 
     struct File {
         StorageExportPaths::File location;
@@ -24,6 +25,7 @@ struct CloudBatch {
         bool included = false;  // Selected for this upload or receipt pass only.
 
         bool primary = false;  // EDF used for session precheck.
+        int16_t offset_minutes = 0;
         Outcome outcome = Outcome::Pending;
         ExportText reason;
     };
@@ -38,7 +40,13 @@ struct CloudBatch {
     const char *path(const File &file) const { return paths[file.location.path]; }
     const char *name(const File &file) const { return paths[file.location.name]; }
     bool oximetry() const { return source[0] != 0; }
-    uint64_t file_limit() const { return (oximetry() ? 4ULL : 50ULL) * 1024 * 1024; }
+    uint64_t file_limit(const File &file, bool breathing_room) const {
+        if (!oximetry()) return 50ULL * 1024 * 1024;
+        if (!breathing_room) return 4ULL * 1024 * 1024;
+
+        // Check a converted CSV against the limit once its wire size is known.
+        return file.offset ? UINT64_MAX : BreathingRoomRecordingLimit;
+    }
     void folder(const File &file, char (&out)[AC_STORAGE_PATH_MAX]) const;
 };
 

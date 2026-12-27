@@ -82,6 +82,18 @@ RingCsvStatus check_ring_csv(std::string_view prefix, std::string_view source, s
                              int32_t offset_minutes, std::string_view first_row);
 inline constexpr char Columns[] =
     "Time,Oxygen Level,Pulse Rate,Motion,O2 Reminder,PR Reminder,UTC,PI\r\n";
+// Split a mutable, NUL-terminated data row after removing CRLF.
+inline bool split_row(char *row, char *(&field)[8]) {
+    field[0] = row;
+    for (size_t i = 1; i < 8; ++i) {
+        char *comma = strchr(field[i-1], ',');
+        if (!comma) return false;
+        *comma = 0;
+        field[i] = comma + 1;
+    }
+    return true;
+}
+
 inline constexpr size_t MaxRow = 112;
 constexpr size_t MaxHeader = 256;
 size_t format_header(char (&out)[MaxHeader], const char *source, const char *id,
