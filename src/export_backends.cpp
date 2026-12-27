@@ -28,10 +28,6 @@ constexpr ExportOperationRule FILE_RULES[] = {
      {ExportPriority::Maintenance, true, true}},
 };
 
-constexpr ExportOperationRule MANUAL_IMPORT_RULES[] = {
-    TEST_CONNECTION, STARTUP_CHECK, MANUAL_CHECK, MANUAL_IMPORT,
-};
-
 constexpr ExportOperationRule IMPORT_RULES[] = {
     TEST_CONNECTION, STARTUP_CHECK, MANUAL_CHECK,
     MANUAL_IMPORT, IDLE_BACKFILL, POST_THERAPY,
@@ -192,7 +188,7 @@ const ExportBackendDefinition AERIVUE_EXPORT_DEFINITION = {
 };
 
 const ExportBackendDefinition BREATHINGROOM_EXPORT_DEFINITION = {
-    ExportEndpoint::BreathingRoom, MANUAL_IMPORT_RULES, std::size(MANUAL_IMPORT_RULES),
+    ExportEndpoint::BreathingRoom, IMPORT_RULES, std::size(IMPORT_RULES),
 };
 
 ExportBackend make_export_backend(StorageSyncEngine &engine,
