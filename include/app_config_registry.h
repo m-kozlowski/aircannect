@@ -31,6 +31,7 @@ enum class AppConfigGroup : uint8_t {
     SleepHq,
     Nfs,
     Aerivue,
+    BreathingRoom,
     Keybindings,
     Display,
     Vpn,
@@ -90,6 +91,7 @@ enum AppConfigDirty : uint32_t {
     AC_CONFIG_DIRTY_SCHEDULE = 1UL << 27,
     AC_CONFIG_DIRTY_NFS_SYNC = 1UL << 28,
     AC_CONFIG_DIRTY_AERIVUE_SYNC = 1UL << 29,
+    AC_CONFIG_DIRTY_BREATHINGROOM_SYNC = 1UL << 30,
 };
 
 static constexpr uint32_t AC_CONFIG_DIRTY_ALL =
@@ -102,6 +104,7 @@ static constexpr uint32_t AC_CONFIG_DIRTY_ALL =
     AC_CONFIG_DIRTY_LOG_LEVELS | AC_CONFIG_DIRTY_SYSLOG |
     AC_CONFIG_DIRTY_SMB_SYNC | AC_CONFIG_DIRTY_SLEEPHQ_SYNC |
     AC_CONFIG_DIRTY_NFS_SYNC | AC_CONFIG_DIRTY_AERIVUE_SYNC |
+    AC_CONFIG_DIRTY_BREATHINGROOM_SYNC |
     AC_CONFIG_DIRTY_FILE_LOG | AC_CONFIG_DIRTY_UPDATE_URL |
     AC_CONFIG_DIRTY_AS11_TRANSPORT | AC_CONFIG_DIRTY_AS11_OTA_KEY |
     AC_CONFIG_DIRTY_ONBOARDING | AC_CONFIG_DIRTY_KEYBINDINGS |
@@ -157,6 +160,10 @@ enum class AppConfigFieldId : uint8_t {
     AerivueKey,
     AerivueOximetrySource,
     AerivueOximetryFormat,
+    BreathingRoomEnabled,
+    BreathingRoomToken,
+    BreathingRoomOximetrySource,
+    BreathingRoomOximetryFormat,
     HttpUser,
     HttpPassword,
     AuthWhitelist,

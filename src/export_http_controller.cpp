@@ -101,7 +101,7 @@ void append_sleephq_sync_json(LargeTextBuffer &json,
     json_add_int(json, "undated_journals", status.undated_journals);
 }
 
-void append_aerivue_json(LargeTextBuffer &json, const AerivueSyncStatus &status) {
+void append_cloud_json(LargeTextBuffer &json, const CloudSyncStatus &status) {
     append_sync_json(json, status, status.enabled);
     json_add_bool(json, "ready", status.config_generation &&
                   status.completed_check_generation == status.config_generation);
@@ -183,7 +183,9 @@ bool ExportHttpController::build_status_snapshot(LargeTextBuffer &json) {
     json += "},\"sleephq\":{";
     append_sleephq_sync_json(json, status.sleephq);
     json += "},\"aerivue\":{";
-    append_aerivue_json(json, status.aerivue);
+    append_cloud_json(json, status.aerivue);
+    json += "},\"breathingroom\":{";
+    append_cloud_json(json, status.breathingroom);
 
     if (status.test.id) {
         json += "},\"test\":{";
@@ -232,7 +234,7 @@ void ExportHttpController::send_status(AsyncWebServerRequest *request, ExportEnd
     if (endpoint == ExportEndpoint::SleepHq) {
         append_sleephq_sync_json(json, coordinator_->sleephq_snapshot());
     } else if (endpoint == ExportEndpoint::Aerivue) {
-        append_aerivue_json(json, coordinator_->aerivue_status());
+        append_cloud_json(json, coordinator_->cloud_status(endpoint));
     } else {
         append_file_sync_json(json, coordinator_->file_status(endpoint));
     }

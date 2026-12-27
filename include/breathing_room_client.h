@@ -2,8 +2,7 @@
 
 #include <vector>
 
-#include "export_http_client.h"
-#include "export_import_types.h"
+#include "cloud_import_client.h"
 
 namespace aircannect {
 
@@ -21,10 +20,12 @@ struct BreathingRoomStatus {
     uint32_t waiting = 0;
 };
 
-class BreathingRoomClient {
+class BreathingRoomClient final : public CloudImportClient {
 public:
+    BreathingRoomClient() : CloudImportClient("breathingroom.io", "BR", "Breathing-Room-Version", "2026-09-28") {}
+
     bool check_account(const char *token, ExportAccount &account,
-                       const BackgroundOperationControl *operation = nullptr);
+                       const BackgroundOperationControl *operation = nullptr) override;
     bool status(const char *token, const ExportUuid *ids, size_t count,
                 BreathingRoomStatus &status, const BackgroundOperationControl *operation);
     bool upload(const char *token, const ExportUploadFiles &files, BreathingRoomUpload &out,
@@ -38,13 +39,8 @@ public:
     bool upload_oximetry(const char *token, const ExportUpload &file, ExportText &rejection,
                          const BackgroundOperationControl &operation);
 
-    void disconnect() { http_.disconnect(); }
-    const char *last_error() const { return http_.last_error(); }
-    uint32_t retry_after_ms() const { return http_.retry_after_ms(); }
-
 private:
     bool error(const char *message);
-    ExportHttpClient http_{"breathingroom.io", "BR", "Breathing-Room-Version", "2026-09-28"};
 };
 
 }  // namespace aircannect

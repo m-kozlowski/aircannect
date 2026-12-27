@@ -135,12 +135,11 @@ void print_sleephq_status(Print &out, ExportCoordinator &exports) {
     print_transfer(out, status);
 }
 
-void print_aerivue_status(Print &out, ExportCoordinator &exports) {
-    const auto status = exports.aerivue_status();
+void print_cloud_status(Print &out, const CloudSyncStatus &status) {
     print_state(out, status);
     print_account_times(out, status);
 
-    const auto refusal = [&](const char *name, const AerivueRefusal &record) {
+    const auto refusal = [&](const char *name, const CloudRefusal &record) {
         if (!record.reason[0]) return;
         out.print(name);
         out.print(record.day[0] ? record.day : "--");
@@ -167,6 +166,7 @@ constexpr SyncCommand destinations[] = {
     {ExportEndpoint::Nfs, "nfs", "NFS", ExportOperation::Reconcile},
     {ExportEndpoint::SleepHq, "sleephq", "SLEEPHQ", ExportOperation::Check},
     {ExportEndpoint::Aerivue, "aerivue", "AERIVUE", ExportOperation::Check},
+    {ExportEndpoint::BreathingRoom, "breathingroom", "BR", ExportOperation::Check},
 };
 
 void handle_destination(Print &out, const SyncCommand &target, const String &action,
@@ -183,7 +183,8 @@ void handle_destination(Print &out, const SyncCommand &target, const String &act
             case ExportEndpoint::SleepHq:
                 return print_sleephq_status(out, exports);
             case ExportEndpoint::Aerivue:
-                return print_aerivue_status(out, exports);
+            case ExportEndpoint::BreathingRoom:
+                return print_cloud_status(out, exports.cloud_status(target.endpoint));
         }
     }
 
@@ -240,7 +241,7 @@ void handle_sync(Print &out, String rest, ExportCoordinator &exports) {
     }
 
     print_unknown_command(out, "SYNC", "sync status, sync smb ..., sync nfs ..., "
-                                       "sync sleephq ..., sync aerivue ...");
+                                       "sync sleephq ..., sync aerivue ..., sync breathingroom ...");
 }
 
 }  // namespace

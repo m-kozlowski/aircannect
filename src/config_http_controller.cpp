@@ -60,6 +60,7 @@ size_t config_json_reserve(const char *section) {
         strcmp(section, "nfs") == 0 ||
         strcmp(section, "sleephq") == 0 ||
         strcmp(section, "aerivue") == 0 ||
+        strcmp(section, "breathingroom") == 0 ||
         strcmp(section, "vpn") == 0) {
         return CONFIG_JSON_RESERVE_SYNC_SECTION;
     }
@@ -492,7 +493,8 @@ void ConfigHttpController::register_routes(HttpRouteRegistry &server) {
     for (size_t i = 0; i < SectionCount; ++i) {
         const AppConfigGroup group = static_cast<AppConfigGroup>(i);
         if (group == AppConfigGroup::Smb || group == AppConfigGroup::Nfs ||
-            group == AppConfigGroup::SleepHq || group == AppConfigGroup::Aerivue) {
+            group == AppConfigGroup::SleepHq || group == AppConfigGroup::Aerivue ||
+            group == AppConfigGroup::BreathingRoom) {
             String test = "/api/onboarding/test/";
             test += app_config_group_id(group);
             server.on(AsyncURIMatcher::exact(test), HTTP_POST,
@@ -593,10 +595,12 @@ void ConfigHttpController::execute(Command &command) {
             Log::logf(CAT_CONFIG, LOG_WARN,
                       "rejected web config key=%s reason=bad_type\n",
                       field->key);
-            if (field->group == AppConfigGroup::Nfs || field->group == AppConfigGroup::Aerivue) {
+            if (field->group == AppConfigGroup::Nfs || field->group == AppConfigGroup::Aerivue ||
+                field->group == AppConfigGroup::BreathingRoom) {
                 config_->cancel_transaction();
                 const char *reason = field->group == AppConfigGroup::Nfs
-                    ? "invalid_nfs_value" : "invalid_aerivue_value";
+                    ? "invalid_nfs_value" : field->group == AppConfigGroup::Aerivue
+                    ? "invalid_aerivue_value" : "invalid_breathingroom_value";
                 publish_update_result(command.update_revision, false, config_->revision(), reason);
                 return;
             }
@@ -645,6 +649,10 @@ void ConfigHttpController::execute(Command &command) {
             case AppConfigGroup::Aerivue:
                 work.endpoint = ExportEndpoint::Aerivue;
                 work.test->config.aerivue = candidate.aerivue;
+                break;
+            case AppConfigGroup::BreathingRoom:
+                work.endpoint = ExportEndpoint::BreathingRoom;
+                work.test->config.breathingroom = candidate.breathingroom;
                 break;
             case AppConfigGroup::SleepHq:
                 work.endpoint = ExportEndpoint::SleepHq;

@@ -72,7 +72,7 @@ ConfigFieldUpdate ConfigService::set_transaction_value(
         !field_result.accepted) {
         update.disposition = ConfigFieldDisposition::InvalidValue;
         if (field->group == AppConfigGroup::Vpn || field->group == AppConfigGroup::Nfs ||
-            field->group == AppConfigGroup::Aerivue) {
+            field->group == AppConfigGroup::Aerivue || field->group == AppConfigGroup::BreathingRoom) {
             invalid_group_ = field->group;
         }
         return update;
@@ -134,6 +134,7 @@ ConfigService::PreparedUpdate ConfigService::prepare_transaction() {
             case AppConfigGroup::Vpn: result.error = "invalid_wireguard_value"; break;
             case AppConfigGroup::Nfs: result.error = "invalid_nfs_value"; break;
             case AppConfigGroup::Aerivue: result.error = "invalid_aerivue_value"; break;
+            case AppConfigGroup::BreathingRoom: result.error = "invalid_breathingroom_value"; break;
             default: result.error = "invalid_value"; break;
         }
     }
@@ -161,6 +162,14 @@ ConfigService::PreparedUpdate ConfigService::prepare_transaction() {
         if (candidate.aerivue_enabled && candidate.aerivue_key.isEmpty()) {
             result.error = "aerivue_key_required";
             result.rejected_group = AppConfigGroup::Aerivue;
+        }
+    }
+
+    if (!result.error && (result.dirty & AC_CONFIG_DIRTY_BREATHINGROOM_SYNC)) {
+        const auto &candidate = transaction_store_->data();
+        if (candidate.breathingroom_enabled && candidate.breathingroom_token.isEmpty()) {
+            result.error = "breathingroom_token_required";
+            result.rejected_group = AppConfigGroup::BreathingRoom;
         }
     }
 

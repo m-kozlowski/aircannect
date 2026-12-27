@@ -1128,6 +1128,7 @@ static void apply_config_runtime_effects(void *,
     if (dirty & (AC_CONFIG_DIRTY_SMB_SYNC |
                  AC_CONFIG_DIRTY_NFS_SYNC |
                  AC_CONFIG_DIRTY_AERIVUE_SYNC |
+                 AC_CONFIG_DIRTY_BREATHINGROOM_SYNC |
                  AC_CONFIG_DIRTY_SLEEPHQ_SYNC)) {
         export_config_pending = true;
     }

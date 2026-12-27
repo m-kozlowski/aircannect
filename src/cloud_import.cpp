@@ -1,4 +1,4 @@
-#include "aerivue_import.h"
+#include "cloud_import.h"
 
 #include <algorithm>
 #include <strings.h>
@@ -13,7 +13,7 @@
 namespace aircannect {
 namespace {
 
-using Outcome = AerivueBatch::Outcome;
+using Outcome = CloudBatch::Outcome;
 constexpr const char *Phases[] = {"planned", "receiving", "processing", "done", "failed"};
 constexpr const char *Outcomes[] = {
     "pending", "stored", "confirmed", "rejected", "deferred", "import_failed"
@@ -30,13 +30,7 @@ bool read_enum(JsonVariantConst field, const char *const (&names)[N], T &value) 
     return false;
 }
 
-bool account_problem(const char *message) {
-    // The API can refuse a valid recording until the account has a time zone.
-    return strcasestr(message, "time zone") || strcasestr(message, "timezone") ||
-           strcasestr(message, "time_zone");
-}
-
-bool belongs_to_batch(const AerivueBatch &batch, const char *path) {
+bool belongs_to_batch(const CloudBatch &batch, const char *path) {
     if (!storage_user_path_valid(path)) return false;
     if (batch.oximetry()) {
         std::string_view source, suffix, id;
@@ -58,7 +52,7 @@ bool belongs_to_batch(const AerivueBatch &batch, const char *path) {
 
 }  // namespace
 
-bool AerivueBatch::select(const char *date, const char *oximetry_source) {
+bool CloudBatch::select(const char *date, const char *oximetry_source) {
     if (!files.empty() || !date || !oximetry_source ||
         (*date && !storage_export_is_datalog_day_name(date)) ||
         (*oximetry_source && (!*date || !oximetry_source_valid(oximetry_source)))) return false;
@@ -68,7 +62,7 @@ bool AerivueBatch::select(const char *date, const char *oximetry_source) {
     return true;
 }
 
-bool AerivueBatch::add(const char *local_path, const char *upload_name, uint64_t offset) {
+bool CloudBatch::add(const char *local_path, const char *upload_name, uint64_t offset) {
     if (!local_path || !belongs_to_batch(*this, local_path)) return false;
 
     const auto *local = storage_basename_from_path(local_path);
@@ -88,7 +82,7 @@ bool AerivueBatch::add(const char *local_path, const char *upload_name, uint64_t
     return true;
 }
 
-void AerivueBatch::folder(const File &file, char (&out)[AC_STORAGE_PATH_MAX]) const {
+void CloudBatch::folder(const File &file, char (&out)[AC_STORAGE_PATH_MAX]) const {
     if (oximetry()) {
         snprintf(out, sizeof(out), "OXIMETRY/%s", day);
         return;
@@ -100,49 +94,14 @@ void AerivueBatch::folder(const File &file, char (&out)[AC_STORAGE_PATH_MAX]) co
     out[length ? length - 1 : 0] = 0;
 }
 
-const char *AerivueImport::phase_name() const {
+const char *CloudImport::phase_name() const {
     return Phases[static_cast<size_t>(phase)];
 }
 
-void AerivueImport::finish(const AerivueImportResult &result) {
-    phase = result.state == AerivueImportResult::State::Failed ? Phase::Failed : Phase::Done;
-    for (auto &file : batch.files) {
-        if (file.outcome == Outcome::Rejected) continue;
-
-        if (phase == Phase::Failed) {
-            file.reason = result.error;
-        } else if (file.outcome != Outcome::Stored) {
-            // bytesReceived is cumulative, including retransmissions.
-            file.reason = "no_file_reply";
-        } else if (!batch.oximetry()) {
-            if (result.cpap) {
-                file.outcome = Outcome::Confirmed;
-                continue;
-            }
-            file.reason = "missing_cpap_result";
-        } else {
-            const auto *match = result.recording(batch.name(file));
-            if (match && match->imported) {
-                file.outcome = Outcome::Confirmed;
-                continue;
-            }
-            if (match && !match->error.empty()) {
-                file.reason = match->error;
-                file.outcome = account_problem(file.reason.c_str()) ? Outcome::Deferred : Outcome::Rejected;
-                continue;
-            }
-            file.reason = "missing_recording_result";
-        }
-
-        file.outcome = phase == Phase::Failed && !account_problem(file.reason.c_str())
-            ? Outcome::ImportFailed : Outcome::Deferred;
-    }
-}
-
-AerivueText AerivueImport::rejection_key(const AerivueBatch::File *file) const {
+ExportText CloudImport::rejection_key(const CloudBatch::File *file) const {
     // An individual refusal follows the file. Failure of an entire import
     // must not exclude common files such as STR.edf from a different night.
-    const auto version = [this](const AerivueBatch::File &item) {
+    const auto version = [this](const CloudBatch::File &item) {
         const auto digest = StorageDayReceipt::file_digest(batch.path(item), item.hash);
         // A file over the size limit has no content hash.
         return *item.hash ? digest : digest ^ (item.size - item.offset);
@@ -158,7 +117,7 @@ AerivueText AerivueImport::rejection_key(const AerivueBatch::File *file) const {
     return key;
 }
 
-std::shared_ptr<const LargeByteBuffer> AerivueImport::encode(const char *account) const {
+std::shared_ptr<const LargeByteBuffer> CloudImport::encode(const char *account) const {
     LargeJsonAllocator allocator;
     JsonDocument doc(&allocator);
     doc["v"] = 1;
@@ -199,7 +158,7 @@ std::shared_ptr<const LargeByteBuffer> AerivueImport::encode(const char *account
     return LargeByteBuffer::freeze(std::move(bytes));
 }
 
-AerivueImport::Decode AerivueImport::decode(const char *account, const LargeByteBuffer &bytes) try {
+CloudImport::Decode CloudImport::decode(const char *account, const LargeByteBuffer &bytes) try {
     if (bytes.size() <= 9 || bytes.data()[8] != '\n') return Decode::Damaged;
     const auto *json = bytes.data() + 9;
     const size_t size = bytes.size() - 9;

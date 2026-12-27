@@ -204,6 +204,15 @@ to the Wi-Fi gateway and retries with backoff.
 | `aer_oxi` | Empty, `auto`, `udp`, or an oximeter source ID | `auto` | Oximetry source. Empty disables oximetry. |
 | `aer_oxi_format` | `csv`, `bin` | `csv` | CSV uses corrected time. BIN keeps the oximeter's clock. In BIN mode, devices with recording downloads enabled wait for the original BIN. Other sources can send CSV. |
 
+## Breathing Room Sync
+
+| Key | Values | Default | Description |
+| --- | --- | --- | --- |
+| `br_en` | boolean | `off` | Upload nights to Breathing Room. |
+| `br_token` | Personal access token | empty | Required to enable export. |
+| `br_oxi` | Empty, `auto`, `udp`, or an oximeter source ID | `auto` | Oximetry requires Premium. Empty disables it. |
+| `br_oxi_format` | `csv`, `bin` | `csv` | CSV uses corrected time. BIN uses the oximeter's clock. |
+
 ## Logging
 
 | Key | Values | Default | Description |

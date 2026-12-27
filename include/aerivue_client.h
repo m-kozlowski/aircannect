@@ -2,8 +2,7 @@
 
 #include <vector>
 
-#include "export_http_client.h"
-#include "export_import_types.h"
+#include "cloud_import_client.h"
 
 namespace aircannect {
 
@@ -27,10 +26,12 @@ struct AerivueImportResult {
     const Recording *recording(const char *name) const;
 };
 
-class AerivueClient {
+class AerivueClient final : public CloudImportClient {
 public:
+    AerivueClient() : CloudImportClient("aerivue.app", "AERIVUE") {}
+
     bool check_account(const char *key, AerivueAccount &account,
-                       const BackgroundOperationControl *operation = nullptr);
+                       const BackgroundOperationControl *operation = nullptr) override;
 
     bool create(const char *key, AerivueImportId &id,
                 const BackgroundOperationControl &operation);
@@ -40,14 +41,6 @@ public:
                  const BackgroundOperationControl &operation);
     bool status(const char *key, const AerivueImportId &id,
                 AerivueImportResult &result, const BackgroundOperationControl &operation);
-
-    void disconnect() { http_.disconnect(); }
-    const char *last_error() const { return http_.last_error(); }
-    uint32_t retry_after_ms() const { return http_.retry_after_ms(); }
-    bool dropped() const { return http_.drop() != ExportHttpClient::Drop::None; }
-
-private:
-    ExportHttpClient http_{"aerivue.app", "AERIVUE"};
 };
 
 }  // namespace aircannect

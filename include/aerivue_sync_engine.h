@@ -1,170 +1,27 @@
 #pragma once
 
-#include <atomic>
-#include <optional>
-
-#include "aerivue_import.h"
-#include "export_endpoint.h"
-#include "export_endpoint_config.h"
-#include "export_step.h"
-#include "oximetry_export_plan.h"
-#include "storage_export_inventory_session.h"
-#include "storage_stream_reader.h"
+#include "aerivue_client.h"
+#include "cloud_sync_engine.h"
 
 namespace aircannect {
 
-struct AerivueRefusal {
-    char day[9]{};
-    char reason[192]{};
-};
-
-struct AerivueSyncStatus {
-    ExportState state = ExportState::Disabled;
-    bool enabled = false;
-    bool configured = false;
-    bool network_available = false;
-    bool pending = false;
-    bool durable_state_pending = false;
-    uint32_t config_generation = 0;
-    uint32_t completed_check_generation = 0;
-
-    bool checking = false;
-    uint32_t started_ms = 0;
-    uint32_t updated_ms = 0;
-    uint64_t last_check_epoch = 0;
-    uint64_t last_sync_epoch = 0;
-    uint64_t last_failure_epoch = 0;
-    uint32_t retry_due_ms = 0;
-    char last_error[96] = {};
-
-    char current_path[AC_STORAGE_PATH_MAX]{};
-    uint32_t files_uploaded = 0;
-    uint64_t bytes_uploaded = 0;
-    uint32_t last_sync_files_uploaded = 0;
-    uint64_t last_sync_bytes_uploaded = 0;
-    AerivueRefusal cpap_refusal;
-    AerivueRefusal oximetry_refusal;
-
-    uint32_t oximetry_generation = 0;
-    bool prefer_oximetry_bin = false;
-    uint32_t oximetry_deadline = 0;
-};
-
-class AerivueSyncEngine {
+class AerivueSyncEngine final : public CloudSyncEngine {
 public:
-    void begin(StorageScanPort &scan, StorageReadPort &read, StorageStreamPort &stream,
-               StorageAtomicWritePort &write, StoragePathPort &path);
-    void set_oximetry_sources(OximetryExportPlan::DayProvider originals,
-                              OximetryExportPlan::SavedSensor saved_sensor);
-
-    // These signals can arrive while the export worker is in TLS.
-    uint32_t invalidate_account();
-    void set_runtime_blocked(bool blocked) { blocked_.store(blocked); }
-    void cancel_automatic_sync() { cancel_automatic_.store(true); }
-
-    // Only the export worker accesses the configuration and status.
-    void configure(const AerivueExportConfig &config, uint32_t generation);
-    void set_network_available(bool available) { status_.network_available = available; }
-    const AerivueSyncStatus &status() const { return status_; }
-
-    bool request_check();
-    ExportStep test_connection(ExportConnectionTest &test);
-    bool request_sync(const ExportRequest &request);
-    // An explicit selection follows recovery of the previous import.
-    bool request_import(AerivueBatch selection = {});
-    ExportStep step();
-    bool release_media();
+    AerivueSyncEngine()
+        : CloudSyncEngine("AERIVUE", "/aircannect/sync/aerivue", &ExportEndpointConfig::aerivue) {}
 
 private:
-    enum class Work {
-        Check, Read, Decode, Quarantine, Select, PlanCatalog, PlanDay, Plan,
-        OximetryDay, OximetrySource, OximetryFile, Catalog, Day, Inspect,
-        Create, Upload, Process, Status, VerifyMissing, Receipts, Remove
-    };
-
-    bool current() const;
-    BackgroundOperationControl operation(bool draft = false);
-    bool take_request();
-    ExportStep check_account();
-    ExportStep next(Work work);
-    ExportStep fail(const char *error, uint32_t delay = 0);
-    ExportStep remote_failure();
-    ExportStep complete();
-    ExportStep finish_sync();
-    void note_refusal(const char *reason);
-    void note_saved_refusal(const StorageExportInventory::RejectedFile &file);
-    void reset_run();
-
-    ExportStep load();
-    ExportStep decode();
-    ExportStep checkpoint(Work next);
-    ExportStep persist();
-    ExportStep select();
-    ExportStep load_plan();
-    ExportStep plan();
-    ExportStep prepare_batch();
-
-    void rearm_oximetry();
-    ExportStep oximetry_day();
-    ExportStep oximetry_source();
-    ExportStep oximetry_file();
-    ExportStep collect_recording(const StorageExportInventoryEntryView &entry);
-
-    ExportStep inventory();
-    ExportStep inspect();
-    const StorageExportInventory &owner(const AerivueBatch::File &file) const;
-    void configure_stream(StorageStreamReader &reader, const AerivueBatch::File &file);
-    bool hash_file(const AerivueBatch::File &file, char (&hash)[33]);
+    CloudImportClient &client() override { return client_; }
+    bool take_request() override;
+    ExportStep transfer() override;
     ExportStep upload();
     ExportStep remote_status();
     ExportStep verify_missing();
-    ExportStep receipts();
+    void finish(const AerivueImportResult &result);
 
-    std::atomic<uint32_t> requested_generation_{1};
-    std::atomic<bool> blocked_{true};
-    std::atomic<bool> cancel_automatic_{false};
-    AerivueExportConfig config_;
-    AerivueAccount account_;
-    AerivueSyncStatus status_;
     AerivueClient client_;
-    Work work_ = Work::Check;
-    bool resume_after_check_ = false;
-    uint8_t retry_attempt_ = 0;
     uint32_t last_budget_ms_ = 0;
     uint32_t request_debt_ms_ = 0;
-    uint32_t poll_due_ = 0;
-    uint32_t poll_started_ = 0;
-
-    // Storage operations are serialized with the network step that needs them.
-    StorageStreamPort *stream_ = nullptr;
-    StorageExportInventorySession inventory_;
-    StorageFileClient io_;
-    StoragePreparedFile prepared_;
-    std::unique_ptr<LargeByteBuffer> reading_;
-    size_t cursor_ = 0;
-    char account_dir_[AC_STORAGE_PATH_MAX]{};
-    char journal_path_[AC_STORAGE_PATH_MAX]{};
-    char state_dir_[AC_STORAGE_PATH_MAX]{};
-    char error_[AC_STORAGE_ERROR_MAX]{};
-
-    // The request survives a retry. The planner holds only this run's cursor.
-    std::optional<ExportRequest> sync_;
-    StorageExportPlanner planner_;
-    OximetryExportPlan::DayProvider originals_ = nullptr;
-    OximetryExportPlan::SavedSensor saved_sensor_ = nullptr;
-    uint32_t oximetry_generation_ = 0;
-    std::optional<OximetryExportPlan> oximetry_;
-
-    AerivueBatch selection_;
-    AerivueImport journal_;
-    bool saved_ = false;
-    bool selected_ = false;
-    bool preparing_ = false;
-    bool changed_ = false;
-    bool deferred_ = false;
-    bool saw_refusal_ = false;
-    std::shared_ptr<const LargeByteBuffer> writing_;
-    char receipt_path_[AC_STORAGE_PATH_MAX]{};
 };
 
 }  // namespace aircannect

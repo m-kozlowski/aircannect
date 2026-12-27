@@ -31,7 +31,7 @@ void ManagementConsole::print_help(Print &out, const String &topic_arg) {
         out.println("  oxi               oximetry source and BLE injector status");
         out.println("  report            therapy report preparation and catalog");
         out.println("  storage           persistent storage and file operations");
-        out.println("  sync              SMB, NFS, SleepHQ and Aerivue exports");
+        out.println("  sync              SMB, NFS, SleepHQ, Aerivue and Breathing Room exports");
         out.println("  ota               AirCANnect firmware OTA status");
         out.println("  resmed-ota        AS11 firmware upload/apply workflow");
         return;
@@ -162,6 +162,8 @@ void ManagementConsole::print_help(Print &out, const String &topic_arg) {
         out.println("  sync aerivue check        check the saved Aerivue key");
         out.println("  sync aerivue run          queue an Aerivue sync");
         out.println("  sync aerivue run YYYYMMDD sync one DATALOG day");
+        out.println("  sync breathingroom [status] show Breathing Room sync status");
+        out.println("  sync breathingroom check  check the saved access token");
         return;
     }
 

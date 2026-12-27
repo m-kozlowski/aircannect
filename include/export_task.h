@@ -9,6 +9,7 @@
 #include <stdint.h>
 
 #include "aerivue_sync_engine.h"
+#include "breathing_room_sync_engine.h"
 #include "board.h"
 #include "export_endpoint_config.h"
 #include "runtime_snapshots.h"
@@ -69,7 +70,8 @@ struct ExportStatusSnapshot {
     StorageSyncStatus smb;
     StorageSyncStatus nfs;
     ExportSleepHqStatusSnapshot sleephq;
-    AerivueSyncStatus aerivue;
+    CloudSyncStatus aerivue;
+    CloudSyncStatus breathingroom;
     ExportConnectionResult test;
 };
 
@@ -116,7 +118,7 @@ public:
     bool status_snapshot(ExportStatusSnapshot &out) const;
     StorageSyncStatus file_status(ExportEndpoint endpoint) const;
     ExportSleepHqStatusSnapshot sleephq_status() const;
-    AerivueSyncStatus aerivue_status() const;
+    CloudSyncStatus cloud_status(ExportEndpoint endpoint) const;
 #if AC_STACK_PROFILE_ENABLED
     uint32_t stack_high_water_bytes() const;
 #endif
@@ -140,6 +142,7 @@ private:
         NetworkSnapshot network;
         uint32_t config_generation = 1;
         uint32_t aerivue_generation = 1;
+        uint32_t breathingroom_generation = 1;
         uint32_t activity_generation = 0;
         uint32_t network_generation = 0;
         std::array<uint32_t, AC_EXPORT_ENDPOINT_CAPACITY> defer_until_ms = {};

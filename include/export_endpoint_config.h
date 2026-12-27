@@ -48,21 +48,22 @@ struct SleepHqExportConfig {
     bool prefer_oximetry_bin = false;
 };
 
-struct AerivueExportConfig {
+struct CloudExportConfig {
     bool enabled = false;
     char key[193] = {};
     char oximetry_source[33] = {};
     bool prefer_oximetry_bin = false;
 
-    bool same_account(const AerivueExportConfig &other) const;
-    bool operator==(const AerivueExportConfig &other) const;
+    bool same_account(const CloudExportConfig &other) const;
+    bool operator==(const CloudExportConfig &other) const;
 };
 
 struct ExportEndpointConfig {
     SmbExportConfig smb;
     SleepHqExportConfig sleephq;
     NfsExportConfig nfs;
-    AerivueExportConfig aerivue;
+    CloudExportConfig aerivue;
+    CloudExportConfig breathingroom;
 };
 
 struct ExportConnectionResult {

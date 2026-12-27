@@ -1,8 +1,9 @@
 #pragma once
 
 #include <memory>
+#include <vector>
 
-#include "aerivue_client.h"
+#include "export_import_types.h"
 #include "storage_export_paths.h"
 #include "storage_export_plan.h"
 #include "large_byte_buffer.h"
@@ -11,7 +12,7 @@ namespace aircannect {
 
 // One selection from the planner. The remote folder follows from the
 // source and the local path. A CSV can start after its metadata line.
-struct AerivueBatch {
+struct CloudBatch {
     enum class Outcome { Pending, Stored, Confirmed, Rejected, Deferred, ImportFailed };
 
     struct File {
@@ -23,7 +24,7 @@ struct AerivueBatch {
         bool included = false;  // Selected for this upload or receipt pass only.
 
         Outcome outcome = Outcome::Pending;
-        AerivueText reason;
+        ExportText reason;
     };
 
     char day[9]{};
@@ -40,20 +41,19 @@ struct AerivueBatch {
     void folder(const File &file, char (&out)[AC_STORAGE_PATH_MAX]) const;
 };
 
-struct AerivueImport {
+struct CloudImport {
     enum class Phase { Planned, Receiving, Processing, Done, Failed };
     enum class Decode { Valid, Damaged, OutOfMemory };
 
-    AerivueImportId id;
-    AerivueBatch batch;
+    ExportUuid id;
+    CloudBatch batch;
     Phase phase = Phase::Planned;
-    AerivueText firmware;
+    ExportText firmware;
 
     bool terminal() const { return phase == Phase::Done || phase == Phase::Failed; }
     const char *phase_name() const;
-    void finish(const AerivueImportResult &result);
 
-    AerivueText rejection_key(const AerivueBatch::File *file = nullptr) const;
+    ExportText rejection_key(const CloudBatch::File *file = nullptr) const;
     std::shared_ptr<const LargeByteBuffer> encode(const char *account) const;
     Decode decode(const char *account, const LargeByteBuffer &bytes);
 };

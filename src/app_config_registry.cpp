@@ -478,6 +478,25 @@ static constexpr AppConfigFieldDescriptor CONFIG_FIELDS[] = {
      EXPORT_OXIMETRY_FORMATS, std::size(EXPORT_OXIMETRY_FORMATS), -1,
      AC_CFG_OFFSET(aerivue_oximetry_format)},
 
+    {"br_en", AppConfigFieldId::BreathingRoomEnabled, AppConfigGroup::BreathingRoom, 10,
+     AppConfigFieldType::Bool, PROVISIONABLE, AC_CONFIG_DIRTY_BREATHINGROOM_SYNC,
+     "Breathing Room export", "Upload nights to Breathing Room.", nullptr, 0, -1,
+     AC_CFG_OFFSET(breathingroom_enabled)},
+    {"br_token", AppConfigFieldId::BreathingRoomToken, AppConfigGroup::BreathingRoom, 20,
+     AppConfigFieldType::Secret, SECRET_PROVISIONABLE, AC_CONFIG_DIRTY_BREATHINGROOM_SYNC,
+     "Access token", "Personal access token from Breathing Room.",
+     nullptr, 0, -1, AC_CFG_OFFSET(breathingroom_token)},
+    {"br_oxi", AppConfigFieldId::BreathingRoomOximetrySource, AppConfigGroup::BreathingRoom, 30,
+     AppConfigFieldType::String, PROVISIONABLE, AC_CONFIG_DIRTY_BREATHINGROOM_SYNC,
+     "Oximetry source", "Oximetry requires Premium. Use auto, udp or a source ID, or leave empty.",
+     nullptr, 0, -1, AC_CFG_OFFSET(breathingroom_oximetry_source)},
+    {"br_oxi_format", AppConfigFieldId::BreathingRoomOximetryFormat,
+     AppConfigGroup::BreathingRoom, 40, AppConfigFieldType::String, PROVISIONABLE,
+     AC_CONFIG_DIRTY_BREATHINGROOM_SYNC, "Oximetry upload format",
+     "CSV uses corrected time. BIN keeps the oximeter's clock.",
+     EXPORT_OXIMETRY_FORMATS, std::size(EXPORT_OXIMETRY_FORMATS), -1,
+     AC_CFG_OFFSET(breathingroom_oximetry_format)},
+
     AC_SCHEDULE_FIELD(1),
     AC_SCHEDULE_FIELD(2),
     AC_SCHEDULE_FIELD(3),
@@ -842,15 +861,27 @@ bool AppConfigFieldWriter::set_value(
             return config.set_export_oximetry_format(
                 config.data_.sleephq_oximetry_format, value, field.dirty);
         case AppConfigFieldId::AerivueEnabled:
-            return parse_bool_yesno(value, parsed_bool) && config.set_aerivue_enabled(parsed_bool);
+            return parse_bool_yesno(value, parsed_bool) &&
+                   config.set_cloud_enabled(config.data_.aerivue_enabled, parsed_bool, field.dirty);
         case AppConfigFieldId::AerivueKey:
-            return config.set_aerivue_key(value);
+            return config.set_cloud_key(config.data_.aerivue_key, value, field.dirty);
         case AppConfigFieldId::AerivueOximetrySource:
             return config.set_export_oximetry_source(
                 config.data_.aerivue_oximetry_source, value, field.dirty);
         case AppConfigFieldId::AerivueOximetryFormat:
             return config.set_export_oximetry_format(
                 config.data_.aerivue_oximetry_format, value, field.dirty);
+        case AppConfigFieldId::BreathingRoomEnabled:
+            return parse_bool_yesno(value, parsed_bool) &&
+                   config.set_cloud_enabled(config.data_.breathingroom_enabled, parsed_bool, field.dirty);
+        case AppConfigFieldId::BreathingRoomToken:
+            return config.set_cloud_key(config.data_.breathingroom_token, value, field.dirty);
+        case AppConfigFieldId::BreathingRoomOximetrySource:
+            return config.set_export_oximetry_source(
+                config.data_.breathingroom_oximetry_source, value, field.dirty);
+        case AppConfigFieldId::BreathingRoomOximetryFormat:
+            return config.set_export_oximetry_format(
+                config.data_.breathingroom_oximetry_format, value, field.dirty);
         case AppConfigFieldId::HttpUser:
             return config.set_http_auth(value, cfg.http_password);
         case AppConfigFieldId::HttpPassword:
@@ -999,6 +1030,7 @@ bool app_config_loads_field(const AppConfigFieldDescriptor &field, uint32_t stor
     // Only schema 25 and later assign meaning to the export switches.
     return stored_schema >= 25 || (field.group != AppConfigGroup::Nfs &&
                                    field.group != AppConfigGroup::Aerivue &&
+                                   field.group != AppConfigGroup::BreathingRoom &&
                                    field.id != AppConfigFieldId::SmbEnabled &&
                                    field.id != AppConfigFieldId::SleepHqEnabled);
 }
@@ -1018,6 +1050,7 @@ const char *app_config_group_id(AppConfigGroup group) {
         case AppConfigGroup::Nfs: return "nfs";
         case AppConfigGroup::SleepHq: return "sleephq";
         case AppConfigGroup::Aerivue: return "aerivue";
+        case AppConfigGroup::BreathingRoom: return "breathingroom";
         case AppConfigGroup::Keybindings: return "keybindings";
         case AppConfigGroup::Display: return "display";
         case AppConfigGroup::Schedule: return "schedule";
@@ -1042,6 +1075,7 @@ const char *app_config_group_label(AppConfigGroup group) {
         case AppConfigGroup::Nfs: return "NFS";
         case AppConfigGroup::SleepHq: return "SleepHQ";
         case AppConfigGroup::Aerivue: return "Aerivue";
+        case AppConfigGroup::BreathingRoom: return "Breathing Room";
         case AppConfigGroup::Keybindings: return "Buttons";
         case AppConfigGroup::Display: return "Display";
         case AppConfigGroup::Schedule: return "Scheduled actions";

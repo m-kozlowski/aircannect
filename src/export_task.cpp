@@ -27,12 +27,14 @@ struct ExportTask::Runtime {
     StorageSyncEngine nfs{nfs_client};
     SleepHqSyncEngine sleephq;
     AerivueSyncEngine aerivue;
+    BreathingRoomSyncEngine breathingroom;
 
-    ExportBackend installed_backends[4] = {
+    ExportBackend installed_backends[5] = {
         make_export_backend(smb, SMB_EXPORT_DEFINITION),
         make_export_backend(sleephq),
         make_export_backend(nfs, NFS_EXPORT_DEFINITION),
-        make_export_backend(aerivue),
+        make_export_backend(aerivue, AERIVUE_EXPORT_DEFINITION),
+        make_export_backend(breathingroom, BREATHINGROOM_EXPORT_DEFINITION),
     };
     ExportBackendRegistry backends{installed_backends, std::size(installed_backends)};
     PublishedInputs inputs;
@@ -67,7 +69,6 @@ bool ExportTask::begin(const ExportEndpointConfig &config,
     runtime_->inputs.config = config;
     runtime_->input_snapshot.config = config;
     runtime_->sleephq.set_oximetry_sources(originals, saved_sensor);
-    runtime_->aerivue.set_oximetry_sources(originals, saved_sensor);
 
     for (auto *engine : {&runtime_->smb, &runtime_->nfs}) {
         engine->begin(config, scan_port, read_port, stream_port, write_port, path_port);
@@ -75,8 +76,11 @@ bool ExportTask::begin(const ExportEndpointConfig &config,
 
     runtime_->sleephq.begin(config.sleephq, scan_port, read_port, stream_port,
                             write_port, path_port);
+    runtime_->aerivue.set_oximetry_sources(originals, saved_sensor);
     runtime_->aerivue.begin(scan_port, read_port, stream_port, write_port, path_port);
+    runtime_->breathingroom.begin(scan_port, read_port, stream_port, write_port, path_port);
     runtime_->aerivue.configure(config.aerivue, runtime_->inputs.aerivue_generation);
+    runtime_->breathingroom.configure(config.breathingroom, runtime_->inputs.breathingroom_generation);
     applied_config_generation_ = runtime_->inputs.config_generation;
 
     runtime_->control_status.initialized = true;
@@ -135,6 +139,10 @@ bool ExportTask::publish_config(const ExportEndpointConfig &config) {
     if (changed) {
         if (!runtime_->inputs.config.aerivue.same_account(config.aerivue)) {
             runtime_->inputs.aerivue_generation = runtime_->aerivue.invalidate_account();
+        }
+
+        if (!runtime_->inputs.config.breathingroom.same_account(config.breathingroom)) {
+            runtime_->inputs.breathingroom_generation = runtime_->breathingroom.invalidate_account();
         }
 
         runtime_->inputs.config = config;
@@ -327,6 +335,7 @@ void ExportTask::apply_inputs(const PublishedInputs &inputs,
         runtime_->nfs.configure(inputs.config);
         runtime_->sleephq.configure(inputs.config.sleephq);
         runtime_->aerivue.configure(inputs.config.aerivue, inputs.aerivue_generation);
+        runtime_->breathingroom.configure(inputs.config.breathingroom, inputs.breathingroom_generation);
         applied_config_generation_ = inputs.config_generation;
     }
 
@@ -510,6 +519,7 @@ void ExportTask::publish_status() {
     published.smb = runtime_->smb.status();
     published.nfs = runtime_->nfs.status();
     published.aerivue = runtime_->aerivue.status();
+    published.breathingroom = runtime_->breathingroom.status();
     published.sleephq.sync = runtime_->sleephq.status();
     published.sleephq.enabled = shq.enabled;
 
@@ -615,8 +625,9 @@ ExportSleepHqStatusSnapshot ExportTask::sleephq_status() const {
     return published_status(&ExportStatusSnapshot::sleephq);
 }
 
-AerivueSyncStatus ExportTask::aerivue_status() const {
-    return published_status(&ExportStatusSnapshot::aerivue);
+CloudSyncStatus ExportTask::cloud_status(ExportEndpoint endpoint) const {
+    return published_status(endpoint == ExportEndpoint::BreathingRoom
+        ? &ExportStatusSnapshot::breathingroom : &ExportStatusSnapshot::aerivue);
 }
 
 #if AC_STACK_PROFILE_ENABLED

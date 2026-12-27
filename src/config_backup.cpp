@@ -233,6 +233,7 @@ void ConfigRestore::prepare_config(ConfigRestoreResult &result) {
             case AppConfigGroup::Vpn: skip[index] = "wireguard_rejected"; break;
             case AppConfigGroup::Nfs: skip[index] = "nfs_rejected"; break;
             case AppConfigGroup::Aerivue: skip[index] = "aerivue_rejected"; break;
+            case AppConfigGroup::BreathingRoom: skip[index] = "breathingroom_rejected"; break;
             default: skip[index] = "invalid_value"; break;
         }
         Log::logf(CAT_CONFIG, LOG_WARN,

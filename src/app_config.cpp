@@ -215,9 +215,9 @@ void trim_nfs_trailing_slash(String &path) {
     }
 }
 
-bool valid_aerivue_key(const String &key) {
+bool valid_cloud_key(const String &key) {
     return key != AC_CONFIG_SECRET_SENTINEL && key.indexOf(' ') < 0 &&
-           !printable_ascii_reject_reason(key, sizeof(AerivueExportConfig::key) - 1,
+           !printable_ascii_reject_reason(key, sizeof(CloudExportConfig::key) - 1,
                                           "too_long", "bad_char");
 }
 
@@ -607,8 +607,11 @@ bool AppConfig::load() {
         }
     }
 
-    if (!valid_aerivue_key(data_.aerivue_key)) data_.aerivue_key = "";
+    if (!valid_cloud_key(data_.aerivue_key)) data_.aerivue_key = "";
     if (data_.aerivue_key.isEmpty()) data_.aerivue_enabled = false;
+
+    if (!valid_cloud_key(data_.breathingroom_token)) data_.breathingroom_token = "";
+    if (data_.breathingroom_token.isEmpty()) data_.breathingroom_enabled = false;
 
     if (!app_config_schema_allows_automatic_rewrite(schema_mode)) {
         Log::logf(CAT_CONFIG, LOG_WARN,
@@ -1212,19 +1215,19 @@ bool AppConfig::set_sleephq_mask_id(const String &mask_id) {
     return mark_dirty(AC_CONFIG_DIRTY_SLEEPHQ_SYNC);
 }
 
-bool AppConfig::set_aerivue_enabled(bool enabled) {
-    if (data_.aerivue_enabled == enabled) return true;
-    data_.aerivue_enabled = enabled;
-    return mark_dirty(AC_CONFIG_DIRTY_AERIVUE_SYNC);
+bool AppConfig::set_cloud_enabled(bool &field, bool enabled, uint32_t dirty) {
+    if (field == enabled) return true;
+    field = enabled;
+    return mark_dirty(dirty);
 }
 
-bool AppConfig::set_aerivue_key(String key) {
+bool AppConfig::set_cloud_key(String &field, String key, uint32_t dirty) {
     key.trim();
-    if (!valid_aerivue_key(key)) return false;
-    if (key == data_.aerivue_key) return true;
+    if (!valid_cloud_key(key)) return false;
+    if (key == field) return true;
 
-    data_.aerivue_key = std::move(key);
-    return mark_dirty(AC_CONFIG_DIRTY_AERIVUE_SYNC);
+    field = std::move(key);
+    return mark_dirty(dirty);
 }
 
 bool AppConfig::set_export_oximetry_source(String &field, const String &source,

@@ -34,8 +34,8 @@ ExportSleepHqStatusSnapshot ExportCoordinator::sleephq_snapshot() const {
                  : ExportSleepHqStatusSnapshot();
 }
 
-AerivueSyncStatus ExportCoordinator::aerivue_status() const {
-    return task_ ? task_->aerivue_status() : AerivueSyncStatus();
+CloudSyncStatus ExportCoordinator::cloud_status(ExportEndpoint endpoint) const {
+    return task_ ? task_->cloud_status(endpoint) : CloudSyncStatus();
 }
 
 ExportCoordinator::EndpointSchedule &ExportCoordinator::schedule(ExportEndpoint id) {
