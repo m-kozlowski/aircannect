@@ -217,12 +217,10 @@ std::shared_ptr<const LargeByteBuffer> ReportSignalStoreFileCodec::encode_header
     uint8_t *bytes = output->data();
     memset(bytes, 0, HeaderBytes);
     memcpy(bytes, FILE_MAGIC, sizeof(FILE_MAGIC));
-    put_le16(bytes + 8, Version);
+    put_le16(bytes + 8, track.fixed_header ? Version : LegacyVersion);
     put_le16(bytes + 10, HeaderBytes);
-    put_le32(bytes + 12, static_cast<uint32_t>(file_layout.total_bytes));
     put_le32(bytes + 16, static_cast<uint32_t>(track.sleep_day.epoch_days()));
     put_le32(bytes + 20, track.generation);
-    put_le64(bytes + 24, track.source_revision.value());
     bytes[32] = static_cast<uint8_t>(track.signal);
     bytes[33] = static_cast<uint8_t>(track.encoding);
     bytes[34] = static_cast<uint8_t>(track.unit);
@@ -235,21 +233,26 @@ std::shared_ptr<const LargeByteBuffer> ReportSignalStoreFileCodec::encode_header
     put_le32(bytes + 52, file_layout.samples_per_block);
     put_le64(bytes + 56, static_cast<uint64_t>(track.first_block_start_ms));
     put_le32(bytes + 64, track.grid_phase_ms);
-    put_le16(bytes + 68, track.present_block_count);
     bytes[70] = static_cast<uint8_t>(level);
     put_le32(bytes + 72, HeaderBytes);
     put_le32(bytes + 76, file_layout.block_bytes);
     put_le32(bytes + 80, file_layout.interval_ms);
     put_le32(bytes + 84, file_layout.cell_count);
-    put_le64(bytes + 112, static_cast<uint64_t>(track.first_valid_sample_ms));
-    put_le64(bytes + 120, static_cast<uint64_t>(track.last_valid_sample_ms));
-    put_le64(bytes + 128, track.valid_sample_count);
-    put_le64(bytes + 136, track.expected_sample_count);
-    memcpy(bytes + PRESENT_BITMAP_OFFSET,
-           track.present_blocks,
-           REPORT_SIGNAL_STORE_BLOCK_BITMAP_BYTES);
     put_le32(bytes + 160, offset_bits);
     put_i16(bytes + 164, track.missing_value);
+
+    if (!track.fixed_header) {
+        put_le32(bytes + 12, static_cast<uint32_t>(file_layout.total_bytes));
+        put_le64(bytes + 24, track.source_revision.value());
+        put_le16(bytes + 68, track.present_block_count);
+        put_le64(bytes + 112, static_cast<uint64_t>(track.first_valid_sample_ms));
+        put_le64(bytes + 120, static_cast<uint64_t>(track.last_valid_sample_ms));
+        put_le64(bytes + 128, track.valid_sample_count);
+        put_le64(bytes + 136, track.expected_sample_count);
+        memcpy(bytes + PRESENT_BITMAP_OFFSET,
+               track.present_blocks,
+               REPORT_SIGNAL_STORE_BLOCK_BITMAP_BYTES);
+    }
 
     return LargeByteBuffer::freeze(std::move(output));
 }
@@ -348,13 +351,12 @@ ReportSignalStoreFileCodec::encode_blocks(
 bool ReportSignalStoreFileCodec::inspect(
     const uint8_t *bytes,
     size_t length,
-    ReportSignalStoreFileView &view) {
+    ReportSignalStoreFileView &view,
+    const ReportSignalStoreTrack *published) {
     view = {};
     if (!bytes || length < HeaderBytes ||
         memcmp(bytes, FILE_MAGIC, sizeof(FILE_MAGIC)) != 0 ||
-        get_le16(bytes + 8) != Version ||
         get_le16(bytes + 10) != HeaderBytes ||
-        get_le32(bytes + 12) != length ||
         get_le32(bytes + 48) != REPORT_SIGNAL_STORE_BLOCK_MS ||
         get_le32(bytes + 72) != HeaderBytes) {
         return false;
@@ -367,7 +369,6 @@ bool ReportSignalStoreFileCodec::inspect(
     }
 
     track.generation = get_le32(bytes + 20);
-    track.source_revision = SourceRevision(get_le64(bytes + 24));
     track.signal = static_cast<ReportSignalId>(bytes[32]);
     track.encoding = static_cast<ReportSignalStoreEncoding>(bytes[33]);
     track.unit = static_cast<ReportSignalStoreUnit>(bytes[34]);
@@ -377,14 +378,6 @@ bool ReportSignalStoreFileCodec::inspect(
     track.sample_interval_ms = get_le32(bytes + 40);
     track.first_block_start_ms = static_cast<int64_t>(get_le64(bytes + 56));
     track.grid_phase_ms = get_le32(bytes + 64);
-    track.present_block_count = get_le16(bytes + 68);
-    track.first_valid_sample_ms = static_cast<int64_t>(get_le64(bytes + 112));
-    track.last_valid_sample_ms = static_cast<int64_t>(get_le64(bytes + 120));
-    track.valid_sample_count = get_le64(bytes + 128);
-    track.expected_sample_count = get_le64(bytes + 136);
-    memcpy(track.present_blocks,
-           bytes + PRESENT_BITMAP_OFFSET,
-           REPORT_SIGNAL_STORE_BLOCK_BITMAP_BYTES);
 
     const uint32_t scale_bits = get_le32(bytes + 44);
     const uint32_t offset_bits = get_le32(bytes + 160);
@@ -393,10 +386,35 @@ bool ReportSignalStoreFileCodec::inspect(
     track.missing_value = get_i16(bytes + 164);
 
     const auto level = static_cast<ReportSignalStoreLevel>(bytes[70]);
+    const uint16_t version = get_le16(bytes + 8);
+    if (version == Version) {
+        if (!published || !published->fixed_header || !published->has_level(level) ||
+            track.sleep_day != published->sleep_day || track.generation != published->generation ||
+            track.track_index != published->track_index || !track.same_format(*published) ||
+            track.encoding != published->encoding || track.unit != published->unit ||
+            track.lod_mask != published->lod_mask ||
+            track.block_slot_count != published->block_slot_count ||
+            track.first_block_start_ms != published->first_block_start_ms) {
+            return false;
+        }
+        track = *published;
+    } else {
+        if (version != LegacyVersion || get_le32(bytes + 12) != length) return false;
+        track.source_revision = SourceRevision(get_le64(bytes + 24));
+        track.present_block_count = get_le16(bytes + 68);
+        track.first_valid_sample_ms = static_cast<int64_t>(get_le64(bytes + 112));
+        track.last_valid_sample_ms = static_cast<int64_t>(get_le64(bytes + 120));
+        track.valid_sample_count = get_le64(bytes + 128);
+        track.expected_sample_count = get_le64(bytes + 136);
+        memcpy(track.present_blocks,
+               bytes + PRESENT_BITMAP_OFFSET,
+               REPORT_SIGNAL_STORE_BLOCK_BITMAP_BYTES);
+        if (!report_signal_store_track_valid(track)) return false;
+    }
+
     SignalFileLayout file_layout;
-    if (!report_signal_store_track_valid(track) ||
-        !layout(track, level, file_layout) ||
-        file_layout.total_bytes != length ||
+    if (!layout(track, level, file_layout) || file_layout.total_bytes > length ||
+        (!track.fixed_header && file_layout.total_bytes != length) ||
         get_le32(bytes + 52) != file_layout.samples_per_block ||
         get_le32(bytes + 76) != file_layout.block_bytes ||
         get_le32(bytes + 80) != file_layout.interval_ms ||
@@ -407,7 +425,7 @@ bool ReportSignalStoreFileCodec::inspect(
     view.track = track;
     view.level = level;
     view.bytes = bytes;
-    view.length = length;
+    view.length = file_layout.total_bytes;
     view.plane_block_bytes = file_layout.block_bytes;
     view.plane_interval_ms = file_layout.interval_ms;
     view.plane_cell_count = file_layout.cell_count;

@@ -158,6 +158,7 @@ bool tracks_valid(const ReportSignalStoreNight &night, size_t &indexed_tracks) {
         if (!report_signal_store_track_valid(track) || !presence_valid(track, night, rewriting) ||
             track.sleep_day != night.sleep_day ||
             track.source_revision != night.data_revision() ||
+            track.fixed_header != night.fixed_signal_headers ||
             track.generation != night.generation) {
             return false;
         }
@@ -214,6 +215,7 @@ bool decode_track(const uint8_t *in,
     track.sleep_day = night.sleep_day;
     track.source_revision = night.data_revision();
     track.generation = night.generation;
+    track.fixed_header = night.fixed_signal_headers;
     track.signal = static_cast<ReportSignalId>(in[0]);
     track.encoding = static_cast<ReportSignalStoreEncoding>(in[1]);
     track.unit = static_cast<ReportSignalStoreUnit>(in[2]);
@@ -333,6 +335,7 @@ void ReportSignalStoreNightCodec::encode_header(
     bytes[68] = night.available_event_mask;
     bytes[69] = night.source_flags;
     bytes[70] = night.checkpoint_slot;
+    bytes[71] = night.fixed_signal_headers ? ReportSignalStoreFileCodec::Version : 0;
     put_le32(bytes + 72, night.event_count);
     put_le32(bytes + 80, night.requested_signal_mask);
     put_le32(bytes + 84, night.missing_required_signal_mask);
@@ -533,6 +536,8 @@ bool ReportSignalStoreNightCodec::decode(
         night.flags |= REPORT_SIGNAL_STORE_NIGHT_TIME_UNRESOLVED;
     }
     night.checkpoint_slot = bytes[70];
+    night.fixed_signal_headers = version >= NIGHT_BASE_VERSION &&
+        bytes[71] == ReportSignalStoreFileCodec::Version;
     if (night.checkpoint_slot > 2) return false;
     night.event_count = get_le32(bytes + 72);
     night.requested_signal_mask = get_le32(bytes + 80);

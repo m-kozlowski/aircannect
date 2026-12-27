@@ -77,8 +77,7 @@ public:
     // An existing block checks the replayed EDF map or merges missing cells
     // from disk for other tracks. !existing_file truncates stale bytes
     // left by an abandoned attempt at the same path.
-    // Intermediate blocks can defer header updates; the last block of an
-    // operation finalizes them before any night metadata may be published.
+    // Only v2 files need their headers finalized on the last block.
     OperationAdmission start_block(
         const ReportSignalStoreTrack &track,
         size_t slot,

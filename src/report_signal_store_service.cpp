@@ -193,11 +193,12 @@ OperationAdmission ReportSignalStoreService::start_blocks(
     }
     block_count_ = block_count;
     existing_file_ = existing_file;
-    // A replay of the first packed quarter includes the header, even
-    // if this is an intermediate flush of a previous generation.
-    write_header_ = !existing_file || finalize_header ||
-        (publication && publication->direct_edf &&
-         range.offset == ReportSignalStoreFileCodec::HeaderBytes);
+
+    // In v3 only night.meta changes as quarters are added.
+    const bool replay_first = publication && publication->direct_edf &&
+        range.offset == ReportSignalStoreFileCodec::HeaderBytes;
+    write_header_ = !existing_file || (!track.fixed_header && (finalize_header || replay_first));
+
     range_ = range;
     level_ = first_level;
     operation_generation_ = operation_generation;

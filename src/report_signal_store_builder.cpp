@@ -230,6 +230,7 @@ struct ReportSignalStoreBuilder::Runtime {
     std::vector<BreathSpan, LargeAllocator<BreathSpan>> ie_spans;
     int64_t closed_before_ms = 0;
     uint8_t checkpoint_slot = 1;
+    bool fixed_signal_headers = true;
     ReportBuildCheckpointInput previous_checkpoint;
     bool active = false;
     std::shared_ptr<ReportSignalStoreBundle> completed;
@@ -680,6 +681,8 @@ bool ReportSignalStoreBuilder::begin_build(
     runtime_->previous_checkpoint = checkpoint_input;
     runtime_->previous_metadata = previous.metadata;
     runtime_->recovery = previous;
+    runtime_->fixed_signal_headers = !previous.metadata || previous_night.night.fixed_signal_headers;
+
     for (size_t i = 0; i < plan.session_count(); ++i) {
         runtime_->closed_before_ms = std::max(
             runtime_->closed_before_ms,
@@ -931,6 +934,7 @@ bool ReportSignalStoreBuilder::accept_prepared_sample(
         work->track.lod_mask = lod_mask(series.sample_interval_ms);
         work->track.block_slot_count = runtime_->block_slot_count;
         work->track.generation = runtime_->store_generation;
+        work->track.fixed_header = runtime_->fixed_signal_headers;
         work->track.sample_interval_ms = series.sample_interval_ms;
         if (original && series.sample_interval_ms == 40) {
             work->publication.reset(LargeObject::create<ReportTrackPublication>());
@@ -1591,6 +1595,7 @@ bool ReportSignalStoreBuilder::finish_build(bool *progressed) {
     night.day_end_ms = runtime_->plan->night().day_end_ms;
     night.closed_therapy_duration_ms = duration_ms;
     night.generation = bundle->generation;
+    night.fixed_signal_headers = runtime_->fixed_signal_headers;
 
     night.compression_version = REPORT_SIGNAL_STORE_PLANES_ONLY;
 

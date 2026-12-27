@@ -127,6 +127,7 @@ struct ReportSignalStoreTrack {
     float value_scale = 0.001f;
     float value_offset = 0.0f;
     int16_t missing_value = REPORT_SIGNAL_STORE_MISSING_S16;
+    bool fixed_header = false;
     uint32_t grid_phase_ms = 0;
     int64_t first_block_start_ms = 0;
     int64_t first_valid_sample_ms = 0;
@@ -187,7 +188,8 @@ struct ReportSignalStoreFileView {
 
 class ReportSignalStoreFileCodec {
 public:
-    static constexpr uint16_t Version = 2;
+    static constexpr uint16_t LegacyVersion = 2;
+    static constexpr uint16_t Version = 3;
     static constexpr size_t HeaderBytes = 192;
     static constexpr size_t MaxBlockBytes = 45000;
 
@@ -214,9 +216,11 @@ public:
         bool include_header = false,
         const LargeByteBuffer *one_second = nullptr);
 
+    // Only v2 files carry their own published range.
     static bool inspect(const uint8_t *bytes,
                         size_t length,
-                        ReportSignalStoreFileView &view);
+                        ReportSignalStoreFileView &view,
+                        const ReportSignalStoreTrack *published = nullptr);
 
     static bool file_size(const ReportSignalStoreTrack &track,
                           ReportSignalStoreLevel level,
@@ -268,6 +272,7 @@ struct ReportSignalStoreNight {
     uint8_t available_event_mask = 0;
     uint8_t source_flags = 0;
     uint8_t checkpoint_slot = 0;
+    bool fixed_signal_headers = false;
     uint32_t event_count = 0;
     uint32_t requested_signal_mask = 0;
     uint32_t missing_required_signal_mask = 0;

@@ -171,6 +171,7 @@ bool ReportSignalStoreBundle::valid() const {
             indexed.sleep_day != signals_[i].track.sleep_day ||
             indexed.source_revision != signals_[i].track.source_revision ||
             indexed.generation != signals_[i].track.generation ||
+            indexed.fixed_header != signals_[i].track.fixed_header ||
             indexed.value_scale != signals_[i].track.value_scale ||
             indexed.value_offset != signals_[i].track.value_offset ||
             indexed.missing_value != signals_[i].track.missing_value ||
