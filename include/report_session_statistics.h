@@ -31,7 +31,8 @@ public:
     // The caller has matched the file to the previous checkpoint. Only tails
     // without replayable sources are retained; the executor replaces the rest.
     ReportSnapshotStatus resume(StorageWritePayload previous,
-                                uint32_t retained_signals, bool close_retained_tail);
+                                uint32_t retained_signals, bool close_retained_tail,
+                                const ReportReadPlan *replay = nullptr);
     bool accept(uint16_t session, uint32_t interval_ms, ReportSignalId signal,
                 int32_t value_milli, bool expiration = false, bool closed = true);
     // Borrowed until the next contribution is selected or packed.
@@ -62,6 +63,9 @@ private:
         bool closed = true;
     };
 
+    static constexpr size_t AccumulatorBytes = 2048; // State and allocation overhead.
+    size_t find_working(uint16_t session, uint32_t interval_ms, bool closed) const;
+    ReportSnapshotStatus resume_closed(const Entry &entry, bool extend, bool validated);
     bool account_current();
     bool pack_parts();
     std::vector<Part, LargeAllocator<Part>> parts_;

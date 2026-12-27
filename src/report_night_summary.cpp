@@ -128,7 +128,7 @@ struct MetricHistogram {
             ? data()[bin - first_bin] : 0;
     }
 
-    bool reserve(size_t first, size_t last) {
+    bool reserve(size_t first, size_t last, size_t *available_bytes = nullptr) {
         if (bin_count && first >= first_bin && last < first_bin + bin_count) {
             return true;
         }
@@ -138,7 +138,10 @@ struct MetricHistogram {
             Quantum * Quantum;
         const size_t end = (std::max(last + 1, first_bin + bin_count) +
             Quantum - 1) / Quantum * Quantum;
-        auto next = LargeByteBuffer::allocate((end - begin) * sizeof(uint32_t));
+        const size_t bytes = (end - begin) * sizeof(uint32_t);
+        if (available_bytes && bytes > *available_bytes) return false;
+
+        auto next = LargeByteBuffer::allocate(bytes);
         if (!next) return false;
 
         memset(next->data(), 0, next->size());
@@ -146,6 +149,7 @@ struct MetricHistogram {
             memcpy(next->data() + (first_bin - begin) * sizeof(uint32_t),
                    bins->data(), bins->size());
         }
+        if (available_bytes) *available_bytes -= bytes - bin_count * sizeof(uint32_t);
         bins = std::move(next);
         first_bin = begin;
         bin_count = end - begin;
@@ -352,6 +356,11 @@ struct ReportMetricAccumulator::Runtime {
     bool leak_duration_incomplete = false;
     uint64_t leak_recorded_ms = 0;
     uint64_t leak_above_threshold_ms = 0;
+
+    void add_leak_duration(uint64_t recorded, uint64_t above) {
+        leak_recorded_ms = saturating_add_uint64(leak_recorded_ms, recorded);
+        leak_above_threshold_ms = saturating_add_uint64(leak_above_threshold_ms, above);
+    }
 
     void clear() {
         incomplete_mask = 0;
@@ -562,7 +571,19 @@ bool ReportMetricAccumulator::restore(const uint8_t *data, size_t length,
 }
 
 ReportSnapshotStatus ReportMetricAccumulator::read_snapshot(
-    const uint8_t *data, size_t length, ReportMetricAccumulator *out, uint32_t additional_signals) {
+    const uint8_t *data, size_t length, ReportMetricAccumulator *out,
+    uint32_t additional_signals) {
+    return decode_snapshot(data, length, out, additional_signals, nullptr);
+}
+
+ReportSnapshotStatus ReportMetricAccumulator::merge_snapshot(
+    const uint8_t *data, size_t length, size_t available_bytes) {
+    return decode_snapshot(data, length, this, 0, &available_bytes);
+}
+
+ReportSnapshotStatus ReportMetricAccumulator::decode_snapshot(
+    const uint8_t *data, size_t length, ReportMetricAccumulator *out,
+    uint32_t additional_signals, size_t *merge_budget) {
     if (!data || length < 7 ||
         (LittleEndian::get_le16(data) != 1 &&
          LittleEndian::get_le16(data) != 2 &&
@@ -636,6 +657,17 @@ ReportSnapshotStatus ReportMetricAccumulator::read_snapshot(
     if (!out) return ReportSnapshotStatus::Ready;
     if (!out->runtime_) return ReportSnapshotStatus::AllocationFailed;
 
+    // A partial history must not make new samples unavailable. Retained
+    // tracks with a smaller active mask also stay in their original form.
+    if (merge_budget) {
+        if (version < 3 || active_mask != METRIC_CHECKPOINT_ACTIVE_MASK ||
+            LittleEndian::get_le16(data + 8) || data[10]) return ReportSnapshotStatus::KeepPacked;
+
+        for (const auto *record : records) {
+            if (!record[24]) return ReportSnapshotStatus::KeepPacked;
+        }
+    }
+
     bool active[METRIC_HISTOGRAM_COUNT] = {};
     for (size_t i = 0; i < METRIC_HISTOGRAM_COUNT; ++i) {
         active[i] = (active_mask & (1u << i)) != 0 ||
@@ -646,12 +678,19 @@ ReportSnapshotStatus ReportMetricAccumulator::read_snapshot(
 
     MetricHistogram next[METRIC_HISTOGRAM_COUNT];
     bind_histograms(next, active);
+
+    // Reserve every affected range before adding a single sample. A failed
+    // reservation leaves counts intact so the caller can keep the packed part.
+    auto *destination = merge_budget ? out->runtime_->histograms : next;
+    for (size_t i = 0; i < METRIC_HISTOGRAM_COUNT; ++i) {
+        if (first_bin[i] < METRIC_HISTOGRAM_BINS &&
+            !destination[i].reserve(first_bin[i], last_bin[i], merge_budget)) {
+            return ReportSnapshotStatus::AllocationFailed;
+        }
+    }
+
     for (size_t i = 0; i < METRIC_HISTOGRAM_COUNT; ++i) {
         if (!(active_mask & (1u << i))) continue;
-
-        if (first_bin[i] < METRIC_HISTOGRAM_BINS &&
-            !next[i].reserve(first_bin[i], last_bin[i])) return ReportSnapshotStatus::AllocationFailed;
-
         const uint8_t *record = records[i];
         next[i].sum_milli = static_cast<int64_t>(LittleEndian::get_le64(
             record + METRIC_CHECKPOINT_SUM_OFFSET));
@@ -668,25 +707,41 @@ ReportSnapshotStatus ReportMetricAccumulator::read_snapshot(
             if (sparse[i]) bins += 2;
             const uint32_t count = LittleEndian::get_le32(bins);
             if (count) {
-                next[i].data()[index - next[i].first_bin] = count;
+                auto &target = destination[i].data()[index - destination[i].first_bin];
+                target = saturating_add_uint32(target, count);
             }
             bins += 4;
         }
     }
 
-    out->runtime_->clear();
-    out->runtime_->incomplete_mask = version >= 3 ? LittleEndian::get_le16(data + 8)
-        : static_cast<uint16_t>(METRIC_CHECKPOINT_ACTIVE_MASK & ~0xffu);
-    if (legacy || (version == 2 && data[7] != 0)) out->runtime_->incomplete_mask |= 1u << 7;
-    out->runtime_->leak_duration_incomplete = version < 3 || data[10] != 0;
-    if (version >= 3) {
-        out->runtime_->leak_recorded_ms = LittleEndian::get_le64(data + 12);
-        out->runtime_->leak_above_threshold_ms = LittleEndian::get_le64(data + 20);
+    auto &runtime = *out->runtime_;
+    if (merge_budget) {
+        // Bins were added directly above. Only the totals remain in next.
+        for (size_t i = 0; i < METRIC_HISTOGRAM_COUNT; ++i) {
+            add_histogram(runtime.histograms[i], next[i]);
+        }
+    } else {
+        runtime.clear();
+        runtime.incomplete_mask = version >= 3 ? LittleEndian::get_le16(data + 8)
+            : static_cast<uint16_t>(METRIC_CHECKPOINT_ACTIVE_MASK & ~0xffu);
+        if (legacy || (version == 2 && data[7] != 0)) runtime.incomplete_mask |= 1u << 7;
+        runtime.leak_duration_incomplete = version < 3 || data[10] != 0;
+        for (size_t i = 0; i < METRIC_HISTOGRAM_COUNT; ++i) {
+            runtime.histograms[i] = std::move(next[i]);
+        }
     }
-    for (size_t i = 0; i < METRIC_HISTOGRAM_COUNT; ++i) {
-        out->runtime_->histograms[i] = std::move(next[i]);
+    if (version >= 3) {
+        runtime.add_leak_duration(LittleEndian::get_le64(data + 12), LittleEndian::get_le64(data + 20));
     }
     return ReportSnapshotStatus::Ready;
+}
+
+size_t ReportMetricAccumulator::bin_bytes() const {
+    size_t bytes = 0;
+    if (runtime_) {
+        for (const auto &h : runtime_->histograms) bytes += h.bin_count * sizeof(uint32_t);
+    }
+    return bytes;
 }
 
 bool ReportMetricAccumulator::merge(const ReportMetricAccumulator &other) {
@@ -703,10 +758,7 @@ bool ReportMetricAccumulator::merge(const ReportMetricAccumulator &other) {
 
     runtime_->incomplete_mask |= other.runtime_->incomplete_mask;
     runtime_->leak_duration_incomplete |= other.runtime_->leak_duration_incomplete;
-    runtime_->leak_recorded_ms = saturating_add_uint64(
-        runtime_->leak_recorded_ms, other.runtime_->leak_recorded_ms);
-    runtime_->leak_above_threshold_ms = saturating_add_uint64(
-        runtime_->leak_above_threshold_ms, other.runtime_->leak_above_threshold_ms);
+    runtime_->add_leak_duration(other.runtime_->leak_recorded_ms, other.runtime_->leak_above_threshold_ms);
 
     for (size_t i = 0; i < METRIC_HISTOGRAM_COUNT; ++i) {
         const MetricHistogram &previous = other.runtime_->histograms[i];

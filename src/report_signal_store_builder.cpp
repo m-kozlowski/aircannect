@@ -774,7 +774,7 @@ bool ReportSignalStoreBuilder::begin_build(
     if (checkpoint_bytes) {
         const auto status = previous_sessions
             ? runtime_->session_statistics.resume(std::move(previous_sessions), retained_signals,
-                  runtime_->closed_before_ms > checkpoint.closed_before_ms)
+                  runtime_->closed_before_ms > checkpoint.closed_before_ms, runtime_->plan)
             : ReportSnapshotStatus::Invalid;
 
         if (status != ReportSnapshotStatus::Ready) {

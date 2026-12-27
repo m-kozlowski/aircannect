@@ -97,7 +97,7 @@ struct ReportCalculatedMetrics {
     const ReportMetricStatistics &at(size_t index) const;
 };
 
-enum class ReportSnapshotStatus { Ready, Invalid, AllocationFailed };
+enum class ReportSnapshotStatus { Ready, Invalid, AllocationFailed, KeepPacked };
 
 class ReportMetricAccumulator {
 public:
@@ -155,6 +155,10 @@ public:
     bool restore(const uint8_t *data, size_t length,
                  uint32_t additional_signals = 0);
     bool merge(const ReportMetricAccumulator &other);
+
+    // Pool complete session snapshots without unpacking a second set of bins.
+    ReportSnapshotStatus merge_snapshot(const uint8_t *data, size_t length, size_t available_bytes);
+    size_t bin_bytes() const;
     void retain_signals(uint32_t signal_mask);
 
     bool histogram(size_t index, Histogram &out) const;
@@ -164,6 +168,9 @@ public:
     void clear();
 
 private:
+    static ReportSnapshotStatus decode_snapshot(const uint8_t *data, size_t length,
+        ReportMetricAccumulator *out, uint32_t additional_signals, size_t *merge_budget);
+
     struct Runtime;
     Runtime *runtime_ = nullptr;
 };

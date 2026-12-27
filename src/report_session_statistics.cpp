@@ -16,11 +16,7 @@ bool ReportSessionStatistics::account_current() {
     if (current_ == SIZE_MAX) return true;
 
     auto &part = parts_[current_];
-    size_t bytes = 2048; // Accumulator state and allocation overhead.
-    for (size_t i = 0; i < ReportCalculatedMetrics::Count; ++i) {
-        ReportMetricAccumulator::Histogram histogram;
-        if (part.metrics->histogram(i, histogram)) bytes += histogram.bin_count * sizeof(uint32_t);
-    }
+    const size_t bytes = AccumulatorBytes + part.metrics->bin_bytes();
     working_bytes_ += bytes - part.bytes;
     part.bytes = bytes;
     return working_bytes_ <= Memory::buffer_budget(MaxBytes, 64 * 1024) || pack_parts();
@@ -56,17 +52,23 @@ bool ReportSessionStatistics::accept(uint16_t session, uint32_t interval_ms,
         : metrics->accept(signal, value_milli, interval_ms));
 }
 
+size_t ReportSessionStatistics::find_working(
+    uint16_t session, uint32_t interval_ms, bool closed) const {
+    for (size_t i = 0; i < parts_.size(); ++i) {
+        const auto &part = parts_[i];
+        if (part.metrics && part.session == session && part.interval_ms == interval_ms &&
+            part.closed == closed) return i;
+    }
+    return parts_.size();
+}
+
 ReportMetricAccumulator *ReportSessionStatistics::contribution(
     uint16_t session, uint32_t interval_ms, ReportSignalId signal, bool closed) {
     if (current_ == SIZE_MAX || parts_[current_].session != session ||
         parts_[current_].interval_ms != interval_ms || parts_[current_].closed != closed ||
         signal_ != signal) {
         if (!account_current()) return nullptr;
-        size_t index = 0;
-        for (; index < parts_.size(); ++index) {
-            if (parts_[index].metrics && parts_[index].session == session &&
-                parts_[index].interval_ms == interval_ms && parts_[index].closed == closed) break;
-        }
+        const size_t index = find_working(session, interval_ms, closed);
         if (index == parts_.size()) {
             auto metrics = std::unique_ptr<ReportMetricAccumulator>(
                 new (std::nothrow) ReportMetricAccumulator);
@@ -83,9 +85,62 @@ ReportMetricAccumulator *ReportSessionStatistics::contribution(
     return parts_[current_].metrics.get();
 }
 
+ReportSnapshotStatus ReportSessionStatistics::resume_closed(
+    const Entry &entry, bool extend, bool validated) {
+    std::unique_ptr<ReportMetricAccumulator> fresh;
+    ReportMetricAccumulator *target = nullptr;
+    size_t available = 0;
+    if (extend) {
+        if (!account_current()) return ReportSnapshotStatus::AllocationFailed;
+
+        available = Memory::buffer_budget(MaxBytes, 64 * 1024) - working_bytes_;
+        const auto index = find_working(entry.session, entry.interval_ms, true);
+        if (index < parts_.size()) {
+            current_ = index;
+            target = parts_[index].metrics.get();
+        } else if (available >= AccumulatorBytes) {
+            available -= AccumulatorBytes;
+            fresh.reset(new (std::nothrow) ReportMetricAccumulator);
+            target = fresh.get();
+        }
+    }
+
+    if (!target) {
+        // Segmented entries came directly from finish() in this run.
+        if (!validated && ReportMetricAccumulator::read_snapshot(entry.metrics, entry.size)
+                != ReportSnapshotStatus::Ready) return ReportSnapshotStatus::Invalid;
+        return ReportSnapshotStatus::KeepPacked;
+    }
+
+    const auto status = target->merge_snapshot(entry.metrics, entry.size, available);
+    if (status == ReportSnapshotStatus::AllocationFailed) return ReportSnapshotStatus::KeepPacked;
+    if (status != ReportSnapshotStatus::Ready || !fresh) return status;
+
+    try {
+        parts_.push_back({entry.session, entry.interval_ms, std::move(fresh), 0, {}, true});
+    } catch (const std::bad_alloc &) { return ReportSnapshotStatus::AllocationFailed; }
+    current_ = parts_.size() - 1;
+    return ReportSnapshotStatus::Ready;
+}
+
 ReportSnapshotStatus ReportSessionStatistics::resume(StorageWritePayload previous,
-    uint32_t retained_signals, bool close_retained_tail) {
+    uint32_t retained_signals, bool close_retained_tail, const ReportReadPlan *replay) {
     clear();
+
+    // Reserve the working set for sessions that can receive samples. A late
+    // source may extend a session other than the last one.
+    std::unique_ptr<LargeByteBuffer> active;
+    if (replay && replay->session_count()) {
+        active = LargeByteBuffer::allocate(replay->session_count());
+        if (active) {
+            memset(active->data(), 0, active->size());
+            for (size_t i = 0; i < replay->operation_count(); ++i) {
+                const auto &op = *replay->operation(i);
+                if (op.mapping_count) active->data()[op.session_index] = 1;
+            }
+        }
+    }
+
     StorageWritePayload::Cursor cursor;
     cursor.offset = entries_offset(*previous.bytes);
     while (previous.span(cursor)) {
@@ -95,16 +150,17 @@ ReportSnapshotStatus ReportSessionStatistics::resume(StorageWritePayload previou
 
         std::shared_ptr<const LargeByteBuffer> packed;
         if (entry.closed) {
-            // Disk entries are about to cross into the new publication.
-            // Segmented entries came directly from finish() in this run.
-            if (!previous.buffers) {
-                const auto status = ReportMetricAccumulator::read_snapshot(entry.metrics, entry.size);
-                if (status != ReportSnapshotStatus::Ready) return status;
-            }
+            const bool extend = !replay ||
+                (active && entry.session < active->size() && active->data()[entry.session]);
+            const auto status = resume_closed(entry, extend, previous.buffers != nullptr);
+            if (status == ReportSnapshotStatus::Ready) continue;
+            if (status != ReportSnapshotStatus::KeepPacked) return status;
 
             packed = LargeByteBuffer::slice(entry.owner,
                 entry.metrics - entry.owner->data(), entry.size);
         } else {
+            // Leave room to recover the only remaining copy of a missing track.
+            if (!pack_parts()) return ReportSnapshotStatus::AllocationFailed;
             ReportMetricAccumulator retained;
             const auto status = ReportMetricAccumulator::read_snapshot(entry.metrics, entry.size, &retained);
             if (status != ReportSnapshotStatus::Ready) return status;
