@@ -5,6 +5,7 @@
 #include <esp_rom_md5.h>
 #include <esp_tls_errors.h>
 #include <limits.h>
+#include <memory>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -31,7 +32,7 @@ static constexpr uint32_t UPLOAD_PROGRESS_INTERVAL_MS = 60000;
 static constexpr size_t RESPONSE_LIMIT = 16 * 1024;
 static constexpr size_t RESPONSE_BODY_INITIAL_RESERVE = 512;
 
-// Both services currently chain to GTS Root R4. Fail closed if that changes.
+// The cloud exporters currently chain to GTS Root R4. Fail closed if that changes.
 static const char *GTS_ROOT_R4_CA =
     "-----BEGIN CERTIFICATE-----\n"
     "MIICCTCCAY6gAwIBAgINAgPlwGjvYxqccpBQUjAKBggqhkjOPQQDAzBHMQswCQYD\n"
@@ -296,6 +297,8 @@ bool ExportHttpClient::open_request(
             "keep-alive") == ESP_OK &&
         esp_http_client_set_header(client_, "Content-Type",
             content_type ? content_type : "application/json") == ESP_OK &&
+        (!version_header_ ||
+         esp_http_client_set_header(client_, version_header_, version_) == ESP_OK) &&
         (auth_header == ESP_OK ||
          (!authorization.length() && auth_header == ESP_ERR_NOT_FOUND));
 
@@ -553,131 +556,22 @@ bool ExportHttpClient::read_response(
     return true;
 }
 
-bool ExportHttpClient::upload_file(
-    const char *api_path, const char *bearer, const ExportUpload &request,
-    ExportUploadResult &out, ExportHttpResponse &response) {
-    out = {};
-    response.status = 0;
-    response.body.clear();
-    set_error("");
-
-    if (!request.name || !request.name[0] || !request.path || !request.read ||
-        strpbrk(request.name, "\r\n\"")) {
-        set_error("bad_upload_request");
-        return false;
-    }
-    if (request.size > INT_MAX) {
-        set_error("request_too_large");
-        return false;
-    }
-
-    char boundary[40];
-    snprintf(boundary, sizeof(boundary), "----AirCANnect%08lx",
-             static_cast<unsigned long>(millis()));
-
-    const int name_len = snprintf(
-        nullptr, 0,
-        "--%s\r\n"
-        "Content-Disposition: form-data; name=\"name\"\r\n\r\n"
-        "%s\r\n",
-        boundary, request.name);
-    const int path_len = snprintf(
-        nullptr, 0,
-        "--%s\r\n"
-        "Content-Disposition: form-data; name=\"path\"\r\n\r\n"
-        "%s\r\n",
-        boundary, request.path);
-    const int file_head_len = snprintf(
-        nullptr, 0,
-        "--%s\r\n"
-        "Content-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\n"
-        "Content-Type: application/octet-stream\r\n\r\n",
-        boundary, request.name);
-    const int hash_head_len = snprintf(
-        nullptr, 0,
-        "\r\n--%s\r\n"
-        "Content-Disposition: form-data; name=\"content_hash\"\r\n\r\n",
-        boundary);
-    const int tail_len = snprintf(nullptr, 0, "\r\n--%s--\r\n", boundary);
-    if (name_len < 0 || path_len < 0 || file_head_len < 0 ||
-        hash_head_len < 0 || tail_len < 0) {
-        set_error("multipart_size_failed");
-        return false;
-    }
-    const uint64_t content_length =
-        static_cast<uint64_t>(name_len) +
-        static_cast<uint64_t>(path_len) +
-        static_cast<uint64_t>(file_head_len) +
-        request.size +
-        static_cast<uint64_t>(hash_head_len) +
-        32ULL +
-        static_cast<uint64_t>(tail_len);
-
-    char content_type[96];
-    snprintf(content_type, sizeof(content_type),
-             "multipart/form-data; boundary=%s", boundary);
-    if (!open_request("POST", api_path, content_type, bearer, content_length,
-                      request.operation)) {
-        return false;
-    }
-
-    int len = 0;
-    char part[384];
-    len = snprintf(part, sizeof(part),
-                   "--%s\r\n"
-                   "Content-Disposition: form-data; name=\"name\"\r\n\r\n"
-                   "%s\r\n",
-                   boundary, request.name);
-    if (len <= 0 || static_cast<size_t>(len) >= sizeof(part) ||
-        !write_all(part, static_cast<size_t>(len), request.operation)) {
-        disconnect();
-        return false;
-    }
-    len = snprintf(part, sizeof(part),
-                   "--%s\r\n"
-                   "Content-Disposition: form-data; name=\"path\"\r\n\r\n"
-                   "%s\r\n",
-                   boundary, request.path);
-    if (len <= 0 || static_cast<size_t>(len) >= sizeof(part) ||
-        !write_all(part, static_cast<size_t>(len), request.operation)) {
-        disconnect();
-        return false;
-    }
-    len = snprintf(part, sizeof(part),
-                   "--%s\r\n"
-                   "Content-Disposition: form-data; name=\"file\"; "
-                   "filename=\"%s\"\r\n"
-                   "Content-Type: application/octet-stream\r\n\r\n",
-                   boundary, request.name);
-    if (len <= 0 || static_cast<size_t>(len) >= sizeof(part) ||
-        !write_all(part, static_cast<size_t>(len), request.operation)) {
-        disconnect();
-        return false;
-    }
-
-    uint8_t *buffer = static_cast<uint8_t *>(
-        Memory::alloc_large(UPLOAD_CHUNK, false));
-    if (!buffer) {
-        set_error("upload_buffer_alloc");
-        disconnect();
-        return false;
-    }
+bool ExportHttpClient::write_file(
+    const char *api_path, const ExportUpload &request, uint8_t *buffer,
+    bool include_hash, ExportUploadResult &out) {
     const bool hash_precomputed =
         request.content_hash && strlen(request.content_hash) == 32;
     md5_context_t md5;
-    if (!hash_precomputed) esp_rom_md5_init(&md5);
+    if (include_hash && !hash_precomputed) esp_rom_md5_init(&md5);
     uint64_t sent = 0;
     char file_label[24];
     snprintf(file_label, sizeof(file_label), "[%s] file", tag_);
     const uint32_t upload_started_ms = millis();
     uint32_t next_progress_ms =
         upload_started_ms + UPLOAD_PROGRESS_INTERVAL_MS;
-    bool ok = true;
     while (sent < request.size) {
         if (!operation_allows(request.operation, "upload_read")) {
-            ok = false;
-            disconnect();
-            break;
+            return false;
         }
         const uint64_t remaining = request.size - sent;
         const size_t wanted =
@@ -688,17 +582,14 @@ bool ExportHttpClient::upload_file(
         if (!request.read(request.ctx, buffer, wanted, read) ||
             read != wanted) {
             set_error("local_read_short");
-            ok = false;
-            break;
+            return false;
         }
-        if (!hash_precomputed) esp_rom_md5_update(&md5, buffer, read);
+        if (include_hash && !hash_precomputed) esp_rom_md5_update(&md5, buffer, read);
         if (!write_bytes(buffer, read, request.operation)) {
-            ok = false;
-            disconnect();
-            break;
+            return false;
         }
         sent += read;
-        out.bytes = sent;
+        out.bytes += read;
 
         const uint32_t now_ms = millis();
         if (static_cast<int32_t>(now_ms - next_progress_ms) >= 0) {
@@ -714,11 +605,7 @@ bool ExportHttpClient::upload_file(
         }
         taskYIELD();
     }
-    Memory::free(buffer);
-    if (!ok) {
-        disconnect();
-        return false;
-    }
+    if (!include_hash) return true;
 
     if (hash_precomputed) {
         copy_cstr(out.content_hash, sizeof(out.content_hash),
@@ -733,29 +620,118 @@ bool ExportHttpClient::upload_file(
                          sizeof(out.content_hash), HexCase::Lower);
     }
 
-    len = snprintf(part, sizeof(part),
-                   "\r\n--%s\r\n"
-                   "Content-Disposition: form-data; name=\"content_hash\"\r\n"
-                   "\r\n%s\r\n--%s--\r\n",
-                   boundary, out.content_hash, boundary);
-    if (len <= 0 || static_cast<size_t>(len) >= sizeof(part) ||
-        !write_all(part, static_cast<size_t>(len), request.operation)) {
+    return true;
+}
+
+bool ExportHttpClient::upload_file(
+    const char *api_path, const char *bearer, const ExportUpload &request,
+    ExportUploadResult &out, ExportHttpResponse &response) {
+    auto part = request;
+    const auto files = ExportUploadFiles::single(part);
+    return multipart(api_path, bearer, files, true, request.operation, out, response);
+}
+
+bool ExportHttpClient::upload_files(
+    const char *api_path, const char *bearer, const ExportUploadFiles &files,
+    ExportUploadResult &out, ExportHttpResponse &response,
+    const BackgroundOperationControl &operation) {
+    return multipart(api_path, bearer, files, false, &operation, out, response);
+}
+
+bool ExportHttpClient::multipart(
+    const char *api_path, const char *bearer, const ExportUploadFiles &files,
+    bool include_metadata, const BackgroundOperationControl *operation,
+    ExportUploadResult &out, ExportHttpResponse &response) {
+    out = {};
+    response.status = 0;
+    response.body.clear();
+    set_error("");
+    if (!files.count || !files.describe) {
+        set_error("bad_upload_request");
+        return false;
+    }
+
+    char boundary[40];
+    snprintf(boundary, sizeof(boundary), "----AirCANnect%08lx",
+             static_cast<unsigned long>(millis()));
+    uint64_t length = 0;
+
+    // Use the same framing to compute Content-Length and to send the request.
+    auto body = [&](uint8_t *buffer) {
+        auto emit = [&](const char *format, auto... args) {
+            char header[384];
+            const int n = snprintf(header, sizeof(header), format, args...);
+            if (n < 0 || size_t(n) >= sizeof(header)) {
+                set_error("multipart_size_failed");
+                return false;
+            }
+            if (buffer) return write_all(header, n, operation);
+            length += n;
+            return true;
+        };
+
+        for (size_t i = 0; i < files.count; ++i) {
+            ExportUpload file;
+            if (!files.describe(files.ctx, i, file) || !file.name || !*file.name ||
+                !file.read || strpbrk(file.name, "\r\n\"") || (include_metadata && !file.path)) {
+                set_error("bad_upload_request");
+                return false;
+            }
+            file.operation = operation;
+            if (file.size > INT_MAX) {
+                set_error("request_too_large");
+                return false;
+            }
+
+            static constexpr char field[] =
+                "--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n";
+            if (include_metadata && (!emit(field, boundary, "name", file.name) ||
+                                     !emit(field, boundary, "path", file.path))) return false;
+
+            if (!emit("--%s\r\nContent-Disposition: form-data; name=\"%s\"; filename=\"%s\"\r\n"
+                      "Content-Type: application/octet-stream\r\n\r\n",
+                      boundary, include_metadata ? "file" : "files", file.name)) return false;
+
+            if (!buffer) length += file.size;
+            else if (!write_file(api_path, file, buffer, include_metadata, out)) return false;
+            if (!emit("%s", "\r\n")) return false;
+
+            if (include_metadata &&
+                !emit(field, boundary, "content_hash",
+                      buffer ? out.content_hash : "00000000000000000000000000000000")) return false;
+        }
+        return emit("--%s--\r\n", boundary);
+    };
+
+    if (!body(nullptr)) return false;
+
+    std::unique_ptr<uint8_t, decltype(&Memory::free)> buffer(
+        static_cast<uint8_t *>(Memory::alloc_large(UPLOAD_CHUNK, false)), Memory::free);
+    if (!buffer) {
+        set_error("upload_buffer_alloc");
+        return false;
+    }
+
+    char content_type[96];
+    snprintf(content_type, sizeof(content_type), "multipart/form-data; boundary=%s", boundary);
+    if (!open_request("POST", api_path, content_type, bearer, length, operation)) return false;
+
+    const uint32_t started = millis();
+    if (!body(buffer.get())) {
         disconnect();
         return false;
     }
-    const bool response_ok = read_response(response, nullptr, nullptr,
-                                           request.operation);
-    const uint32_t upload_elapsed_ms = millis() - upload_started_ms;
-    if (response_ok &&
-        upload_elapsed_ms >= UPLOAD_PROGRESS_INTERVAL_MS) {
+    buffer.reset();
+
+    const bool ok = read_response(response, nullptr, nullptr, operation);
+    const uint32_t elapsed = millis() - started;
+    if (ok && elapsed >= UPLOAD_PROGRESS_INTERVAL_MS) {
         Log::logf(CAT_EXPORT, LOG_INFO,
-                  "[%s] upload complete request=%s bytes=%llu elapsed_ms=%lu\n", tag_,
-                  api_path,
-                  static_cast<unsigned long long>(out.bytes),
-                  static_cast<unsigned long>(upload_elapsed_ms));
-        Log::field(CAT_EXPORT, LOG_INFO, file_label, request.name);
+                  "[%s] upload complete request=%s bytes=%llu elapsed_ms=%lu\n",
+                  tag_, api_path, static_cast<unsigned long long>(out.bytes),
+                  static_cast<unsigned long>(elapsed));
     }
-    return response_ok;
+    return ok;
 }
 
 }  // namespace aircannect

@@ -26,6 +26,21 @@ struct ExportUpload {
     const BackgroundOperationControl *operation = nullptr;
 };
 
+// Describing a part must not open it. The transport measures all parts
+// before sending the headers, then calls read for one file at a time.
+struct ExportUploadFiles {
+    static ExportUploadFiles single(ExportUpload &part) {
+        return {1, &part, [](void *ctx, size_t, ExportUpload &out) {
+            out = *static_cast<const ExportUpload *>(ctx);
+            return true;
+        }};
+    }
+
+    size_t count;
+    void *ctx;
+    bool (*describe)(void *ctx, size_t index, ExportUpload &part);
+};
+
 struct ExportUploadResult {
     uint64_t bytes = 0;
     char content_hash[33] = {};
@@ -42,7 +57,9 @@ class ExportHttpClient {
 public:
     enum class Drop : uint8_t { None, BeforeBody, IncompleteReply };
 
-    ExportHttpClient(const char *host, const char *tag) : host_(host), tag_(tag) {}
+    ExportHttpClient(const char *host, const char *tag,
+                     const char *version_header = nullptr, const char *version = nullptr)
+        : host_(host), tag_(tag), version_header_(version_header), version_(version) {}
     ~ExportHttpClient();
     ExportHttpClient(const ExportHttpClient &) = delete;
     ExportHttpClient &operator=(const ExportHttpClient &) = delete;
@@ -58,6 +75,11 @@ public:
                      const ExportUpload &request, ExportUploadResult &out,
                      ExportHttpResponse &response);
 
+    bool upload_files(const char *api_path, const char *bearer,
+                      const ExportUploadFiles &files, ExportUploadResult &out,
+                      ExportHttpResponse &response,
+                      const BackgroundOperationControl &operation);
+
     Drop drop() const { return drop_; }
     void clear_drop() { drop_ = Drop::None; }
     void set_error(const char *error);
@@ -67,6 +89,11 @@ public:
     uint32_t retry_after_ms() const { return retry_after_ms_; }
 
 private:
+    bool multipart(const char *path, const char *bearer, const ExportUploadFiles &files,
+                   bool include_metadata, const BackgroundOperationControl *operation,
+                   ExportUploadResult &out, ExportHttpResponse &response);
+    bool write_file(const char *api_path, const ExportUpload &request,
+                    uint8_t *buffer, bool include_hash, ExportUploadResult &out);
     bool read_response(ExportHttpResponse &out,
                        ExportHttpBodyCallback body_callback = nullptr,
                        void *body_ctx = nullptr,
@@ -94,6 +121,8 @@ private:
 
     const char *host_;
     const char *tag_;
+    const char *version_header_;
+    const char *version_;
     esp_http_client_handle_t client_ = nullptr;
     size_t header_capacity_ = 0;
     Drop drop_ = Drop::None;

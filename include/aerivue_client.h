@@ -1,25 +1,15 @@
 #pragma once
 
-#include <array>
-#include <string>
 #include <vector>
 
 #include "export_http_client.h"
-#include "large_allocator.h"
+#include "export_import_types.h"
 
 namespace aircannect {
 
-struct AerivueAccount {
-    // Upload API exposes the account email but no stable numeric ID.
-    std::array<uint8_t, 32> fingerprint{};
-};
-
-struct AerivueImportId {
-    char text[37]{};
-    bool assign(const char *value, size_t length);
-};
-
-using AerivueText = std::basic_string<char, std::char_traits<char>, LargeAllocator<char>>;
+using AerivueAccount = ExportAccount;
+using AerivueImportId = ExportUuid;
+using AerivueText = ExportText;
 
 struct AerivueImportResult {
     enum class State { Receiving, Importing, Done, Failed, Missing };

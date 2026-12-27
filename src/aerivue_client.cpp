@@ -4,27 +4,10 @@
 #include <mbedtls/sha256.h>
 #include <string_view>
 
-#include "hex_util.h"
-#include "large_json_allocator.h"
+#include "export_json_reply.h"
 
 namespace aircannect {
 namespace {
-
-struct Reply {
-    ExportHttpResponse response;
-    LargeJsonAllocator allocator;
-    JsonDocument document{&allocator};
-
-    bool parse(ExportHttpClient &http, int expected, const char *error) {
-        if (response.status == expected &&
-            !deserializeJson(document, response.body.c_str(), response.body.length())) {
-            return true;
-        }
-
-        http.set_error(allocator.allocation_failed() ? "response_alloc_failed" : error);
-        return false;
-    }
-};
 
 bool matches_path(const ExportUpload &file, JsonString path) {
     if (!path) return false;
@@ -40,18 +23,6 @@ bool matches_path(const ExportUpload &file, JsonString path) {
 }
 
 }  // namespace
-
-bool AerivueImportId::assign(const char *value, size_t length) {
-    if (!value || length != sizeof(text) - 1) return false;
-    for (size_t i = 0; i < length; ++i) {
-        const bool dash = i == 8 || i == 13 || i == 18 || i == 23;
-        if (dash ? value[i] != '-' : hex_nibble(value[i]) < 0) return false;
-    }
-
-    memcpy(text, value, length);
-    text[length] = 0;
-    return true;
-}
 
 const AerivueImportResult::Recording *AerivueImportResult::recording(const char *name) const {
     const Recording *match = nullptr;
@@ -71,7 +42,7 @@ bool AerivueClient::check_account(const char *key, AerivueAccount &account,
         return false;
     }
 
-    Reply reply;
+    ExportJsonReply reply;
     if (!http_.request("GET", "/api/v1/me", nullptr, nullptr, key, reply.response, operation) ||
         !reply.parse(http_, 200, "invalid_account")) return false;
 
@@ -91,7 +62,7 @@ bool AerivueClient::check_account(const char *key, AerivueAccount &account,
 
 bool AerivueClient::create(const char *key, AerivueImportId &id,
                            const BackgroundOperationControl &operation) {
-    Reply reply;
+    ExportJsonReply reply;
     if (!http_.request("POST", "/api/v1/imports", nullptr, nullptr, key, reply.response, &operation) ||
         !reply.parse(http_, 201, "invalid_import_id")) return false;
 
@@ -106,7 +77,7 @@ bool AerivueClient::upload(const char *key, const AerivueImportId &id,
                            const ExportUpload &request, AerivueText &rejection) {
     char path[64];
     snprintf(path, sizeof(path), "/api/v1/imports/%s/files", id.text);
-    Reply reply;
+    ExportJsonReply reply;
     ExportUploadResult upload;
     rejection.clear();
 
@@ -145,7 +116,7 @@ bool AerivueClient::status(const char *key, const AerivueImportId &id,
                            AerivueImportResult &result, const BackgroundOperationControl &operation) {
     char path[64];
     snprintf(path, sizeof(path), "/api/v1/imports/%s", id.text);
-    Reply reply;
+    ExportJsonReply reply;
     using State = AerivueImportResult::State;
     result = {};
 
