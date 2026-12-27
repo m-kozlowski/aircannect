@@ -223,7 +223,8 @@ ReportRequestEnqueueResult ReportEngine::request(
     ReportRequestPriority priority,
     uint32_t generation,
     bool force_rebuild,
-    ReportRequestIntent intent) {
+    ReportRequestIntent intent,
+    SourceRevision append_base) {
     if (!artifact.valid() || generation == 0 ||
         (intent == ReportRequestIntent::LoadMetadata && force_rebuild)) {
         return {};
@@ -265,7 +266,7 @@ ReportRequestEnqueueResult ReportEngine::request(
     }
 
     const ReportRequestEnqueueResult queued = queue_.enqueue(
-        artifact, priority, generation, force_rebuild, intent, catalog_);
+        artifact, priority, generation, force_rebuild, intent, catalog_, append_base);
     const bool accepted =
         queued.status != ReportRequestEnqueueStatus::Full &&
         queued.status != ReportRequestEnqueueStatus::Invalid;

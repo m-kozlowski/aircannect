@@ -108,7 +108,8 @@ OperationAdmission ReportSignalStoreService::start_block(
     uint32_t operation_generation,
     StorageAtomicWriteLane lane,
     bool finalize_header,
-    ReportTrackPublication *publication) {
+    ReportTrackPublication *publication,
+    const NightCatalogTimeRange *changed_samples) {
     if (phase_ != Phase::Idle) return OperationAdmission::Busy;
 
     if (existing_block && (!read_port_ || !existing_file)) {
@@ -126,7 +127,16 @@ OperationAdmission ReportSignalStoreService::start_block(
     if (track.has_level(ReportSignalStoreLevel::Raw)) {
         raw_ = reinterpret_cast<int16_t *>(block->data());
     }
-    if (existing_block) phase_ = Phase::SubmitRead;
+    if (existing_block) {
+        if (changed_samples && track.fixed_header) {
+            const int64_t start = track.first_block_start_ms +
+                static_cast<int64_t>(slot) * REPORT_SIGNAL_STORE_BLOCK_MS;
+            write_window_ = night_catalog_intersection(
+                {0, REPORT_SIGNAL_STORE_BLOCK_MS},
+                {changed_samples->start_ms - start, changed_samples->end_ms - start});
+        }
+        phase_ = Phase::SubmitRead;
+    }
     return OperationAdmission::Accepted;
 }
 
@@ -453,6 +463,11 @@ uint16_t ReportTrackPublication::allocate_page(size_t slot) const {
 }
 
 void ReportSignalStoreService::prepare_planes() {
+    if (!write_window_.valid()) {
+        finish_blocks();
+        return;
+    }
+
     if (publication_ && presence_block_ < block_count_) {
         phase_ = Phase::EncodePresence;
         return;
@@ -596,7 +611,23 @@ bool ReportSignalStoreService::encode_current() {
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
         share_bytes = true;
 #endif
-        if (share_bytes) {
+        if (write_window_.start_ms || write_window_.end_ms < REPORT_SIGNAL_STORE_BLOCK_MS) {
+            // These are actual sample times on the track grid. Keep the
+            // complete one-second plane for computing ten-second envelopes.
+            const size_t first = write_window_.start_ms / range_.interval_ms;
+            const size_t last = (write_window_.end_ms - 1) / range_.interval_ms;
+            const size_t cell_bytes = range_.envelope ? 4 : 2;
+            const size_t skip = first * cell_bytes;
+            range_.offset += skip;
+            range_.length = (last - first + 1) * cell_bytes;
+
+            auto plane = encoded_lod_;
+            if (!plane) {
+                plane = share_bytes ? blocks_[0] : ReportSignalStoreFileCodec::encode_block(
+                    track_, level_, slot_, raw_blocks_[0]);
+            }
+            block_bytes_ = LargeByteBuffer::slice(plane, skip, range_.length);
+        } else if (share_bytes) {
             block_bytes_ = include_header
                 ? ReportSignalStoreFileCodec::encode_header(track_, level_)
                 : nullptr;
@@ -1005,20 +1036,24 @@ void ReportSignalStoreService::advance_level() {
                (track_.lod_mask & REPORT_SIGNAL_STORE_LOD_10S)) {
         level_ = ReportSignalStoreLevel::TenSeconds;
     } else {
-        one_second_lod_.reset();
-        raw_ = nullptr;
-        for (size_t i = 0; i < MaxWriteBatchBlocks; ++i) {
-            raw_blocks_[i] = nullptr;
-            blocks_[i].reset();
-        }
-        block_count_ = 0;
-        status_.signal_index = 1;
-        phase_ = Phase::Ready;
-        status_.state = ReportSignalStoreState::Ready;
+        finish_blocks();
         return;
     }
 
     phase_ = write_header_ ? Phase::EncodeHeader : Phase::EncodeBlock;
+}
+
+void ReportSignalStoreService::finish_blocks() {
+    one_second_lod_.reset();
+    raw_ = nullptr;
+    for (size_t i = 0; i < MaxWriteBatchBlocks; ++i) {
+        raw_blocks_[i] = nullptr;
+        blocks_[i].reset();
+    }
+    block_count_ = 0;
+    status_.signal_index = 1;
+    phase_ = Phase::Ready;
+    status_.state = ReportSignalStoreState::Ready;
 }
 
 StorageWritePayload ReportSignalStoreService::current_payload() const {
@@ -1323,6 +1358,7 @@ void ReportSignalStoreService::clear_operation() {
     block_count_ = 0;
     existing_file_ = false;
     write_header_ = true;
+    write_window_ = {0, REPORT_SIGNAL_STORE_BLOCK_MS};
     read_offset_ = 0;
     read_low_byte_ = 0;
     bundle_.reset();

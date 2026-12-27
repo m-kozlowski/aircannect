@@ -829,28 +829,37 @@ bool NightCatalogCapture::publication_due(
     const std::shared_ptr<const NightCatalog> &previous,
     int64_t published_end_ms,
     const EdfStorageProgress *published_progress,
-    bool &rewritten) const {
+    bool &rewritten, SourceRevision &append_base) const {
     rewritten = false;
+    append_base = {};
     const int64_t end_ms = closed_end();
     if (!runtime_ || end_ms <= runtime_->metadata.canonical_segment_start_ms) {
         return false;
     }
 
+    const auto *night = previous
+        ? previous->find(runtime_->metadata.canonical_sleep_day) : nullptr;
     if (published_progress) {
+        bool continuous = end_ms >= published_end_ms;
         for (size_t i = 0; i < AC_EDF_STORAGE_PROGRESS_FILE_COUNT; ++i) {
             const auto &before = published_progress->files[i];
             const auto &after = runtime_->progress->files[i];
-            rewritten = rewritten ||
-                (before.request_id == after.request_id &&
-                 strcmp(before.path, after.path) == 0 &&
-                 before.rewrite_revision != after.rewrite_revision);
+            if (!before.path[0]) continue;
+            if (before.request_id != after.request_id || strcmp(before.path, after.path) != 0) {
+                continuous = false;
+                continue;
+            }
+            if (before.rewrite_revision != after.rewrite_revision) rewritten = true;
+            if (!before.request_id || after.record_count < before.record_count) continuous = false;
+        }
+
+        if (night && continuous && !rewritten &&
+            (night->source_flags & NIGHT_CATALOG_SOURCE_ACTIVE_CAPTURE)) {
+            append_base = night->source_revision;
         }
     }
-    if (rewritten || end_ms > published_end_ms) return true;
 
-    const auto *night = previous
-        ? previous->find(runtime_->metadata.canonical_sleep_day) : nullptr;
-    if (!night) return true;
+    if (rewritten || end_ms > published_end_ms || !night) return true;
 
     size_t previous_count = 0;
     const auto *previous_files = previous->files(*night, previous_count);

@@ -813,8 +813,9 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         if (!capture_sources_ready(now_ms)) return false;
 
         bool rewritten = false;
+        SourceRevision append_base;
         if (!capture_input.publication_due(catalog, capture_evaluated_end_ms,
-                                           capture_progress.get(), rewritten)) {
+                                           capture_progress.get(), rewritten, append_base)) {
             return false;
         }
 
@@ -849,7 +850,8 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         pending_catalog_save = next;
         pending_catalog_save_generation = catalog_generation;
         const auto request = engine.request(
-            key, ReportRequestPriority::Reconcile, generation, rewritten);
+            key, ReportRequestPriority::Reconcile, generation, rewritten,
+            ReportRequestIntent::Build, append_base);
         if (request.status == ReportRequestEnqueueStatus::Full ||
             request.status == ReportRequestEnqueueStatus::Invalid) {
             capture_checked_revision = 0;

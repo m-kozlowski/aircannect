@@ -81,6 +81,8 @@ struct TrackWork {
     uint8_t written_blocks[REPORT_SIGNAL_STORE_BLOCK_BITMAP_BYTES] = {};
     int newest_slot = -1;
     int append_slot = 0;
+    int flushed_through = -1;
+    NightCatalogTimeRange changed_samples;
     bool file_exists = false;
     bool recount_samples = false;
     int64_t last_accepted_ms = -1;
@@ -243,6 +245,8 @@ struct ReportSignalStoreBuilder::Runtime {
     size_t buffered_bytes = 0;
     bool flushing_partial = false;
     int64_t count_from_ms = 0;
+    bool append_only = false;
+    int64_t append_from_ms = 0;
 
     void release_track_blocks(TrackWork &track) {
         track.spare_block.reset();
@@ -300,6 +304,8 @@ struct ReportSignalStoreBuilder::Runtime {
         buffered_bytes = 0;
         flushing_partial = false;
         count_from_ms = 0;
+        append_only = false;
+        append_from_ms = 0;
     }
 
     bool reserve_events(size_t required) {
@@ -426,6 +432,18 @@ struct ReportSignalStoreBuilder::Runtime {
             return false;
         }
         if (write_sample) {
+            // Replay the whole run for envelopes and statistics. Only samples
+            // past this source's published end can change the stored plot.
+            if (append_only && last_timestamp_ms >= append_from_ms) {
+                auto &changed = work.changed_samples;
+                const int64_t first = first_timestamp_ms >= append_from_ms
+                    ? first_timestamp_ms
+                    : first_grid_sample(append_from_ms, series.sample_interval_ms,
+                                        work.track.grid_phase_ms);
+                if (!changed.valid() || first < changed.start_ms) changed.start_ms = first;
+                changed.end_ms = std::max(changed.end_ms, last_timestamp_ms + 1);
+            }
+
             if (work.direct_edf()) {
                 ReportEdfQuarter::accept(*work.blocks[slot], work.track.missing_value,
                                          sample_index, raw_bytes, count);
@@ -682,6 +700,9 @@ bool ReportSignalStoreBuilder::begin_build(
     runtime_->previous_metadata = previous.metadata;
     runtime_->recovery = previous;
     runtime_->fixed_signal_headers = !previous.metadata || previous_night.night.fixed_signal_headers;
+    runtime_->append_only = checkpoint_bytes && execution_plan &&
+        previous_night.night.fixed_signal_headers && request.append_base.valid() &&
+        request.append_base == previous_night.night.source_revision;
 
     for (size_t i = 0; i < plan.session_count(); ++i) {
         runtime_->closed_before_ms = std::max(
@@ -1116,13 +1137,18 @@ bool ReportSignalStoreBuilder::accept_raw_run(
 bool ReportSignalStoreBuilder::accept_mapping_span(
     uint16_t session_index, const ReportReadMapping &mapping, const EdfReportSeriesSpan &span) {
     const auto &execution = runtime_->execution_plan;
-    if (execution && mapping.series.sample_interval_ms == 40 &&
-        execution->direct_25hz(mapping.series.signal)) {
-        runtime_->count_from_ms = execution->source_progress(mapping).cursor_ms;
+    if (execution) {
+        const auto &source = execution->source_progress(mapping);
+        runtime_->append_from_ms = source.append_from_ms;
+        if (mapping.series.sample_interval_ms == 40 &&
+            execution->direct_25hz(mapping.series.signal)) {
+            runtime_->count_from_ms = source.cursor_ms;
+        }
     }
 
     const bool accepted = accept_series_span(session_index, mapping.series, span);
     runtime_->count_from_ms = 0;
+    runtime_->append_from_ms = 0;
     return accepted;
 }
 
@@ -1229,6 +1255,7 @@ bool ReportSignalStoreBuilder::flush_blocks(bool include_partial,
                 static_cast<uint8_t>(1u << (slot % 8));
         }
         work.file_exists = true;
+        work.flushed_through = static_cast<int>(runtime_->writing_slot + runtime_->writing_count - 1);
         runtime_->writing_track = SIZE_MAX;
         runtime_->writing_slot = 0;
         runtime_->writing_count = 0;
@@ -1292,10 +1319,14 @@ bool ReportSignalStoreBuilder::flush_blocks(bool include_partial,
 
             OperationAdmission admitted = OperationAdmission::Rejected;
             if (existing_block) {
+                // A second flush merges the output of this build, not just
+                // the previous publication. Preserve the full merge there.
+                const bool first_flush = static_cast<int>(slot) > work.flushed_through;
                 admitted = store_->start_block(
                     work.track, slot, work.blocks[slot], true,
                     work.file_exists, runtime_->request.ticket.generation,
-                    lane, include_partial, work.publication.get());
+                    lane, include_partial, work.publication.get(),
+                    runtime_->append_only && first_flush ? &work.changed_samples : nullptr);
             } else {
                 admitted = store_->start_blocks(
                     work.track, slot, work.blocks + slot, block_count,

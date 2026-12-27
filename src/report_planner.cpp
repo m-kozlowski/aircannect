@@ -2486,9 +2486,12 @@ ReportPlanResult ReportPlanner::resume(
         const auto index = replay.indices.data()[i];
         auto next = current.data()[i];
         if (index < reader.count()) {
-            next.cursor_ms = std::max(next.cursor_ms, merged.data()[index].cursor_ms);
+            const auto &prior = reader.data()[index];
+            next.append_from_ms = prior.full_end_ms;
+            next.cursor_ms = std::max(next.cursor_ms, prior.cursor_ms);
             merged.data()[index] = next;
         } else {
+            next.append_from_ms = next.mapping_start_ms;
             *merged.append() = next;
         }
     }

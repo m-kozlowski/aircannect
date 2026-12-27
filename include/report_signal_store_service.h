@@ -78,6 +78,9 @@ public:
     // from disk for other tracks. !existing_file truncates stale bytes
     // left by an abandoned attempt at the same path.
     // Only v2 files need their headers finalized on the last block.
+    // For a verified append, changed_samples bounds the new sample times.
+    // An empty interval skips writes after checking the whole block.
+    // A null pointer requests the ordinary full-block write.
     OperationAdmission start_block(
         const ReportSignalStoreTrack &track,
         size_t slot,
@@ -87,7 +90,8 @@ public:
         uint32_t operation_generation,
         StorageAtomicWriteLane lane,
         bool finalize_header = true,
-        ReportTrackPublication *publication = nullptr);
+        ReportTrackPublication *publication = nullptr,
+        const NightCatalogTimeRange *changed_samples = nullptr);
 
     // Each batch writes the stored levels for this track. EDF detail
     // starts at one second and other tracks start with RAW.
@@ -172,6 +176,7 @@ private:
     bool finish_range();
     bool finish_writes();
     void advance_level();
+    void finish_blocks();
 
     // Events and metadata publication
     StorageWritePayload current_payload() const;
@@ -204,6 +209,7 @@ private:
     std::shared_ptr<LargeByteBuffer> presence_bytes_;
     ReportSignalStoreLevel level_ = ReportSignalStoreLevel::Raw;
     ReportSignalStorePlaneRange range_;
+    NightCatalogTimeRange write_window_{0, REPORT_SIGNAL_STORE_BLOCK_MS};
     size_t slot_ = 0;
     int16_t *raw_ = nullptr;
     const int16_t *raw_blocks_[MaxWriteBatchBlocks] = {};

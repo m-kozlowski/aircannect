@@ -87,7 +87,8 @@ public:
         ReportRequestPriority priority,
         uint32_t generation,
         bool force_rebuild = false,
-        ReportRequestIntent intent = ReportRequestIntent::Build);
+        ReportRequestIntent intent = ReportRequestIntent::Build,
+        SourceRevision append_base = {});
     size_t cancel_background();
     void clear();
 

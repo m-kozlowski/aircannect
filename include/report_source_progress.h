@@ -38,6 +38,9 @@ struct ReportSourceProgressEntry {
 
     uint32_t fallback_payload_schema = 0;
     int64_t fallback_coverage_start_ms = 0;
+
+    // Only the resumed plan needs the previous extent. Never serialized.
+    int64_t append_from_ms = 0;
 };
 
 class ReportSourceProgressReader {

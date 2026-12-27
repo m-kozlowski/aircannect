@@ -71,7 +71,8 @@ ReportRequestEnqueueResult ReportRequestQueue::enqueue(
     uint32_t generation,
     bool force_rebuild,
     ReportRequestIntent intent,
-    std::shared_ptr<const NightCatalog> sources) {
+    std::shared_ptr<const NightCatalog> sources,
+    SourceRevision append_base) {
     if (!artifact.valid() || generation == 0 || !slots_ ||
         (intent == ReportRequestIntent::LoadMetadata && force_rebuild)) {
         return {};
@@ -101,6 +102,7 @@ ReportRequestEnqueueResult ReportRequestQueue::enqueue(
 
             ReportArtifactRequest &request = slots_[existing];
             request.sources = std::move(sources);
+            if (request.append_base != append_base) request.append_base = {};
             const bool priority_upgrade = report_request_priority_higher(
                 priority, request.priority);
             const bool rebuild_upgrade =
@@ -147,6 +149,7 @@ ReportRequestEnqueueResult ReportRequestQueue::enqueue(
     request.force_rebuild = force_rebuild;
     request.intent = intent;
     request.sources = std::move(sources);
+    request.append_base = append_base;
     return {replaced ? ReportRequestEnqueueStatus::Replaced
                      : ReportRequestEnqueueStatus::Queued,
             request.ticket};
@@ -192,6 +195,7 @@ OperationOutcome ReportRequestQueue::retry(ReportArtifactRequest request,
         return OperationOutcome::cancelled();
     }
 
+    request.append_base = {};
     request.attempts++;
     request.ready_at_ms = delay_ms == 0 ? 0 : now_ms + delay_ms;
     if (delay_ms != 0 && request.ready_at_ms == 0) {

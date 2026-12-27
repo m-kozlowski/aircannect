@@ -27,7 +27,7 @@ public:
     bool publication_due(const std::shared_ptr<const NightCatalog> &previous,
                          int64_t published_end_ms,
                          const EdfStorageProgress *published_progress,
-                         bool &rewritten) const;
+                         bool &rewritten, SourceRevision &append_base) const;
 
     std::shared_ptr<const NightCatalog> build(
         const std::shared_ptr<const NightCatalog> &previous,

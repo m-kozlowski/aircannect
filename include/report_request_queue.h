@@ -36,6 +36,8 @@ struct ReportArtifactRequest {
     uint8_t attempts = 0;
     ReportRequestIntent intent = ReportRequestIntent::Build;
     std::shared_ptr<const NightCatalog> sources;
+    // The recorder observed only appends since this capture revision.
+    SourceRevision append_base;
 };
 
 enum class ReportRequestEnqueueStatus : uint8_t {
@@ -71,7 +73,8 @@ public:
                                        uint32_t generation,
                                        bool force_rebuild = false,
                                        ReportRequestIntent intent = ReportRequestIntent::Build,
-                                       std::shared_ptr<const NightCatalog> sources = {});
+                                       std::shared_ptr<const NightCatalog> sources = {},
+                                       SourceRevision append_base = {});
     void update_sources(std::shared_ptr<const NightCatalog> sources, SleepDayId day = {});
     ReportRequestSelection take_next(uint32_t now_ms,
                                      ReportArtifactRequest &request);
