@@ -457,10 +457,11 @@ void StorageSyncEngine::defer_idle_work_until(uint32_t until_ms) {
 void StorageSyncEngine::configure(const ExportEndpointConfig &config) {
     if (!lock(50)) return;
     if (client_.update_config(config, target_)) {
-        if (status_.state == StorageSyncState::Working) {
+        if (status_.state == StorageSyncState::Working && !status_.manual_check) {
             pending_config_valid_ = true;
             request_operation_abort();
         } else {
+            if (status_.manual_check) client_.abort_connection();
             apply_config_locked();
         }
     }
@@ -728,6 +729,7 @@ bool StorageSyncEngine::request_sync_with_kind(RunKind kind, const char *label,
         copy_cstr(publication_day_, sizeof(publication_day_), day ? day : "");
         status_.pending = true;
         status_.state = StorageSyncState::Pending;
+        status_.manual_check = false;
         pending_run_kind_ = kind;
         copy_cstr(status_.pending_reason, sizeof(status_.pending_reason),
                   run_kind_reason(kind));
@@ -751,6 +753,27 @@ bool StorageSyncEngine::request_manual_sync() {
 
 bool StorageSyncEngine::request_startup_check() {
     return request_sync_with_kind(RunKind::StartupCheck, "startup_check");
+}
+
+bool StorageSyncEngine::request_manual_check() {
+    if (!lock(0)) return false;
+    if (!status_.enabled || !status_.configured || status_.pending ||
+        status_.state == StorageSyncState::Working || metadata_save_pending_) {
+        unlock();
+        return false;
+    }
+
+    // A one-shot write test borrows the client without replacing a sync
+    // waiting for retry, its session directories or its deadline.
+    static_cast<StorageSyncTransientStatus &>(status_) = {};
+    status_.state = StorageSyncState::Working;
+    status_.manual_check = true;
+    status_.last_run_verify = true;
+    copy_cstr(status_.pending_reason, sizeof(status_.pending_reason), "manual_check");
+    abort_requested_.store(false);
+    publish_runtime_locked();
+    unlock();
+    return true;
 }
 
 bool StorageSyncEngine::request_idle_backfill(const char *source, const char *day) {
@@ -787,6 +810,7 @@ bool StorageSyncEngine::queue_post_therapy_locked(uint32_t now_ms) {
 
     status_.pending = true;
     status_.state = StorageSyncState::Pending;
+    status_.manual_check = false;
     pending_run_kind_ = RunKind::PostTherapy;
     copy_cstr(status_.pending_reason,
               sizeof(status_.pending_reason),
@@ -1192,6 +1216,7 @@ void StorageSyncEngine::finish_run_locked() {
             status_.last_sync_bytes_uploaded = status_.bytes_uploaded;
         }
         if (current_run_kind_ == RunKind::StartupCheck) {
+            status_.last_check_epoch = status_.last_verify_epoch;
             Log::logf(CAT_EXPORT, LOG_INFO, "[%s] startup check ok elapsed_ms=%lu\n", client_.tag,
                       static_cast<unsigned long>(status_.updated_ms - status_.started_ms));
         } else {
@@ -1348,6 +1373,7 @@ void StorageSyncEngine::queue_retry_locked(uint32_t now_ms) {
     }
     status_.pending = true;
     status_.state = StorageSyncState::Pending;
+    status_.manual_check = false;
     if (!status_.pending_reason[0]) {
         if (pending_run_kind_ == RunKind::Manual &&
             status_.last_run_verify) {
@@ -2079,24 +2105,28 @@ ExportStep StorageSyncEngine::step_connect_locked() {
 }
 
 ExportStep StorageSyncEngine::test_connection(ExportConnectionTest &test) {
+    return step_test_write(&test.config, test.started_ms, test.result.error, sizeof(test.result.error));
+}
+
+ExportStep StorageSyncEngine::step_test_write(
+    const ExportEndpointConfig *draft, uint32_t &started_ms, char *error, size_t error_size) {
     // The export worker owns this client exclusively. Keep the long-lived
     // client for lwIP DNS callbacks that can arrive after a timeout.
-    auto &error = test.result.error;
-    if (!error[0] && !test.started_ms) {
-        test.started_ms = nonzero_millis(millis());
-        if (!client_.prepare(&test.config, error, sizeof(error))) {
+    if (!error[0] && !started_ms) {
+        started_ms = nonzero_millis(millis());
+        if (!client_.prepare(draft, error, error_size)) {
             return ExportStep::Idle;
         }
     }
 
-    if (!error[0] && millis() - test.started_ms >= REMOTE_OPERATION_TIMEOUT_MS) {
-        copy_cstr(error, sizeof(error), "operation_timeout");
+    if (!error[0] && millis() - started_ms >= REMOTE_OPERATION_TIMEOUT_MS) {
+        copy_cstr(error, error_size, "operation_timeout");
     }
     if (!error[0]) {
-        const auto result = client_.step_test_write(error, sizeof(error));
+        const auto result = client_.step_test_write(error, error_size);
         if (result == StorageRemoteResult::Waiting) return ExportStep::Working;
         if (result == StorageRemoteResult::Error && !error[0]) {
-            copy_cstr(error, sizeof(error), "connection_failed");
+            copy_cstr(error, error_size, "connection_failed");
         }
     }
 
@@ -2104,8 +2134,39 @@ ExportStep StorageSyncEngine::test_connection(ExportConnectionTest &test) {
     return ExportStep::Idle;
 }
 
+ExportStep StorageSyncEngine::step_manual_check_locked() {
+    auto &error = status_.last_error;
+    if (!network_available_.load()) {
+        copy_cstr(error, sizeof(error), "network_unavailable");
+    } else if (runtime_blocked_.load() || abort_requested_.load()) {
+        copy_cstr(error, sizeof(error), "export_busy");
+    }
+
+    const auto result = step_test_write(nullptr, status_.started_ms, error, sizeof(error));
+    if (result != ExportStep::Idle) return result;
+
+    if (!*error) status_.last_check_epoch = storage_export_current_epoch_seconds_or_zero();
+    status_.updated_ms = nonzero_millis(millis());
+    Log::logf(CAT_EXPORT, *error ? LOG_WARN : LOG_INFO,
+              "[%s] manual check %s\n", client_.tag, *error ? error : "ok");
+
+    // Restore the scheduler's state. The access result belongs to the
+    // status snapshot, never to the retry queue or sync receipts.
+    status_.state = retry_due_ms_ ? StorageSyncState::Error : StorageSyncState::Idle;
+    copy_cstr(status_.pending_reason, sizeof(status_.pending_reason),
+              retry_due_ms_ ? run_kind_reason(pending_run_kind_) : "");
+    publish_runtime_locked();
+    return result;
+}
+
 ExportStep StorageSyncEngine::step() {
     if (!lock(20)) return ExportStep::Waiting;
+    if (status_.manual_check && status_.state == StorageSyncState::Working) {
+        const auto result = step_manual_check_locked();
+        unlock();
+        return result;
+    }
+
     ExportStep result = ExportStep::Idle;
     if (!prepare_step_locked(nonzero_millis(millis()), result)) {
         unlock();
@@ -2145,6 +2206,9 @@ StorageSyncStatus StorageSyncEngine::status() const {
 
     if (lock(20)) {
         out = status_;
+        if (out.manual_check && !out.pending && out.state != StorageSyncState::Working) {
+            out.state = out.last_error[0] ? StorageSyncState::Error : StorageSyncState::Idle;
+        }
         saving_result = metadata_save_pending_;
         out.retry_due_ms = retry_due_ms_;
         out.retry_attempt = retry_attempt_;

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 
+#include "export_backends.h"
 #include "export_coordinator.h"
 #include "report_task.h"
 #include "ble_sensor_source.h"
@@ -33,6 +34,7 @@ void append_sync_json(LargeTextBuffer &json, const Status &status, bool enabled)
 
     json_add_uint64(json, "files_uploaded", status.files_uploaded);
     json_add_uint64(json, "bytes_uploaded", status.bytes_uploaded);
+    json_add_uint64(json, "last_check_epoch", status.last_check_epoch);
     json_add_uint64(json, "last_sync_epoch", status.last_sync_epoch);
     json_add_uint64(json, "last_sync_files_uploaded", status.last_sync_files_uploaded);
     json_add_uint64(json, "last_sync_bytes_uploaded", status.last_sync_bytes_uploaded);
@@ -53,6 +55,7 @@ void append_file_sync_json(LargeTextBuffer &json, const StorageSyncStatus &statu
     append_sync_json(json, status, status.enabled);
     append_file_counts(json, status);
     json_add_string(json, "endpoint", status.endpoint);
+    json_add_bool(json, "checking", status.manual_check && status.state == ExportState::Working);
     json_add_bool(json, "last_run_verify", status.last_run_verify);
     json_add_bool(json, "last_run_reconcile", status.last_run_reconcile);
     json_add_uint64(json, "last_sync_files_skipped", status.last_sync_files_skipped);
@@ -68,7 +71,7 @@ void append_sleephq_sync_json(LargeTextBuffer &json,
     const auto &status = snapshot.sync;
     append_sync_json(json, status, snapshot.enabled);
     append_file_counts(json, status);
-    json_add_uint64(json, "last_check_epoch", status.last_check_epoch);
+    json_add_bool(json, "checking", status.checking);
     json_add_string(json, "configured_team_id", snapshot.sleephq_team_id);
     json_add_string(json, "device_id", snapshot.sleephq_device_id);
     json_add_string(json, "masks_error", status.masks ? status.masks->error : "");
@@ -106,7 +109,6 @@ void append_cloud_json(LargeTextBuffer &json, const CloudSyncStatus &status) {
     json_add_bool(json, "ready", status.config_generation &&
                   status.completed_check_generation == status.config_generation);
     json_add_bool(json, "checking", status.checking);
-    json_add_uint64(json, "last_check_epoch", status.last_check_epoch);
 
     if (status.oximetry_requires_premium) json_add_bool(json, "oximetry_requires_premium", true);
     json_add_string(json, "rejected_day", status.cpap_refusal.day);
@@ -143,31 +145,32 @@ bool ExportHttpController::begin(ExportCoordinator &coordinator, ReportTask &rep
 }
 
 void ExportHttpController::register_routes(HttpRouteRegistry &server) {
-    const auto register_sync = [&](const String &base, ExportEndpoint endpoint,
-                                   ExportOperation verify) {
-        server.on(AsyncURIMatcher::exact(base + "/start"), HTTP_POST,
-                  [this, endpoint](AsyncWebServerRequest *request) {
-            send_request(request, endpoint, ExportOperation::Sync);
-        });
+    const auto register_sync = [&](const String &base, const ExportBackendDefinition &backend) {
+        const auto endpoint = backend.id;
+        const auto action = [&](const char *path, ExportOperation operation) {
+            if (!backend.rule(operation, ExportReason::Manual)) return;
+            server.on(AsyncURIMatcher::exact(base + path), HTTP_POST,
+                      [this, endpoint, operation](AsyncWebServerRequest *request) {
+                send_request(request, endpoint, operation);
+            });
+        };
 
-        const bool account = verify == ExportOperation::Check;
+        action("/start", ExportOperation::Sync);
+        action("/check", ExportOperation::Check);
+        action("/verify", ExportOperation::Reconcile);
 
-        server.on(AsyncURIMatcher::exact(base + (account ? "/check" : "/verify")), HTTP_POST,
-                  [this, endpoint, verify](AsyncWebServerRequest *request) {
-            send_request(request, endpoint, verify);
-        });
-
+        const bool account = endpoint != ExportEndpoint::Smb && endpoint != ExportEndpoint::Nfs;
         server.on(AsyncURIMatcher::exact(base + "/status"), HTTP_GET,
                   [this, endpoint, account](AsyncWebServerRequest *request) {
             send_status(request, endpoint, account);
         });
     };
 
-    register_sync("/api/storage/sync", ExportEndpoint::Smb, ExportOperation::Reconcile);
-    register_sync("/api/nfs/sync", ExportEndpoint::Nfs, ExportOperation::Reconcile);
-    register_sync("/api/sleephq/sync", ExportEndpoint::SleepHq, ExportOperation::Check);
-    register_sync("/api/aerivue/sync", ExportEndpoint::Aerivue, ExportOperation::Check);
-    register_sync("/api/breathingroom/sync", ExportEndpoint::BreathingRoom, ExportOperation::Check);
+    register_sync("/api/storage/sync", SMB_EXPORT_DEFINITION);
+    register_sync("/api/nfs/sync", NFS_EXPORT_DEFINITION);
+    register_sync("/api/sleephq/sync", SLEEPHQ_EXPORT_DEFINITION);
+    register_sync("/api/aerivue/sync", AERIVUE_EXPORT_DEFINITION);
+    register_sync("/api/breathingroom/sync", BREATHINGROOM_EXPORT_DEFINITION);
 }
 
 bool ExportHttpController::build_status_snapshot(LargeTextBuffer &json) {

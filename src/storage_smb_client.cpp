@@ -882,7 +882,7 @@ StorageRemoteResult StorageSmbClient::step_file_action(
 
         if (!begin_operation(kind, error, size)) return Result::Error;
 
-        // Only the wizard creates a file here. Cleanup and publication
+        // Only an access check creates a file here. Cleanup and publication
         // must fail if the temporary file isn't there.
         smb2_create_request create = {};
         create.impersonation_level = SMB2_IMPERSONATION_IMPERSONATION;

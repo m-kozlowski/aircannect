@@ -4518,6 +4518,9 @@ SleepHqSyncStatus SleepHqSyncEngine::status() const {
     SleepHqSyncStatus out;
     if (lock(20)) {
         out = status_;
+        out.checking = out.state == SleepHqSyncState::Working
+            ? current_run_kind_ == RunKind::Check
+            : out.pending && pending_run_kind_ == RunKind::Check;
         out.rejected_days = rejected_days_.size();
         out.first_rejected_day = rejected_days_.empty() ? 0 : rejected_days_.front();
         out.failed_oximetry_files = rejected_recordings_.size();

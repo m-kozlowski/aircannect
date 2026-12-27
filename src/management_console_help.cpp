@@ -149,10 +149,12 @@ void ManagementConsole::print_help(Print &out, const String &topic_arg) {
         out.println("[HELP sync]");
         out.println("  sync                      show status of all exports");
         out.println("  sync smb [status]         show SMB sync status");
-        out.println("  sync smb verify           verify the SMB destination");
+        out.println("  sync smb check            test write access to the SMB share");
+        out.println("  sync smb verify           compare and update files on the SMB share");
         out.println("  sync smb run              queue an SMB sync");
         out.println("  sync nfs [status]         show NFS sync status");
-        out.println("  sync nfs verify           verify the NFS destination");
+        out.println("  sync nfs check            test write access to the NFS export");
+        out.println("  sync nfs verify           compare and update files on the NFS export");
         out.println("  sync nfs run              queue an NFS sync");
         out.println("  sync sleephq [status]     show SleepHQ sync status");
         out.println("  sync sleephq check        check SleepHQ connectivity");

@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 
+#include "export_backends.h"
 #include "export_coordinator.h"
 #include "management_console_utils.h"
 #include "storage_export_plan.h"
@@ -67,6 +68,8 @@ void print_file_status(Print &out, ExportCoordinator &exports, ExportEndpoint en
         out.print(status.user_set ? "set" : "--");
     }
 
+    out.print(" last_check=");
+    print_uint64(out, status.last_check_epoch);
     out.print(" last_verify=");
     print_uint64(out, status.last_verify_epoch);
     out.print(" last_sync=");
@@ -76,7 +79,7 @@ void print_file_status(Print &out, ExportCoordinator &exports, ExportEndpoint en
     out.print(" error=");
     if (status.last_error[0]) {
         out.print(status.last_error);
-    } else if (status.last_failure_error[0]) {
+    } else if (!status.manual_check && status.last_failure_error[0]) {
         out.print(status.last_failure_error);
     } else {
         out.print("--");
@@ -156,18 +159,17 @@ void print_cloud_status(Print &out, const CloudSyncStatus &status) {
 }
 
 struct SyncCommand {
-    ExportEndpoint endpoint;
+    const ExportBackendDefinition &backend;
     const char *name;
     const char *tag;
-    ExportOperation verify;
 };
 
 constexpr SyncCommand destinations[] = {
-    {ExportEndpoint::Smb, "smb", "SMB", ExportOperation::Reconcile},
-    {ExportEndpoint::Nfs, "nfs", "NFS", ExportOperation::Reconcile},
-    {ExportEndpoint::SleepHq, "sleephq", "SLEEPHQ", ExportOperation::Check},
-    {ExportEndpoint::Aerivue, "aerivue", "AERIVUE", ExportOperation::Check},
-    {ExportEndpoint::BreathingRoom, "breathingroom", "BR", ExportOperation::Check},
+    {SMB_EXPORT_DEFINITION, "smb", "SMB"},
+    {NFS_EXPORT_DEFINITION, "nfs", "NFS"},
+    {SLEEPHQ_EXPORT_DEFINITION, "sleephq", "SLEEPHQ"},
+    {AERIVUE_EXPORT_DEFINITION, "aerivue", "AERIVUE"},
+    {BREATHINGROOM_EXPORT_DEFINITION, "breathingroom", "BR"},
 };
 
 void handle_destination(Print &out, const SyncCommand &target, const String &action,
@@ -176,28 +178,33 @@ void handle_destination(Print &out, const SyncCommand &target, const String &act
     out.print(target.tag);
     out.print("] ");
 
+    const auto endpoint = target.backend.id;
     if (!action.length() || action == "status") {
-        switch (target.endpoint) {
+        switch (endpoint) {
             case ExportEndpoint::Smb:
             case ExportEndpoint::Nfs:
-                return print_file_status(out, exports, target.endpoint);
+                return print_file_status(out, exports, endpoint);
             case ExportEndpoint::SleepHq:
                 return print_sleephq_status(out, exports);
             case ExportEndpoint::Aerivue:
             case ExportEndpoint::BreathingRoom:
-                return print_cloud_status(out, exports.cloud_status(target.endpoint));
+                return print_cloud_status(out, exports.cloud_status(endpoint));
         }
     }
 
-    ExportRequest request{target.endpoint, ExportOperation::Sync, ExportReason::Manual};
-    const bool account = target.verify == ExportOperation::Check;
+    ExportRequest request{endpoint, ExportOperation::Sync, ExportReason::Manual};
+    const auto *sync = target.backend.rule(ExportOperation::Sync, ExportReason::Manual);
+    const bool by_day = sync && sync->scope == ExportScope::OptionalDay;
 
-    if (action == "check" || action == "verify") {
-        request.operation = target.verify;
-        out.print(account ? "check " : "verify ");
+    if (action == "check") {
+        request.operation = ExportOperation::Check;
+        out.print("check ");
+    } else if (action == "verify" && target.backend.rule(ExportOperation::Reconcile, ExportReason::Manual)) {
+        request.operation = ExportOperation::Reconcile;
+        out.print("verify ");
     } else if (action == "run") {
         out.print("sync ");
-    } else if (account && action.startsWith("run ")) {
+    } else if (by_day && action.startsWith("run ")) {
         String day = action.substring(4);
         trim_inplace(day);
 
@@ -211,8 +218,8 @@ void handle_destination(Print &out, const SyncCommand &target, const String &act
         out.print(day);
         out.print(" ");
     } else {
-        out.println(account ? "use status, check or run [YYYYMMDD]"
-                            : "use status, verify or run");
+        out.println(by_day ? "use status, check or run [YYYYMMDD]"
+                           : "use status, check, verify or run");
         return;
     }
 

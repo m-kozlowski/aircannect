@@ -33,16 +33,13 @@
       card.querySelectorAll("[data-action]").forEach(node => node.dataset.value = id);
 
       const start = card.querySelector('[data-action="sync.start"]');
-      const verify = card.querySelector('[data-action="sync.verify"]');
+      const check = card.querySelector('[data-action="sync.check"]');
       start.id = id === "smb" ? "edfSyncBtn" : prefix + "SyncBtn";
-      verify.id = id === "smb" ? "edfVerifyBtn" : prefix + "CheckBtn";
       i18n.text(card.querySelector(".label"), i18n.message("ui.export.sync", {name}));
-      i18n.text(start, i18n.message("ui.sync.export", {name}));
-      i18n.text(verify, i18n.message(account ? "ui.check.account" : "ui.verify.share"));
       template.before(card);
 
-      return {id, name, base, account, status, start, verify, msg: prefix + "Msg",
-        busy: false, configured: false, checking: false};
+      return {id, name, base, account, status, start, check, msg: prefix + "Msg",
+        busy: false, configured: false, checking: false, settledMs: null};
     }
 
     const destinations = {
@@ -161,7 +158,7 @@
       for (const target of Object.values(destinations)) {
         const blocked = endpointBusy || !target.configured;
         target.start.disabled = blocked || target.waitForCheck;
-        target.verify.disabled = blocked || target.rateLimited;
+        target.check.disabled = blocked || target.rateLimited;
       }
       document.querySelectorAll("[data-storage-action]").forEach((button) => {
         button.disabled = storageJobBusy ||
@@ -588,6 +585,7 @@
       if (data.enabled === false) return i18n.message("ui.off");
       if (!configured) return i18n.message("storage.setup");
       const state = data.state || "unknown";
+      if (data.checking) return i18n.message("storage.checking");
       if (state === "working") return i18n.message("storage.syncing");
       if (state === "pending") return i18n.message("status.queued");
       if (state === "error") return i18n.message("storage.error");
@@ -609,7 +607,7 @@
 
     async function queueSyncAction(target, checking) {
       const {name, msg, account} = target;
-      const action = checking ? (account ? "check" : "verify") : "start";
+      const action = checking ? "check" : "start";
       const message = checking ? (account ? "storage.account_checking" : "storage.file_checking") :
         "storage.export_starting";
       target.checking = checking;
@@ -622,6 +620,7 @@
         const text = await response.text();
         if (!response.ok) throw new Error(storageErrorText(text, response.status));
       } catch (error) {
+        target.busy = false;
         await loadSyncStatus(target);
         if (target.busy) {
           AirCANnect.ui.message(msg, i18n.message("storage.export_busy", {name}), true, false);
@@ -644,7 +643,7 @@
     }
 
     function checkingShare(data) {
-      return data.pending_reason === "manual_reconcile" ||
+      return data.checking || data.pending_reason === "manual_reconcile" ||
         data.pending_reason === "full_reconcile" ||
         (data.state === "working" && data.last_run_reconcile);
     }
@@ -680,6 +679,7 @@
         return i18n.message("storage.waiting_sync");
       }
       if (state === "error") {
+        if (verify && !data.last_run_reconcile) return fileSyncError(data.error || data.last_error);
         const retry = retryInText(data.retry_due_ms);
         const age = runtimeAgeText(data.updated_ms);
         return i18n.message("storage.last_failed", {
@@ -732,31 +732,6 @@
       }
       if (state === "error") return retryInText(data.retry_due_ms) || "--";
       return "--";
-    }
-
-    function fileSyncCheckText(data) {
-      if (!data || data.ok === false || !data.enabled || !data.configured) {
-        return "--";
-      }
-      const reconcileSeen = Number(data.last_reconcile_files_seen) || 0;
-      const reconcileWhen = AirCANnect.format.modified(data.last_reconcile_epoch);
-      if (reconcileWhen || reconcileSeen) {
-        const text = reconcileWhen || i18n.message("storage.share_checked");
-        if (reconcileSeen) {
-          return i18n.join([text,
-            i18n.message("storage.file_count", {count: reconcileSeen})], ", ");
-        }
-        return text;
-      }
-      const seen = Number(data.last_verify_files_seen) || 0;
-      const when = AirCANnect.format.modified(data.last_verify_epoch);
-      if (!when && !seen) return "--";
-      const text = when || i18n.message("storage.latest_checked");
-      if (seen) {
-        return i18n.join([text,
-          i18n.message("storage.latest_files", {count: seen})], ", ");
-      }
-      return text;
     }
 
     function accountEndpointText(data, name) {
@@ -827,12 +802,6 @@
       return i18n.message("status.ready");
     }
 
-    function accountSyncCheckText(data) {
-      if (!data || data.ok === false || !data.configured) return "--";
-      const when = AirCANnect.format.modified(data.last_check_epoch);
-      return when || "--";
-    }
-
     function accountSyncNowText(data) {
       if (!data || data.ok === false || !data.configured) return "--";
       const state = data.state || "unknown";
@@ -853,13 +822,21 @@
     function applySyncStatus(target, data) {
       const {account, id, status, msg, name} = target;
       const wasBusy = target.busy;
-      target.busy = syncStatusActive(data);
+      const active = syncStatusActive(data);
+
+      // SSE can repeat the last idle snapshot after a click. A short check
+      // can also finish between snapshots, with only updated_ms changing.
+      if (wasBusy && !active && data?.configured && data.enabled !== false &&
+          target.settledMs != null && target.settledMs === data.updated_ms) return;
+
+      target.settledMs = active ? null : data?.updated_ms;
+      target.busy = active;
       target.configured = !!data?.configured && data.enabled !== false;
       const hasCheck = typeof data?.ready === "boolean";
       target.waitForCheck = hasCheck && (!data.ready || data.state === "error");
       target.rateLimited = hasCheck && data.error === "http_429" && !!data.retry_due_ms;
       if (target.busy && !wasBusy) {
-        target.checking = data.checking || data.pending_reason === "startup_check" ||
+        target.checking = data.pending_reason === "startup_check" ||
           checkingShare(data) || data.last_run_verify;
       }
 
@@ -867,7 +844,8 @@
       AirCANnect.ui.text(status + "Endpoint", account ? accountEndpointText(data, name) : data?.endpoint || "--");
       AirCANnect.ui.text(status + "Result", data?.enabled === false ? i18n.message("ui.off") : result);
       AirCANnect.ui.text(status + "Last", syncLastText(data, target.configured));
-      AirCANnect.ui.text(status + "Check", account ? accountSyncCheckText(data) : fileSyncCheckText(data));
+      const lastCheck = target.configured && AirCANnect.format.modified(data.last_check_epoch);
+      AirCANnect.ui.text(status + "Check", lastCheck || "--");
       AirCANnect.ui.text(status + "Current", account ? accountSyncNowText(data) : fileSyncNowText(data));
 
       const badge = document.getElementById(status + "Badge");
@@ -1189,7 +1167,7 @@
     AirCANnect.actions.register("storage.next", () => storageNextPage());
     AirCANnect.actions.register("sync.start", (_event, button) =>
       queueSyncAction(destinations[button.dataset.value], false));
-    AirCANnect.actions.register("sync.verify", (_event, button) =>
+    AirCANnect.actions.register("sync.check", (_event, button) =>
       queueSyncAction(destinations[button.dataset.value], true));
     AirCANnect.pages.onLoad("sync", (refresh) => {
       renderEdfOverview(AirCANnect.snapshots.read("status").data);

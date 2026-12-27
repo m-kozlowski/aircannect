@@ -21,6 +21,7 @@ constexpr ExportOperationRule FILE_RULES[] = {
     TEST_CONNECTION,
     {ExportOperation::Sync, ExportReason::Oximetry, ExportScope::SourceDay},
     STARTUP_CHECK,
+    MANUAL_CHECK,
     {ExportOperation::Sync, ExportReason::Manual},
     IDLE_BACKFILL, POST_THERAPY,
     {ExportOperation::Reconcile, ExportReason::Manual},
@@ -37,7 +38,9 @@ constexpr ExportOperationRule IMPORT_RULES[] = {
 bool request_engine(StorageSyncEngine &engine, const ExportRequest &request) {
     switch (request.operation) {
         case ExportOperation::Check:
-            return engine.request_startup_check();
+            return request.reason == ExportReason::Startup
+                ? engine.request_startup_check()
+                : engine.request_manual_check();
         case ExportOperation::Reconcile:
             return request.reason == ExportReason::Maintenance
                 ? engine.request_scheduled_reconcile()

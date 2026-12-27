@@ -40,6 +40,7 @@ struct SleepHqSyncStatus {
     bool configured = false;
     bool network_available = false;
     bool pending = false;
+    bool checking = false;
     char pending_reason[AC_SLEEPHQ_SYNC_REASON_MAX] = {};
     char last_error[AC_SLEEPHQ_ERROR_MAX] = {};
     char current_path[AC_STORAGE_PATH_MAX] = {};

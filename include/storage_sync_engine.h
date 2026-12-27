@@ -58,6 +58,7 @@ struct StorageSyncResultStatus {
 struct StorageSyncTransientStatus {
     StorageSyncState state = StorageSyncState::Disabled;
     bool pending = false;
+    bool manual_check = false;
     bool last_run_verify = false;
     bool last_run_reconcile = false;
     char pending_reason[AC_STORAGE_SYNC_REASON_MAX] = {};
@@ -77,7 +78,9 @@ struct StorageSyncTransientStatus {
 struct StorageSyncStatus
     : StorageSyncConfigStatus,
       StorageSyncResultStatus,
-      StorageSyncTransientStatus {};
+      StorageSyncTransientStatus {
+    uint64_t last_check_epoch = 0;
+};
 
 struct StorageSyncRuntimeStatus {
     StorageSyncState state = StorageSyncState::Disabled;
@@ -125,6 +128,7 @@ public:
     // sync requests
     bool request_manual_sync();
     bool request_startup_check();
+    bool request_manual_check();
     bool request_idle_backfill(const char *source = nullptr, const char *day = nullptr);
     bool request_manual_reconcile();
     bool request_scheduled_reconcile();
@@ -226,6 +230,9 @@ private:
         const LocalIoResult &result);
 
     // remote connection and transfer phases
+    ExportStep step_test_write(const ExportEndpointConfig *draft, uint32_t &started_ms,
+                               char *error, size_t error_size);
+    ExportStep step_manual_check_locked();
     ExportStep step_ensure_base_dir_locked(char *error_out,
                                            size_t error_out_size);
     ExportStep step_resolve_remote_file_locked(char *error_out,
