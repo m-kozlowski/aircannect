@@ -724,15 +724,24 @@ ReportSignalStoreMetadata ReportSignalStoreNightCodec::with_daily_summary(
 }
 
 ReportSignalStoreMetadata ReportSignalStoreNightCodec::mark_rewrite(
-    const ReportSignalStoreMetadata &saved, size_t track_index, size_t slot) {
-    ReportSignalStoreTrack track;
-    if (!saved.view.track(track_index, track) || !track.presence ||
-        !track.block_present(slot)) return {};
-    if (track.rewriting(slot)) return saved;
+    const ReportSignalStoreMetadata &saved, const RewriteTrack &tracks, size_t slot) {
+    if (!saved.view.presence_base) return {};
+
+    // A previous flush can have protected some or all of these tracks.
+    auto *pending = &tracks;
+    if (saved.view.night.flags & REPORT_SIGNAL_STORE_NIGHT_REBUILD_PLOTS) {
+        while (pending) {
+            ReportSignalStoreTrack track;
+            if (!saved.view.track(pending->metadata_index, track)) return {};
+            if (!track.rewriting(slot)) break;
+            pending = pending->next;
+        }
+        if (!pending) return saved;
+    }
 
     auto updated = saved.view;
     updated.night.flags |= REPORT_SIGNAL_STORE_NIGHT_REBUILD_PLOTS;
-    return rewrite(saved, updated, track.presence - saved.metadata->data() + 2 * slot);
+    return rewrite(saved, updated, pending, slot);
 }
 
 ReportSignalStoreMetadata ReportSignalStoreNightCodec::reject_revision(
@@ -745,7 +754,7 @@ ReportSignalStoreMetadata ReportSignalStoreNightCodec::reject_revision(
 
 ReportSignalStoreMetadata ReportSignalStoreNightCodec::rewrite(
     const ReportSignalStoreMetadata &saved,
-    ReportSignalStoreNightView &updated, size_t mark_offset) {
+    ReportSignalStoreNightView &updated, const RewriteTrack *marks, size_t slot) {
     const auto &view = saved.view;
     const size_t records_size = saved.metadata->size() -
         (view.session_records - saved.metadata->data()) -
@@ -760,8 +769,13 @@ ReportSignalStoreMetadata ReportSignalStoreNightCodec::rewrite(
     memset(bytes, 0, HeaderBytes);
     encode_header(bytes, total_bytes, updated.night);
     memcpy(bytes + HeaderBytes, view.session_records, records_size);
-    if (mark_offset) {
-        auto *entry = bytes + mark_offset;
+
+    for (auto *mark = marks; mark; mark = mark->next) {
+        ReportSignalStoreTrack track;
+        if (!view.track(mark->metadata_index, track) || !track.presence ||
+            !track.block_present(slot)) return {};
+
+        auto *entry = bytes + (track.presence - view.presence_base) + 2 * slot;
         put_le16(entry, get_le16(entry) | ReportSamplePresence::Rewriting);
     }
 

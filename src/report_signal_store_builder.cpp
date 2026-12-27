@@ -91,6 +91,17 @@ struct TrackWork {
 
     bool direct_edf() const { return publication && publication->direct_edf; }
 
+    bool ready_to_flush(size_t slot, bool include_partial, bool final_flush) const {
+        // A direct EDF quarter can span records, files and sessions.
+        const bool allow_tail = include_partial && (final_flush || !direct_edf());
+        return blocks[slot] && (allow_tail || static_cast<int>(slot) < newest_slot);
+    }
+
+    const NightCatalogTimeRange *changes(size_t slot, bool append_only) const {
+        // A second flush also merges output from this build.
+        return append_only && static_cast<int>(slot) > flushed_through ? &changed_samples : nullptr;
+    }
+
     // An entirely missing quarter yields no valid runs for the store to
     // check. Remember the published quarters covered by the resumed plan.
     void expect_replay(const ReportReadPlan &execution) {
@@ -247,6 +258,27 @@ struct ReportSignalStoreBuilder::Runtime {
     int64_t count_from_ms = 0;
     bool append_only = false;
     int64_t append_from_ms = 0;
+
+    void group_rewrites(size_t first, size_t slot, bool include_partial, bool final_flush) {
+        // Only blocks already waiting for this flush can share its marker.
+        // Later arrivals start their own group. The store borrows the links
+        // until this write completes, before the next flush can start.
+        auto &head = tracks[first].publication->rewrite;
+        head.next = nullptr;
+        for (size_t i = first + 1; i < track_count; ++i) {
+            auto &work = tracks[i];
+            if (!work.publication || !work.publication->published.block_present(slot) ||
+                work.track.first_block_start_ms != tracks[first].track.first_block_start_ms ||
+                !work.ready_to_flush(slot, include_partial, final_flush)) continue;
+
+            const auto *changed = work.changes(slot, append_only);
+            if (!work.track.block_write_window(slot, changed).valid()) continue;
+
+            auto &member = work.publication->rewrite;
+            member.next = head.next;
+            head.next = &member;
+        }
+    }
 
     void release_track_blocks(TrackWork &track) {
         track.spare_block.reset();
@@ -741,7 +773,7 @@ bool ReportSignalStoreBuilder::begin_build(
             auto &state = *work.publication;
             state.published = work.track;
             state.recovery = &runtime_->recovery;
-            state.metadata_index = i;
+            state.rewrite.metadata_index = i;
             state.direct_edf = execution_plan && execution_plan->direct_25hz(work.track.signal);
             memcpy(state.index.bytes, work.track.presence, sizeof(state.index.bytes));
             work.track.presence = state.index.bytes;
@@ -1263,15 +1295,8 @@ bool ReportSignalStoreBuilder::flush_blocks(bool include_partial,
 
     for (size_t i = 0; i < runtime_->track_count; ++i) {
         TrackWork &work = runtime_->tracks[i];
-        // The current EDF quarter can span records, files and sessions.
-        // Keep it until its successor arrives or the plan is exhausted.
-        const bool allow_tail = include_partial && (final_flush || !work.direct_edf());
         for (size_t slot = 0; slot < runtime_->block_slot_count; ++slot) {
-            if (!work.blocks[slot] ||
-                (!allow_tail &&
-                 static_cast<int>(slot) >= work.newest_slot)) {
-                continue;
-            }
+            if (!work.ready_to_flush(slot, include_partial, final_flush)) continue;
 
             const bool existing_block =
                 (work.written_blocks[slot / 8] & (1u << (slot % 8))) != 0;
@@ -1300,9 +1325,7 @@ bool ReportSignalStoreBuilder::flush_blocks(bool include_partial,
                 for (; block_count < batch_limit; ++block_count) {
                     const size_t candidate = slot + block_count;
                     if (candidate >= runtime_->block_slot_count ||
-                        (!allow_tail &&
-                         static_cast<int>(candidate) >= work.newest_slot) ||
-                        !work.blocks[candidate] ||
+                        !work.ready_to_flush(candidate, include_partial, final_flush) ||
                         (work.written_blocks[candidate / 8] &
                          (1u << (candidate % 8)))) {
                         break;
@@ -1319,14 +1342,15 @@ bool ReportSignalStoreBuilder::flush_blocks(bool include_partial,
 
             OperationAdmission admitted = OperationAdmission::Rejected;
             if (existing_block) {
-                // A second flush merges the output of this build, not just
-                // the previous publication. Preserve the full merge there.
-                const bool first_flush = static_cast<int>(slot) > work.flushed_through;
+                if (work.publication && work.publication->published.block_present(slot)) {
+                    runtime_->group_rewrites(i, slot, include_partial, final_flush);
+                }
+
                 admitted = store_->start_block(
                     work.track, slot, work.blocks[slot], true,
                     work.file_exists, runtime_->request.ticket.generation,
                     lane, include_partial, work.publication.get(),
-                    runtime_->append_only && first_flush ? &work.changed_samples : nullptr);
+                    work.changes(slot, runtime_->append_only));
             } else {
                 admitted = store_->start_blocks(
                     work.track, slot, work.blocks + slot, block_count,

@@ -318,6 +318,17 @@ bool ReportSignalStoreTrack::rewriting(size_t slot) const {
         (LittleEndian::get_le16(presence + slot * 2) & ReportSamplePresence::Rewriting);
 }
 
+NightCatalogTimeRange ReportSignalStoreTrack::block_write_window(
+    size_t slot, const NightCatalogTimeRange *changed_samples) const {
+    const NightCatalogTimeRange full{0, REPORT_SIGNAL_STORE_BLOCK_MS};
+    if (!changed_samples || !fixed_header) return full;
+
+    const int64_t start = first_block_start_ms +
+        static_cast<int64_t>(slot) * REPORT_SIGNAL_STORE_BLOCK_MS;
+    return night_catalog_intersection(full,
+        {changed_samples->start_ms - start, changed_samples->end_ms - start});
+}
+
 static bool signal_path(const ReportSignalStoreTrack &track, const char *plane,
                         const char *suffix, char *out, size_t out_size) {
     char generation_path[AC_STORAGE_PATH_MAX] = {};

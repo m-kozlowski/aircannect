@@ -42,7 +42,7 @@ struct ReportTrackPublication {
 
     // Shared by the indexed tracks of this append. The builder owns it.
     ReportSignalStoreMetadata *recovery = nullptr;
-    size_t metadata_index = 0;
+    ReportSignalStoreNightCodec::RewriteTrack rewrite;
 
     uint16_t allocate_page(size_t slot) const;
 };

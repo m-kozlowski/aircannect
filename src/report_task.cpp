@@ -1033,6 +1033,13 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
 #pragma GCC diagnostic pop
     }
 
+    void set_published_state(std::shared_ptr<const ReportPublishedState> next) {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+        std::atomic_store_explicit(&published, std::move(next), std::memory_order_release);
+#pragma GCC diagnostic pop
+    }
+
     void clear_period_cache() {
         for (auto &entry : period_cache) entry.reset();
         publish_latest_success({});
@@ -1372,7 +1379,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         return true;
     }
 
-    bool publish_state() {
+    bool publish_state() try {
         presentation_pending = true;
         const auto previous = published_state();
         const auto visible = indexed_dates(true);
@@ -1387,13 +1394,8 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
                 catalog_store.layout_issues(), oximetry_archive.devices(), indexed_dates(false),
                 {resident_months[0], resident_months[1]},
                 {absent_metadata[0], absent_metadata[1]}, catalog_load_pending});
-        if (!next) return false;
+        set_published_state(std::move(next));
 
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-        std::atomic_store_explicit(
-            &published, std::move(next), std::memory_order_release);
-#pragma GCC diagnostic pop
         // A request waiting for the directory or a month has no engine ticket.
         if (catalog && (!previous || !previous->catalog ||
                         (resident_months[0] && resident_months[0] != previous->months[0]))) {
@@ -1402,6 +1404,11 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         }
         presentation_pending = catalog && !json;
         return !presentation_pending;
+    } catch (const std::bad_alloc &) {
+        // The previous snapshot may refer to a quarter about to change.
+        // Leave presentation_pending set for the next worker pass.
+        set_published_state({});
+        return false;
     }
 
     void accept_store_catalog(
@@ -1432,10 +1439,14 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         if (next) {
             accept_store_catalog(std::move(next));
         } else {
-            // The file is already committed. Do not reuse the stale RAM copy
-            // on discovery; readers keep their previous published owner.
+            // Force discovery from the committed file. Readers can keep
+            // the old snapshot only if its plots are not being overwritten.
             store_catalog.reset();
             engine.publish_store_catalog({});
+            if (metadata.view.night.flags & REPORT_SIGNAL_STORE_NIGHT_REBUILD_PLOTS) {
+                publish_state();
+            }
+
             store_catalog_load_pending = catalog != nullptr;
             store_catalog_load_generation = catalog_generation;
             store_catalog_load_retry_at_ms = 0;
@@ -3648,12 +3659,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
             SummaryObservation discarded;
             while (pending_summary.pop(discarded)) ++summary_archive_drops;
 
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-            std::atomic_store_explicit(&published,
-                std::shared_ptr<const ReportPublishedState>{},
-                std::memory_order_release);
-#pragma GCC diagnostic pop
+            set_published_state({});
 
             engine.clear();
             edf_window.forget_media();
@@ -4730,6 +4736,7 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
 
             bool progress = false;
             const bool needs_full = runtime.poll_engine(now_ms, record_budget, progress) ||
+                                    runtime.engine.publication_pending() ||
                                     !runtime.engine.building_signals();
             if (needs_full) {
                 runtime.continuation = Runtime::Continuation::None;

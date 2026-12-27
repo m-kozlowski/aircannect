@@ -103,6 +103,7 @@ public:
     ReportExecutorStatus execution_progress() const { return executor_.status(); }
     const ReportEngineCompletion &last_completion() const { return last_completion_; }
     ReportEngineStatus status() const;
+    bool publication_pending() const { return published_.metadata != nullptr; }
     ReportSignalStoreCatalogInput take_published();
 
     // Owner recovery must still match the index contract captured at admission.
@@ -154,6 +155,7 @@ private:
     bool publish_metadata(ReportSignalStoreMetadata metadata);
     bool retain_incomplete_report();
     bool retry_active(uint32_t now_ms, uint32_t delay_ms);
+    bool can_interrupt() const;
     void cancel_active_work();
     void complete_active(OperationOutcome outcome,
                          ReportPlanStatus plan_status,
@@ -206,6 +208,7 @@ private:
     ReportSignalStoreCatalogInput published_;
     uint32_t active_store_generation_ = 0;
     ActivePhase phase_ = ActivePhase::Idle;
+    bool cancel_after_marker_ = false;
     bool clear_after_fallback_cancel_ = false;
 };
 

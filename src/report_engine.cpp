@@ -234,7 +234,7 @@ ReportRequestEnqueueResult ReportEngine::request(
         if (!night || night->source_revision != artifact.source_revision) return {};
     }
 
-    if (phase_ != ActivePhase::Idle &&
+    if (phase_ != ActivePhase::Idle && !cancel_after_marker_ &&
         active_request_.artifact.sleep_day == artifact.sleep_day) {
         const bool same_source = active_request_.artifact == artifact;
         const bool rebuild_upgrade = same_source && force_rebuild &&
@@ -270,8 +270,7 @@ ReportRequestEnqueueResult ReportEngine::request(
     const bool accepted =
         queued.status != ReportRequestEnqueueStatus::Full &&
         queued.status != ReportRequestEnqueueStatus::Invalid;
-    const bool can_preempt = accepted && phase_ != ActivePhase::Idle &&
-        !store_.committing_metadata() &&
+    const bool can_preempt = accepted && can_interrupt() &&
         report_request_priority_higher(priority, active_request_.priority) &&
         source_current(active_request_.artifact);
     if (!can_preempt) return queued;
@@ -290,10 +289,16 @@ ReportRequestEnqueueResult ReportEngine::request(
     return queued;
 }
 
+bool ReportEngine::can_interrupt() const {
+    // A final commit completes the request. An intermediate marker can
+    // still be followed by cancellation before any plot data is written.
+    return phase_ != ActivePhase::Idle && !cancel_after_marker_ &&
+        (phase_ != ActivePhase::Publishing || !store_.committing_metadata());
+}
+
 size_t ReportEngine::cancel_background() {
     size_t cancelled = queue_.cancel_background();
-    if (phase_ != ActivePhase::Idle && !store_.committing_metadata() &&
-        active_request_.priority != ReportRequestPriority::Foreground) {
+    if (can_interrupt() && active_request_.priority != ReportRequestPriority::Foreground) {
         cancel_active_work();
         ++cancelled;
     }
@@ -393,10 +398,15 @@ bool ReportEngine::poll(uint32_t now_ms, size_t record_budget) {
             break;
 
         case ActivePhase::Executing:
-            worked = executor_.poll(record_budget) || worked;
-            if (executor_.status().terminal()) {
-                worked = finish_execution(now_ms) || worked;
+            if (cancel_after_marker_) {
+                worked = store_.poll() || worked;
+            } else {
+                worked = executor_.poll(record_budget) || worked;
+                if (executor_.status().terminal()) {
+                    worked = finish_execution(now_ms) || worked;
+                }
             }
+
             // A cancelled or failed append must leave the same recovery
             // information in the catalog that a restart would load from SD.
             if (const auto *marked = builder_.recovery_metadata();
@@ -404,6 +414,8 @@ bool ReportEngine::poll(uint32_t now_ms, size_t record_budget) {
                 retained_metadata_ = *marked;
                 published_ = *marked;
             }
+
+            if (cancel_after_marker_ && !store_.committing_metadata()) cancel_active_work();
             break;
 
         case ActivePhase::Publishing:
@@ -1500,6 +1512,11 @@ void ReportEngine::cancel_active_work() {
                             ReportExecutorError::None);
             break;
         case ActivePhase::Executing:
+            if (store_.committing_metadata()) {
+                cancel_after_marker_ = true;
+                break;
+            }
+
             executor_.cancel();
             // EDF reads may be complete while the builder is still writing.
             complete_active(OperationOutcome::cancelled(),
@@ -1564,6 +1581,7 @@ void ReportEngine::reset_active() {
     fallback_acquisition_.reset();
     active_plan_.reset();
     active_request_ = {};
+    cancel_after_marker_ = false;
     active_store_generation_ = 0;
     previous_metadata_ = {};
     retained_metadata_ = {};

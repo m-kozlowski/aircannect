@@ -145,6 +145,8 @@ struct ReportSignalStoreTrack {
     bool same_format(const ReportSignalStoreTrack &other) const;
     uint16_t presence_page(size_t slot) const;
     bool rewriting(size_t slot) const;
+    NightCatalogTimeRange block_write_window(
+        size_t slot, const NightCatalogTimeRange *changed_samples) const;
 
     bool block_present(size_t slot) const {
         return slot < block_slot_count && (present_blocks[slot / 8] & (1u << (slot % 8))) != 0;
@@ -356,6 +358,12 @@ private:
 
 class ReportSignalStoreNightCodec {
 public:
+    // One node per indexed track, linked by the builder for a single quarter.
+    struct RewriteTrack {
+        size_t metadata_index = 0;
+        const RewriteTrack *next = nullptr;
+    };
+
     static ReportSignalStoreMetadata repair_date(
         const ReportSignalStoreMetadata &saved, SleepDayId day,
         SourceRevision revision, uint32_t generation);
@@ -382,7 +390,7 @@ public:
 
     // Copy accepted metadata, preserving its report identity and record bytes.
     static ReportSignalStoreMetadata mark_rewrite(
-        const ReportSignalStoreMetadata &saved, size_t track_index, size_t slot);
+        const ReportSignalStoreMetadata &saved, const RewriteTrack &tracks, size_t slot);
     static ReportSignalStoreMetadata reject_revision(
         const ReportSignalStoreMetadata &saved,
         SourceRevision revision);
@@ -395,7 +403,8 @@ private:
                               const ReportSignalStoreNight &night);
     static ReportSignalStoreMetadata rewrite(
         const ReportSignalStoreMetadata &saved,
-        ReportSignalStoreNightView &updated, size_t mark_offset = 0);
+        ReportSignalStoreNightView &updated,
+        const RewriteTrack *marks = nullptr, size_t slot = 0);
 };
 
 struct ReportSignalStoreEventFileData {

@@ -128,13 +128,7 @@ OperationAdmission ReportSignalStoreService::start_block(
         raw_ = reinterpret_cast<int16_t *>(block->data());
     }
     if (existing_block) {
-        if (changed_samples && track.fixed_header) {
-            const int64_t start = track.first_block_start_ms +
-                static_cast<int64_t>(slot) * REPORT_SIGNAL_STORE_BLOCK_MS;
-            write_window_ = night_catalog_intersection(
-                {0, REPORT_SIGNAL_STORE_BLOCK_MS},
-                {changed_samples->start_ms - start, changed_samples->end_ms - start});
-        }
+        write_window_ = track.block_write_window(slot, changed_samples);
         phase_ = Phase::SubmitRead;
     }
     return OperationAdmission::Accepted;
@@ -473,12 +467,12 @@ void ReportSignalStoreService::prepare_planes() {
         return;
     }
 
-    // Existing slots are written individually. The old coverage is checked
-    // and new presence pages staged before any published plane is touched.
+    // The first writer protects the group. Each track still checks its own
+    // coverage and stages its own presence page before updating its planes.
     if (publication_ && publication_->published.block_present(slot_)) {
         const auto &saved = *publication_->recovery;
         auto marked = ReportSignalStoreNightCodec::mark_rewrite(
-            saved, publication_->metadata_index, slot_);
+            saved, publication_->rewrite, slot_);
 
         if (!marked.metadata) {
             fail("report_plot_marker_allocation_failed");
