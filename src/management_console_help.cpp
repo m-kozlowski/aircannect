@@ -164,6 +164,7 @@ void ManagementConsole::print_help(Print &out, const String &topic_arg) {
         out.println("  sync aerivue run YYYYMMDD sync one DATALOG day");
         out.println("  sync breathingroom [status] show Breathing Room sync status");
         out.println("  sync breathingroom check  check the saved access token");
+        out.println("  sync breathingroom run [YYYYMMDD] upload CPAP data");
         return;
     }
 

@@ -78,11 +78,13 @@ public:
 
 protected:
     using Settings = CloudExportConfig ExportEndpointConfig::*;
-    CloudSyncEngine(const char *tag, const char *root, Settings settings)
-        : tag_(tag), root_(root), settings_(settings) {}
+    CloudSyncEngine(const char *tag, const char *root, Settings settings,
+                    StorageExportPlannerScope scope)
+        : tag_(tag), root_(root), settings_(settings), scope_(scope) {}
     ~CloudSyncEngine() = default;
 
     virtual CloudImportClient &client() = 0;
+    virtual bool select_files(bool /*recovered*/) { return true; }
     virtual bool take_request() { return true; }
     virtual ExportStep transfer() = 0;
 
@@ -130,6 +132,7 @@ protected:
     const char *tag_;
     const char *root_;
     Settings settings_;
+    StorageExportPlannerScope scope_;
     std::atomic<uint32_t> requested_generation_{1};
     std::atomic<bool> blocked_{true};
     std::atomic<bool> cancel_automatic_{false};

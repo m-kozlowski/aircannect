@@ -23,6 +23,7 @@ struct CloudBatch {
         char hash[33]{};
         bool included = false;  // Selected for this upload or receipt pass only.
 
+        bool primary = false;  // EDF used for session precheck.
         Outcome outcome = Outcome::Pending;
         ExportText reason;
     };
@@ -42,10 +43,14 @@ struct CloudBatch {
 };
 
 struct CloudImport {
-    enum class Phase { Planned, Receiving, Processing, Done, Failed };
+    enum class Phase { Planned, Receiving, Processing, Verifying, Done, Failed };
     enum class Decode { Valid, Damaged, OutOfMemory };
 
+    // Aerivue assigns one ID to the import. Breathing Room assigns an
+    // ID to each newly accepted CPAP session, none to skipped sessions.
     ExportUuid id;
+    std::vector<ExportUuid, LargeAllocator<ExportUuid>> sessions;
+    bool deferred = false;
     CloudBatch batch;
     Phase phase = Phase::Planned;
     ExportText firmware;
@@ -55,7 +60,7 @@ struct CloudImport {
 
     ExportText rejection_key(const CloudBatch::File *file = nullptr) const;
     std::shared_ptr<const LargeByteBuffer> encode(const char *account) const;
-    Decode decode(const char *account, const LargeByteBuffer &bytes);
+    Decode decode(const char *account, const LargeByteBuffer &bytes, bool per_session = false);
 };
 
 }  // namespace aircannect

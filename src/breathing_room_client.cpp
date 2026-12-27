@@ -115,13 +115,17 @@ bool BreathingRoomClient::upload(const char *token, const ExportUploadFiles &fil
                                  const BackgroundOperationControl &operation) {
     out = {};
     ExportJsonReply reply;
+    // The response contains a date, time and UUID for every new session.
+    // Only the bytes received are allocated, including for large nights.
+    reply.response.body_limit += 160 * files.count;
     ExportUploadResult sent;
     if (!http_.upload_files("/api/imports/upload", token, files, sent, reply.response, operation) ||
         !reply.parse(http_, 201, "invalid_upload_reply")) return false;
 
     const auto &doc = reply.document;
     const auto sessions = doc["sessions"].as<JsonArrayConst>();
-    if (!sessions || !doc["created"].is<uint32_t>() || !doc["skipped"].is<uint32_t>() ||
+    if (!sessions || sessions.size() > files.count ||
+        !doc["created"].is<uint32_t>() || !doc["skipped"].is<uint32_t>() ||
         !doc["deferred"].is<uint32_t>() || doc["created"] != sessions.size())
         return error("invalid_upload_reply");
 

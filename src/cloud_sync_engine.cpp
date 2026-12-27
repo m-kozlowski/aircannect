@@ -467,10 +467,11 @@ ExportStep CloudSyncEngine::decode() {
     prepared_.reset();
     cursor_ = 0;
 
-    const auto decoded = journal_.decode(storage_basename_from_path(account_dir_), *reading_);
+    const auto decoded = journal_.decode(storage_basename_from_path(account_dir_), *reading_,
+                                         scope_ == StorageExportPlannerScope::BreathingRoom);
     reading_.reset();
     if (decoded == CloudImport::Decode::OutOfMemory) return fail("journal_decode_alloc");
-    if (decoded == CloudImport::Decode::Damaged) return next(Work::Quarantine);
+    if (decoded == CloudImport::Decode::Damaged || !select_files(true)) return next(Work::Quarantine);
 
     saved_ = true;
     if (sync_ && sync_->reason == ExportReason::PostTherapy) {
@@ -486,9 +487,17 @@ ExportStep CloudSyncEngine::decode() {
         }
     }
 
-    Log::logf(CAT_EXPORT, LOG_INFO, "[%s] resume id=%s day=%s phase=%s\n", tag_,
-              journal_.id.text, journal_.batch.day, journal_.phase_name());
-    if (journal_.terminal() || !*journal_.id.text) return next(Work::Catalog);
+    if (scope_ == StorageExportPlannerScope::BreathingRoom) {
+        Log::logf(CAT_EXPORT, LOG_INFO, "[%s] resume day=%s phase=%s sessions=%u\n", tag_,
+                  journal_.batch.day, journal_.phase_name(), unsigned(journal_.sessions.size()));
+    } else {
+        Log::logf(CAT_EXPORT, LOG_INFO, "[%s] resume id=%s day=%s phase=%s\n", tag_,
+                  journal_.id.text, journal_.batch.day, journal_.phase_name());
+    }
+
+    if (journal_.terminal() || (!*journal_.id.text && journal_.sessions.empty())) {
+        return next(Work::Catalog);
+    }
     return next(Work::Status);
 }
 
@@ -548,7 +557,7 @@ ExportStep CloudSyncEngine::persist() {
                   "[%s] damaged journal preserved, using receipts, files may be imported again\n", tag_);
     } else {
         Log::logf(CAT_EXPORT, LOG_INFO, "[%s] closed id=%s day=%s phase=%s\n", tag_,
-                  journal_.id.text, journal_.batch.day, journal_.phase_name());
+                  *journal_.id.text ? journal_.id.text : "-", journal_.batch.day, journal_.phase_name());
     }
 
     saved_ = false;
@@ -609,7 +618,7 @@ ExportStep CloudSyncEngine::load_plan() {
     if (result == Load::Error) return fail(error_);
 
     StorageExportPlannerConfig config;
-    config.scope = StorageExportPlannerScope::Aerivue;
+    config.scope = scope_;
     config.state_dir = state_dir_;
     config.now_epoch = storage_export_current_epoch_seconds_or_zero();
     config.only_datalog_day = *sync_->day ? sync_->day : nullptr;
@@ -639,9 +648,14 @@ ExportStep CloudSyncEngine::plan() {
         case Result::Error: return fail(error_);
         case Result::Item:
             if (item.kind == StorageExportPlannerItemKind::DatalogDayComplete) break;
-            if (item.local_state_complete && !item.force_export) return ExportStep::Working;
+            // Breathing Room groups nearby sessions within one request.
+            // A new file needs the rest of that day, even confirmed files.
+            if (item.local_state_complete && !item.force_export &&
+                scope_ != StorageExportPlannerScope::BreathingRoom) return ExportStep::Working;
             if (batch.files.empty() && !batch.select(item.datalog_day)) return fail("invalid_import_day");
             if (!batch.add(item.path)) return fail("invalid_import_path");
+            batch.files.back().size = item.info.size;
+            batch.files.back().included = !item.local_state_complete;
             return ExportStep::Working;
         case Result::Done:
             if (batch.files.empty()) return finish_sync();
@@ -650,6 +664,8 @@ ExportStep CloudSyncEngine::plan() {
 
     // The day is already loaded. Refresh common receipts only when another
     // batch actually needs them.
+    if (!select_files(false)) return fail("invalid_import_selection");
+    if (batch.files.empty()) return next(Work::Select);
     return prepare_batch();
 }
 
@@ -832,6 +848,7 @@ ExportStep CloudSyncEngine::inspect() {
                       "[%s] local version changed id=%s day=%s, replanning\n", tag_,
                       journal_.id.text, batch.day);
             journal_.id = {};
+            journal_.deferred = false;
             journal_.phase = Phase::Planned;
             journal_.firmware = aircannect_version();
             preparing_ = true;
@@ -839,10 +856,16 @@ ExportStep CloudSyncEngine::inspect() {
             return next(Work::Inspect);
         }
 
-        if (!preparing_) return next(*journal_.id.text ? Work::Upload : Work::Create);
+        if (!preparing_) {
+            if (scope_ == StorageExportPlannerScope::BreathingRoom && !batch.oximetry()) {
+                return next(Work::VerifyMissing);
+            }
+            return next(*journal_.id.text ? Work::Upload : Work::Create);
+        }
 
         files.erase(std::remove_if(files.begin(), files.end(),
                                    [](const File &f) { return !f.included; }), files.end());
+        if ((!sync_ || saved_) && !select_files(false)) return fail("invalid_import_selection");
         if (!changed_ || files.empty()) return next(saved_ ? Work::Remove : Work::Select);
 
         const auto key = journal_.rejection_key();
@@ -891,7 +914,8 @@ ExportStep CloudSyncEngine::inspect() {
     // A changed CSV needs a fresh projection from its new header.
     if (file.offset && file.size && !same) return ExportStep::Working;
     const bool daily = &snapshot == inventory_.datalog_day().get();
-    if (daily && entry.local_state_complete) return ExportStep::Working;
+    if (daily && entry.local_state_complete &&
+        (batch.oximetry() || scope_ != StorageExportPlannerScope::BreathingRoom)) return ExportStep::Working;
 
     file.size = entry.info.size;
     file.modified = entry.info.mtime;

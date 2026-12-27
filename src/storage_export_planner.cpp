@@ -521,7 +521,7 @@ StorageExportPlannerResult StorageExportPlanner::next_import(
                 case DatalogDaySelection::Done:
                     // A selected day exhausts the metadata cursor. With no
                     // pending day, offer the common files once on their own.
-                    if (config_.scope == StorageExportPlannerScope::Aerivue) {
+                    if (config_.scope != StorageExportPlannerScope::SleepHq) {
                         return next_import_root_file(out, error_out, error_out_size);
                     }
                     return StorageExportPlannerResult::Done;

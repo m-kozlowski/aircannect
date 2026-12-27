@@ -49,6 +49,7 @@ struct ExportUploadResult {
 struct ExportHttpResponse {
     int status = 0;
     LargeTextBuffer body;
+    size_t body_limit = 16 * 1024;
 };
 
 // One HTTPS connection per service. The protocol owner decides whether

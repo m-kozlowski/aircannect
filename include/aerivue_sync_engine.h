@@ -8,7 +8,8 @@ namespace aircannect {
 class AerivueSyncEngine final : public CloudSyncEngine {
 public:
     AerivueSyncEngine()
-        : CloudSyncEngine("AERIVUE", "/aircannect/sync/aerivue", &ExportEndpointConfig::aerivue) {}
+        : CloudSyncEngine("AERIVUE", "/aircannect/sync/aerivue", &ExportEndpointConfig::aerivue,
+                          StorageExportPlannerScope::Aerivue) {}
 
 private:
     CloudImportClient &client() override { return client_; }

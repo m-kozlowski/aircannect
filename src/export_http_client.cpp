@@ -29,7 +29,6 @@ static constexpr size_t READ_CHUNK = 384;
 static constexpr size_t WRITE_CHUNK = 4096;
 static constexpr size_t UPLOAD_CHUNK = WRITE_CHUNK;
 static constexpr uint32_t UPLOAD_PROGRESS_INTERVAL_MS = 60000;
-static constexpr size_t RESPONSE_LIMIT = 16 * 1024;
 static constexpr size_t RESPONSE_BODY_INITIAL_RESERVE = 512;
 
 // The cloud exporters currently chain to GTS Root R4. Fail closed if that changes.
@@ -390,7 +389,7 @@ bool ExportHttpClient::write_bytes(
 
 bool ExportHttpClient::append_body(ExportHttpResponse &out,
                                    const char *data, size_t len) {
-    if (out.body.length() + len > RESPONSE_LIMIT) {
+    if (out.body.length() + len > out.body_limit) {
         set_error("response_too_large");
         return false;
     }
@@ -489,7 +488,7 @@ bool ExportHttpClient::read_response(
     const bool successful_status = out.status >= 200 && out.status < 300;
     const bool buffer_body = body_callback == nullptr;
     const bool body_too_large =
-        static_cast<uint64_t>(content_length) > RESPONSE_LIMIT;
+        static_cast<uint64_t>(content_length) > out.body_limit;
 
     if (buffer_body &&
         (body_too_large ||

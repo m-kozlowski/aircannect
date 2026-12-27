@@ -12,6 +12,7 @@ enum class StorageExportPlannerScope : uint8_t {
     FullCard,
     SleepHq,
     Aerivue,
+    BreathingRoom,
 };
 
 enum class StorageExportPlannerResult : uint8_t {

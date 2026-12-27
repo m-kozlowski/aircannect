@@ -14,7 +14,7 @@ namespace aircannect {
 namespace {
 
 using Outcome = CloudBatch::Outcome;
-constexpr const char *Phases[] = {"planned", "receiving", "processing", "done", "failed"};
+constexpr const char *Phases[] = {"planned", "receiving", "processing", "verifying", "done", "failed"};
 constexpr const char *Outcomes[] = {
     "pending", "stored", "confirmed", "rejected", "deferred", "import_failed"
 };
@@ -123,6 +123,11 @@ std::shared_ptr<const LargeByteBuffer> CloudImport::encode(const char *account) 
     doc["v"] = 1;
     doc["account"] = account;
     doc["id"] = id.text;
+    if (!sessions.empty()) {
+        auto ids = doc["sessions"].to<JsonArray>();
+        for (const auto &session : sessions) ids.add(session.text);
+    }
+    if (deferred) doc["deferred"] = true;
     doc["phase"] = phase_name();
     doc["firmware"] = firmware.c_str();
     doc["kind"] = batch.oximetry() ? "oximetry" : "cpap";
@@ -158,7 +163,8 @@ std::shared_ptr<const LargeByteBuffer> CloudImport::encode(const char *account) 
     return LargeByteBuffer::freeze(std::move(bytes));
 }
 
-CloudImport::Decode CloudImport::decode(const char *account, const LargeByteBuffer &bytes) try {
+CloudImport::Decode CloudImport::decode(const char *account, const LargeByteBuffer &bytes,
+                                         bool per_session) try {
     if (bytes.size() <= 9 || bytes.data()[8] != '\n') return Decode::Damaged;
     const auto *json = bytes.data() + 9;
     const size_t size = bytes.size() - 9;
@@ -176,9 +182,24 @@ CloudImport::Decode CloudImport::decode(const char *account, const LargeByteBuff
         doc["kind"] != (batch.oximetry() ? "oximetry" : "cpap")) return Decode::Damaged;
 
     const auto uuid = doc["id"].as<JsonString>();
-    if (!uuid || (uuid.size() && !id.assign(uuid.c_str(), uuid.size())) ||
-        (phase == Phase::Planned && uuid.size()) || (!uuid.size() && !terminal() &&
-        phase != Phase::Planned)) return Decode::Damaged;
+    if (!uuid || (uuid.size() && !id.assign(uuid.c_str(), uuid.size()))) return Decode::Damaged;
+
+    if (per_session) {
+        if (uuid.size() || phase == Phase::Receiving) return Decode::Damaged;
+        const auto ids = doc["sessions"].as<JsonArrayConst>();
+        if (ids.size() > 1000 || (phase == Phase::Processing) != (ids.size() > 0) ||
+            (batch.oximetry() && (ids.size() || phase == Phase::Verifying))) return Decode::Damaged;
+
+        deferred = doc["deferred"] | false;
+        sessions.reserve(ids.size());
+        for (const auto item : ids) {
+            const auto part = item.as<JsonString>();
+            if (!sessions.emplace_back().assign(part.c_str(), part.size())) return Decode::Damaged;
+        }
+    } else if (phase == Phase::Verifying || (phase == Phase::Planned && uuid.size()) ||
+               (!uuid.size() && !terminal() && phase != Phase::Planned)) {
+        return Decode::Damaged;
+    }
 
     firmware = doc["firmware"] | "";
     if (firmware.empty() || firmware.size() + 17 >= StorageDayReceipt::SubmissionKeySize ||
@@ -209,7 +230,7 @@ CloudImport::Decode CloudImport::decode(const char *account, const LargeByteBuff
 
         if ((terminal() && (file.outcome == Outcome::Pending || file.outcome == Outcome::Stored)) ||
             (!terminal() && (file.outcome == Outcome::Deferred || file.outcome == Outcome::Confirmed)) ||
-            (phase == Phase::Processing && file.outcome == Outcome::Pending) ||
+            ((phase == Phase::Processing || phase == Phase::Verifying) && file.outcome == Outcome::Pending) ||
             (phase == Phase::Planned && file.outcome == Outcome::Stored) ||
             (phase == Phase::Failed && file.outcome == Outcome::Confirmed)) return Decode::Damaged;
     }
