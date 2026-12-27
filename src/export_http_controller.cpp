@@ -167,6 +167,7 @@ void ExportHttpController::register_routes(HttpRouteRegistry &server) {
     register_sync("/api/nfs/sync", ExportEndpoint::Nfs, ExportOperation::Reconcile);
     register_sync("/api/sleephq/sync", ExportEndpoint::SleepHq, ExportOperation::Check);
     register_sync("/api/aerivue/sync", ExportEndpoint::Aerivue, ExportOperation::Check);
+    register_sync("/api/breathingroom/sync", ExportEndpoint::BreathingRoom, ExportOperation::Check);
 }
 
 bool ExportHttpController::build_status_snapshot(LargeTextBuffer &json) {
@@ -234,7 +235,7 @@ void ExportHttpController::send_status(AsyncWebServerRequest *request, ExportEnd
     json = "{";
     if (endpoint == ExportEndpoint::SleepHq) {
         append_sleephq_sync_json(json, coordinator_->sleephq_snapshot());
-    } else if (endpoint == ExportEndpoint::Aerivue) {
+    } else if (account) {
         append_cloud_json(json, coordinator_->cloud_status(endpoint));
     } else {
         append_file_sync_json(json, coordinator_->file_status(endpoint));

@@ -484,7 +484,7 @@ static constexpr AppConfigFieldDescriptor CONFIG_FIELDS[] = {
      AC_CFG_OFFSET(breathingroom_enabled)},
     {"br_token", AppConfigFieldId::BreathingRoomToken, AppConfigGroup::BreathingRoom, 20,
      AppConfigFieldType::Secret, SECRET_PROVISIONABLE, AC_CONFIG_DIRTY_BREATHINGROOM_SYNC,
-     "Access token", "Personal access token from Breathing Room.",
+     "Access token", "Create a token in Breathing Room under Settings > Security > Access tokens.",
      nullptr, 0, -1, AC_CFG_OFFSET(breathingroom_token)},
     {"br_oxi", AppConfigFieldId::BreathingRoomOximetrySource, AppConfigGroup::BreathingRoom, 30,
      AppConfigFieldType::String, PROVISIONABLE, AC_CONFIG_DIRTY_BREATHINGROOM_SYNC,

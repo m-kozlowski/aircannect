@@ -208,8 +208,8 @@ to the Wi-Fi gateway and retries with backoff.
 
 | Key | Values | Default | Description |
 | --- | --- | --- | --- |
-| `br_en` | boolean | `off` | Upload nights to Breathing Room. |
-| `br_token` | Personal access token | empty | Required to enable export. |
+| `br_en` | boolean | `off` | Upload nights to Breathing Room. Requires an access token. |
+| `br_token` | Personal access token | empty | Create a token under **Settings > Security > Access tokens** in Breathing Room. |
 | `br_oxi` | Empty, `auto`, `udp`, or an oximeter source ID | `auto` | Oximetry requires Premium. Empty disables it. |
 | `br_oxi_format` | `csv`, `bin` | `csv` | CSV uses corrected time. BIN uses the oximeter's clock. |
 

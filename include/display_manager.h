@@ -84,7 +84,8 @@ private:
                          int16_t height,
                          const char *label,
                          const char *value,
-                         uint16_t value_color);
+                         uint16_t value_color,
+                         int16_t x = 0, int16_t width = 0);
     uint8_t text_size_for_width(const char *text,
                                 uint8_t preferred_size,
                                 int16_t max_width) const;

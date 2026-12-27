@@ -577,6 +577,7 @@ void DisplayManager::render_idle_dashboard(
         destination("NFS", snapshot.nfs),
         destination("SLEEPHQ", snapshot.sleephq),
         destination("AERIVUE", snapshot.aerivue),
+        destination("BREATHING ROOM", snapshot.breathingroom),
     };
 
     snprintf(rows[0].value, sizeof(rows[0].value), "%s",
@@ -693,8 +694,9 @@ void DisplayManager::draw_status_page(const char *title, uint16_t title_color,
         const int16_t x = margin + (pos % 2) * (column + 2);
         const int16_t y = header_height + (full_width - first + pos / 2) * row_height;
 
-        draw_panel(x, y + 2, column - 2, row_height - 4,
-                   row.label, row.value, row.color, 2);
+        const bool single = i + 1 == end && pos % 2 == 0;
+        draw_status_row(y, row_height, row.label, row.value, row.color,
+                        x, single ? device_->width() - 2 * margin : column - 2);
     }
 }
 
@@ -995,14 +997,16 @@ void DisplayManager::draw_status_row(int16_t y,
                                      int16_t height,
                                      const char *label,
                                      const char *value,
-                                     uint16_t value_color) {
-    const int16_t width = device_->width();
-    const int16_t margin = width / 20;
-    const uint8_t size = text_size_for_width(
-        value, 2, width - margin * 2 - 16);
+                                     uint16_t value_color,
+                                     int16_t x, int16_t width) {
+    if (!width) {
+        x = device_->width() / 20;
+        width = device_->width() - x * 2;
+    }
+
     const bool short_row = height < 36;
-    draw_panel(margin, y + 2, width - margin * 2, height - 4,
-               label, value, value_color, size,
+    draw_panel(x, y + 2, width, height - 4,
+               label, value, value_color, 2,
                8, short_row ? 3 : 5, short_row ? 13 : 18);
 }
 

@@ -23,7 +23,7 @@
     let storageUploadOperation = null;
 
     function exportCard(id, name, prefix, base) {
-      const account = id === "sleephq" || id === "aerivue";
+      const account = id !== "smb" && id !== "nfs";
       const status = id === "smb" ? "edfSync" : prefix;
       const template = document.getElementById("edfExportCard");
       const card = template.content.firstElementChild.cloneNode(true);
@@ -50,6 +50,7 @@
       nfs: exportCard("nfs", "NFS", "edfNfs", "/api/nfs/sync/"),
       sleephq: exportCard("sleephq", "SleepHQ", "edfSleepHq", "/api/sleephq/sync/"),
       aerivue: exportCard("aerivue", "Aerivue", "edfAerivue", "/api/aerivue/sync/"),
+      breathingroom: exportCard("breathingroom", "Breathing Room", "edfBreathingRoom", "/api/breathingroom/sync/"),
     };
 
     const storageErrorText = AirCANnect.http.responseError;
@@ -578,6 +579,10 @@
         !!data.pending;
     }
 
+    function syncHasNotice(data) {
+      return data.rejected_reason || data.rejected_oximetry_reason || data.oximetry_requires_premium;
+    }
+
     function syncBadgeText(data, configured) {
       if (!data || data.ok === false) return "--";
       if (data.enabled === false) return i18n.message("ui.off");
@@ -588,6 +593,7 @@
       if (state === "error") return i18n.message("storage.error");
       if (state === "disabled") return i18n.message("ui.off");
       if (data.rejected_reason || data.rejected_oximetry_reason) return i18n.message("storage.rejections");
+      if (data.oximetry_requires_premium) return i18n.message("storage.cpap_only");
       return i18n.message("status.ready");
     }
 
@@ -595,8 +601,7 @@
       const state = data && data.state ? data.state : "unknown";
       if (data?.enabled === false) return "badge";
       if (state === "error") return "badge bad";
-      if (!configured || state === "working" || state === "pending" ||
-          data.rejected_reason || data.rejected_oximetry_reason) {
+      if (!configured || state === "working" || state === "pending" || syncHasNotice(data)) {
         return "badge warn";
       }
       return "badge good";
@@ -797,15 +802,16 @@
           age, error: accountFriendlyError(data.error), retry,
         });
       }
-      if (data.rejected_reason || data.rejected_oximetry_reason) {
-        const refusals = [];
-        if (data.rejected_reason) refusals.push(i18n.message("storage.cpap_refused", {
+      if (syncHasNotice(data)) {
+        const notices = [];
+        if (data.rejected_reason) notices.push(i18n.message("storage.cpap_refused", {
           day: syncDay(data.rejected_day), reason: data.rejected_reason,
         }));
-        if (data.rejected_oximetry_reason) refusals.push(i18n.message("storage.oximetry_refused", {
+        if (data.rejected_oximetry_reason) notices.push(i18n.message("storage.oximetry_refused", {
           day: syncDay(data.rejected_oximetry_day), reason: data.rejected_oximetry_reason,
         }));
-        return i18n.join(refusals, " ");
+        if (data.oximetry_requires_premium) notices.push(i18n.message("storage.oximetry_premium"));
+        return i18n.join(notices, " ");
       }
       if (!data.started_ms && !data.last_check_epoch) return i18n.message("storage.not_checked");
       if (failed) {
@@ -849,8 +855,9 @@
       const wasBusy = target.busy;
       target.busy = syncStatusActive(data);
       target.configured = !!data?.configured && data.enabled !== false;
-      target.waitForCheck = data?.ready === false || (id === "aerivue" && data?.state === "error");
-      target.rateLimited = id === "aerivue" && data?.error === "http_429" && !!data.retry_due_ms;
+      const hasCheck = typeof data?.ready === "boolean";
+      target.waitForCheck = hasCheck && (!data.ready || data.state === "error");
+      target.rateLimited = hasCheck && data.error === "http_429" && !!data.retry_due_ms;
       if (target.busy && !wasBusy) {
         target.checking = data.checking || data.pending_reason === "startup_check" ||
           checkingShare(data) || data.last_run_verify;
@@ -874,7 +881,7 @@
       } else if (!target.busy && data.masks_error) {
         AirCANnect.ui.message(msg, i18n.message(
           "storage.mask_error", {error: i18n.error(data.masks_error)}), false, true);
-      } else if (!target.busy && (data.rejected_reason || data.rejected_oximetry_reason) && !target.checking) {
+      } else if (!target.busy && !target.checking && syncHasNotice(data)) {
         AirCANnect.ui.clearMessage(msg);
       } else if (wasBusy && !target.busy && data.state === "idle") {
         const key = target.checking ? (account ? "storage.account_checked" : "storage.file_checked") :
