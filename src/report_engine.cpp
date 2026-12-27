@@ -373,6 +373,10 @@ bool ReportEngine::poll(uint32_t now_ms, size_t record_budget) {
             }
             break;
 
+        case ActivePhase::ComparingRecordings:
+            worked = compare_recordings(now_ms) || worked;
+            break;
+
         case ActivePhase::RecoveringSessionStatistics:
             worked = recover_session_statistics(now_ms) || worked;
             break;
@@ -428,6 +432,7 @@ ReportEngineState ReportEngine::state() const {
         case ActivePhase::LoadingFallbackMetadata:
         case ActivePhase::LoadingCheckpoint:
         case ActivePhase::LoadingSessionStatistics:
+        case ActivePhase::ComparingRecordings:
         case ActivePhase::RecoveringSessionStatistics:
             return ReportEngineState::Executing;
         case ActivePhase::AcquiringFallback:
@@ -982,6 +987,15 @@ bool ReportEngine::finish_session_statistics_load(uint32_t now_ms) {
     if (previous_sessions_ && ReportSessionStatistics::resumable(
             *previous_sessions_.bytes, previous_metadata_.view.night,
             previous_checkpoint_.view.closed_before_ms)) {
+        const auto &previous = previous_metadata_.view.night;
+        const auto &current = active_plan_->night();
+        if (previous.source_flags == current.source_flags &&
+            previous.session_count == active_plan_->session_count() &&
+            NightCatalogBuilder::can_refresh_str(current)) {
+            phase_ = ActivePhase::ComparingRecordings;
+            return true;
+        }
+
         return start_execution(now_ms);
     }
 
@@ -995,6 +1009,44 @@ bool ReportEngine::finish_session_statistics_load(uint32_t now_ms) {
     }
 
     return start_execution(now_ms);
+}
+
+bool ReportEngine::compare_recordings(uint32_t now_ms) {
+    // The catalog may already have advanced several times, including across
+    // a restart. Compare against the exact sources of the published report.
+    if (!sources_requested_) {
+        const auto &saved = previous_metadata_.view.night;
+        NightCatalogRecord prior;
+        prior.sleep_day = saved.sleep_day;
+        prior.source_revision = saved.source_revision;
+        prior.source_flags = saved.source_flags;
+        const auto admitted = sources_loader_.request_load_revision(
+            prior, active_request_.ticket.generation, read_lane(active_request_.priority));
+
+        if (admitted == OperationAdmission::Busy) return false;
+        if (admitted != OperationAdmission::Accepted) return start_execution(now_ms);
+
+        sources_requested_ = true;
+        return true;
+    }
+
+    const bool worked = sources_loader_.poll();
+    if (sources_loader_.active()) return worked;
+
+    sources_requested_ = false;
+    auto prior = sources_loader_.take_snapshot();
+    sources_loader_.cancel();
+    const auto &current = active_plan_->night();
+    if (!prior || !NightCatalogBuilder::same_recordings(
+            *prior, active_plan_->catalog(), current.sleep_day)) {
+        return start_execution(now_ms);
+    }
+
+    auto metadata = ReportSignalStoreBuilder::refresh_daily_summary(
+        previous_metadata_, current, previous_checkpoint_.view);
+    if (!metadata.metadata) return start_execution(now_ms);
+
+    return publish_metadata(std::move(metadata));
 }
 
 bool ReportEngine::recover_session_statistics(uint32_t now_ms) {
@@ -1317,8 +1369,11 @@ bool ReportEngine::retain_incomplete_report() {
         return true;
     }
 
-    auto metadata = ReportSignalStoreNightCodec::reject_revision(
-        retained_metadata_, active_request_.artifact.source_revision);
+    return publish_metadata(ReportSignalStoreNightCodec::reject_revision(
+        retained_metadata_, active_request_.artifact.source_revision));
+}
+
+bool ReportEngine::publish_metadata(ReportSignalStoreMetadata metadata) {
     if (!metadata.metadata) {
         complete_active(OperationOutcome::failed(), ReportPlanStatus::AllocationFailed,
                         ReportExecutorError::None,
@@ -1406,6 +1461,7 @@ void ReportEngine::cancel_active_work() {
                             ReportExecutorError::None);
             break;
         case ActivePhase::LoadingSources:
+        case ActivePhase::ComparingRecordings:
             sources_loader_.cancel();
             complete_active(OperationOutcome::cancelled(),
                             ReportPlanStatus::Ready,

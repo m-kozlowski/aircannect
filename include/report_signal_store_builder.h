@@ -21,6 +21,11 @@ public:
     ReportSignalStoreBuilder &operator=(
         const ReportSignalStoreBuilder &) = delete;
 
+    static ReportSignalStoreMetadata refresh_daily_summary(
+        const ReportSignalStoreMetadata &saved,
+        const NightCatalogRecord &source,
+        const ReportBuildCheckpointView &checkpoint);
+
     void begin(ReportSignalStoreService &store);
     bool begin_build(const ReportArtifactRequest &request,
                      const ReportReadPlan &plan,

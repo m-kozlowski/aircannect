@@ -49,6 +49,7 @@ struct NightCatalogRefreshStatus {
     uint32_t warnings = 0;
     bool retryable = false;
     bool scan_rejected = false;
+    bool needs_source_scan = false;
     char current_path[AC_STORAGE_PATH_MAX] = {};
     char warning[AC_STORAGE_ERROR_MAX] = {};
     char error[AC_STORAGE_ERROR_MAX] = {};
@@ -61,9 +62,11 @@ struct NightCatalogRefreshTarget {
     bool all_datalog_days = false;
     // A paged source update stages this directory and any raw-clock counterpart.
     SleepDayId directory_day;
+    // A published STR record names the canonical night, not a DATALOG directory.
+    bool str_only = false;
 
     bool valid() const {
-        return sleep_day.valid() && datalog_sleep_day[0] != '\0';
+        return sleep_day.valid() && (str_only || datalog_sleep_day[0] != '\0');
     }
 };
 
@@ -133,6 +136,7 @@ private:
     bool poll_cancel();
     void fail(const char *error, bool retryable = false);
     bool accept_scan(const StorageScanCompletion &completion);
+    bool refresh_str();
 
     StorageScanPort *scan_port_ = nullptr;
     StorageReadPort *read_port_ = nullptr;

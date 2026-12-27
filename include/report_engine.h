@@ -119,6 +119,7 @@ private:
         LoadingFallbackMetadata,
         LoadingCheckpoint,
         LoadingSessionStatistics,
+        ComparingRecordings,
         RecoveringSessionStatistics,
         AcquiringFallback,
         WaitingForCatalog,
@@ -139,6 +140,7 @@ private:
                      std::shared_ptr<const NightCatalog> sources = {});
     bool finish_checkpoint_load();
     bool finish_session_statistics_load(uint32_t now_ms);
+    bool compare_recordings(uint32_t now_ms);
     bool recover_session_statistics(uint32_t now_ms);
     bool start_execution(uint32_t now_ms);
     bool execute_plan(uint32_t now_ms, std::shared_ptr<const ReportReadPlan> execution_plan,
@@ -148,6 +150,7 @@ private:
     bool materialize_plan(uint32_t now_ms);
     bool finish_execution(uint32_t now_ms);
     bool finish_publication();
+    bool publish_metadata(ReportSignalStoreMetadata metadata);
     bool retain_incomplete_report();
     bool retry_active(uint32_t now_ms, uint32_t delay_ms);
     void cancel_active_work();

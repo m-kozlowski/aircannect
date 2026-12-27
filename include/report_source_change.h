@@ -145,6 +145,13 @@ struct ReportSourceChange {
     ReportOximetryChange oximetry{};
     RemovedStorageFiles removals{};
     bool datalog_directory = false;
+    bool str_only = false;
+
+    static ReportSourceChange str(SleepDayId first, SleepDayId last) {
+        ReportSourceChange change{first, last};
+        change.str_only = true;
+        return change;
+    }
 
     bool valid() const {
         return first_day.valid() && last_day.valid() &&
@@ -173,6 +180,7 @@ struct ReportSourceChange {
         if (last_day < other.last_day) last_day = other.last_day;
         if (revision < other.revision) revision = other.revision;
         datalog_directory |= other.datalog_directory;
+        str_only &= other.str_only;
     }
 };
 

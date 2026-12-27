@@ -510,8 +510,7 @@ bool format_signal_etag(const ReportSignalRangeQuery &query,
         out_size,
         "W/\"signal-%s-%016llx-%08lx-%u-%u-%lu-%u-%lld-%u\"",
         day,
-        static_cast<unsigned long long>(
-            query.track.source_revision.value()),
+        static_cast<unsigned long long>(query.source_revision.value()),
         static_cast<unsigned long>(query.track.generation),
         static_cast<unsigned>(query.track.signal),
         static_cast<unsigned>(query.track.track_index),
@@ -1693,7 +1692,7 @@ void ReportHttpController::send_plot(AsyncWebServerRequest *request) {
         pending.kind = PendingKind::Signal;
         pending.response_size = query.range.length;
         pending.raw_response_size = query.range.length;
-        pending.source_revision = query.track.source_revision;
+        pending.source_revision = query.source_revision;
         pending.generation = query.track.generation;
         pending.generation_owner = query.generation_owner;
         pending.track_index = query.track.track_index;

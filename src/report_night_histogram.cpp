@@ -39,7 +39,7 @@ void ReportNightHistogram::bin(size_t entry, uint16_t &index, uint32_t &value) c
 }
 
 bool ReportNightHistogramView::matches(const ReportSignalStoreNight &night) const {
-    return matches(night.sleep_day, night.source_revision,
+    return matches(night.sleep_day, night.data_revision(),
                    night.generation, night.checkpoint_slot);
 }
 
@@ -54,7 +54,7 @@ std::shared_ptr<const LargeByteBuffer> ReportNightHistogramCodec::encode(
     ReportNightHistogramView *accepted) {
     ReportNightHistogramView view;
     view.sleep_day = night.night.sleep_day;
-    view.source_revision = night.night.source_revision;
+    view.source_revision = night.night.data_revision();
     view.generation = night.night.generation;
     view.checkpoint_slot = night.night.checkpoint_slot;
     ReportMetricAccumulator::Histogram inputs[Count];

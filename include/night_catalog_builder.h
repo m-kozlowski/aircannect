@@ -211,6 +211,13 @@ public:
         const NightCatalog &catalog,
         SleepDayId sleep_day);
 
+    // Replace the daily fields of a finalized EDF night with its sources loaded.
+    static bool can_refresh_str(const NightCatalogRecord &night);
+    static std::shared_ptr<const NightCatalog> replace_str(
+        const NightCatalog &catalog, const NightCatalogStrInput &source);
+    static bool same_recordings(const NightCatalog &previous,
+                                const NightCatalog &current, SleepDayId day);
+
     // Explicit repair of a classified legacy AS11 night; UTC stays unchanged.
     static std::shared_ptr<const NightCatalog> repair_date(
         const NightCatalog &catalog, SleepDayId old_day);

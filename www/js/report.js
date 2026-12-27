@@ -950,7 +950,7 @@
     }
 
     function signalStorePersistentKey(key, context) {
-      return "block:" + context.revision + ":" + key;
+      return "block:" + context.store.dataRevision + ":" + key;
     }
 
     function activateSignalStoreNight(nightId, revision, generation, store) {
@@ -962,7 +962,7 @@
       reportSignalBlockCache.forEach((entry, key) => {
         if (key.startsWith(nightPrefix) &&
             (!key.startsWith(generationPrefix) ||
-             (!entry.closed && entry.revision !== String(revision)))) {
+             (!entry.closed && entry.revision !== store?.dataRevision))) {
           reportSignalBlockCache.delete(key);
         }
       });
@@ -3892,7 +3892,7 @@
       if (!((version === 2 && headerBytes === 224) ||
             (version === 3 && headerBytes === 232) ||
             (version === 4 && headerBytes === 520) ||
-            (version >= 5 && version <= 7 && headerBytes === 888)) ||
+            (version >= 5 && version <= 8 && headerBytes === 888)) ||
           (version >= 7 && buffer.byteLength > 65536) ||
           buffer.byteLength < headerBytes) {
         return invalid;
@@ -4015,7 +4015,12 @@
         tracksByName[name].push(track);
         availableSignals |= 1 << signal;
       }
-      if (expectedSize !== buffer.byteLength) return invalid;
+      // Only the daily summary changed. Earlier events and chart data
+      // retain the revision under which they were published.
+      if (expectedSize + (version >= 8 ? 8 : 0) !== buffer.byteLength) return invalid;
+      const payload = version >= 8 ? view.getBigUint64(expectedSize, true) : revisionValue;
+      if (!payload) return invalid;
+      const dataRevision = payload.toString(16).padStart(16, "0");
 
       const requestedSignals = view.getUint32(80, true);
       const missingRequired = view.getUint32(84, true);
@@ -4092,7 +4097,7 @@
         ua_count: view.getUint32(204, true),
         arousal_count: view.getUint32(208, true),
         csr_count: view.getUint32(212, true),
-        store: {tracks, tracksByName, edfWindow, hasEdfOnly},
+        store: {tracks, tracksByName, edfWindow, hasEdfOnly, dataRevision},
       };
       metrics.forEach(([field, index, value]) => {
         if (!(metricValid & (1 << index))) return;
@@ -4390,7 +4395,7 @@
       const entry = reportSignalBlockCache.get(key);
       if (!entry) return null;
 
-      if (((track.edfOnly || !entry.closed) && entry.revision !== context.revision) ||
+      if (((track.edfOnly || !entry.closed) && entry.revision !== context.store.dataRevision) ||
           entry.scale !== track.scale || entry.offset !== track.offset ||
           entry.missingValue !== track.missingValue ||
           entry.phase !== track.phase) {
@@ -4642,7 +4647,7 @@
             }
             const entry = {
               buffer: buffer.slice(packedOffset, packedOffset + blockBytes),
-              revision: context.revision,
+              revision: context.store.dataRevision,
               closed: blockStart + SIGNAL_STORE_BLOCK_MS <= track.lastValid,
               scale: track.scale,
               offset: track.offset,
@@ -4680,7 +4685,7 @@
       if (!context.active()) return;
       absent.forEach((key) => {
         const entry = stored.get(signalStorePersistentKey(key, context));
-        if (entry && entry.revision === context.revision &&
+        if (entry && entry.revision === context.store.dataRevision &&
             entry.buffer instanceof ArrayBuffer &&
             entry.buffer.byteLength === signalStoreLevelBlockBytes(track, level)) {
           reportSignalBlockCache.set(key, entry);
@@ -4818,7 +4823,7 @@
 
         const first = signalStoreFirstSample(track, lo);
         const count = Math.ceil((hi - first) / track.interval);
-        const key = ["window", context.nightId, context.generation, context.revision,
+        const key = ["window", context.nightId, context.generation, context.store.dataRevision,
           track.metadataIndex, lo, hi].join(":");
         entries.push({track, first, next: first, count, key});
       }
@@ -4954,7 +4959,7 @@
           view.getUint32(12, true) !== buffer.byteLength ||
           view.getUint32(20, true) !== expected.generation ||
           view.getBigUint64(24, true).toString(16).padStart(16, "0") !==
-            expected.revision) {
+            expected.store.dataRevision) {
         throw i18n.failure("report.invalid_events");
       }
 
@@ -4983,7 +4988,7 @@
       if (!context.active()) return [];
 
       const key = [context.nightId, context.generation,
-        context.revision, "events"].join(":");
+        context.store.dataRevision, "events"].join(":");
       const cached = lruGet(reportEventClientCache, key);
       if (cached) return cached;
 

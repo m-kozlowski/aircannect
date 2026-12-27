@@ -255,6 +255,7 @@ bool same_refresh_target(const NightCatalogRefreshTarget &left,
                          const NightCatalogRefreshTarget &right) {
     return left.valid() && right.valid() &&
            left.sleep_day == right.sleep_day &&
+           left.str_only == right.str_only &&
            left.all_datalog_days == right.all_datalog_days &&
            strcmp(left.datalog_sleep_day, right.datalog_sleep_day) == 0;
 }
@@ -277,13 +278,18 @@ void advance_retry(uint8_t &attempt) {
 
 NightCatalogRefreshTarget source_change_target(
     const NightCatalog *catalog,
-    SleepDayId day) {
+    SleepDayId day, bool str_only = false) {
     NightCatalogRefreshTarget target;
     target.sleep_day = day;
 
     // Canonical sleep days and device DATALOG directories can differ. Keep
     // the existing EDF directory when this night already has EDF provenance.
     const NightCatalogRecord *night = catalog ? catalog->find(day) : nullptr;
+    if (str_only && night && NightCatalogBuilder::can_refresh_str(*night)) {
+        target.str_only = true;
+        return target;
+    }
+
     if (night && (night->source_flags & NIGHT_CATALOG_SOURCE_EDF) &&
         night->sources_external) {
         return target;
@@ -2175,14 +2181,14 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
             // notifications will select their own month when consumed.
             if (paged && i) continue;
             const NightCatalogRefreshTarget candidate =
-                source_change_target(catalog.get(), change.first_day);
+                source_change_target(catalog.get(), change.first_day, change.str_only);
             if (candidate.sleep_day.valid() && !candidate.valid()) {
                 full_local_refresh = true;
             }
         }
 
         NightCatalogRefreshTarget target =
-            source_change_target(catalog.get(), source_changes[0].first_day);
+            source_change_target(catalog.get(), day, source_changes[0].str_only);
         if (!target.sleep_day.valid()) {
             consume_source_change_coverage(source_changes[0]);
             return true;
@@ -4561,6 +4567,7 @@ ReportSignalRangeQuery ReportTask::query_signal(
     }
 
     out.compression_version = night.view.night.compression_version;
+    out.source_revision = night.source_revision;
     out.outdated = night.outdated;
     if (block_count == 0 ||
         !ReportSignalStoreFileCodec::plane_range(
@@ -5434,6 +5441,15 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
                     runtime.rollover_sources_ready = false;
                     runtime.catalog_refresh_retry_at_ms = 0;
                 }
+            } else if (status.needs_source_scan && runtime.refresh_target.str_only) {
+                // Without a trustworthy description the normal refresh must
+                // rediscover the EDF directories for this canonical day.
+                for (size_t i = 0; i < runtime.source_change_count; ++i) {
+                    auto &change = runtime.source_changes[i];
+                    if (!(target_day < change.first_day) && !(change.last_day < target_day))
+                        change.str_only = false;
+                }
+                runtime.catalog_refresh_retry_at_ms = 0;
             } else if (status.retryable) {
                 if (!runtime.pending_refresh.valid()) {
                     runtime.pending_refresh.generation =

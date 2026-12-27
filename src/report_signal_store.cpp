@@ -155,7 +155,7 @@ bool ReportSignalStoreBundle::valid() const {
     if (!ReportSignalStoreEventCodec::inspect(
             events->data(), events->size(), event_view) ||
         event_view.sleep_day != sleep_day ||
-        event_view.source_revision != source_revision ||
+        event_view.source_revision != night.night.data_revision() ||
         event_view.generation != generation ||
         event_view.event_count != night.night.event_count) {
         return false;

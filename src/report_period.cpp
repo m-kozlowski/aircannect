@@ -27,6 +27,7 @@ constexpr const char *Names[] = {"mask_pressure", "leak", "minute_ventilation",
 constexpr size_t DailyMeans[] = {6, 1, 4, 2};
 
 struct PeriodNight {
+    SourceRevision data_revision;
     uint64_t duration_ms;
     uint64_t leak_ms;
     uint64_t leak_above_ms;
@@ -42,7 +43,8 @@ struct PeriodNight {
     int32_t means[4] = {};
 
     explicit PeriodNight(const ReportSignalStoreNight &night)
-        : duration_ms(night.closed_therapy_duration_ms),
+        : data_revision(night.data_revision()),
+          duration_ms(night.closed_therapy_duration_ms),
           leak_ms(night.statistics.leak_recorded_ms),
           leak_above_ms(night.statistics.leak_above_threshold_ms),
           valid_mask(night.metrics.valid_mask), ahi_milli(night.metrics.ahi_milli),
@@ -302,6 +304,7 @@ struct ReportPeriodService::Runtime {
     std::shared_ptr<const LargeByteBuffer> histogram_bytes;
     StorageWritePayload session_data;
     ReportNightHistogramView histogram;
+    SourceRevision histogram_revision;
     const ReportSignalStoreCatalogRecord *saved = nullptr;
     ReportSignalStoreCatalogRecord discovered;
     bool discovery_complete = false;
@@ -482,6 +485,7 @@ struct ReportPeriodService::Runtime {
             return;
         }
 
+        histogram_revision = night.data_revision;
         if (loader.start(path, ReportNightHistogramCodec::MaxBytes, 1,
                          StorageReadLane::Report, true) != OperationAdmission::Accepted) {
             fail("period_read_rejected");
@@ -1031,7 +1035,7 @@ bool ReportPeriodService::poll() {
         if (!r.bytes) r.fail(status.error[0] ? status.error : "session_events_unavailable");
         else if (!ReportSignalStoreEventCodec::inspect(r.bytes->data(), r.bytes->size(), r.event_view) ||
                  r.event_view.sleep_day != night.sleep_day || r.event_view.generation != night.generation ||
-                 r.event_view.source_revision != night.source_revision) r.fail("session_events_changed");
+                 r.event_view.source_revision != night.data_revision()) r.fail("session_events_changed");
         else r.phase = Phase::SessionEvents;
         return true;
     }
@@ -1083,7 +1087,7 @@ bool ReportPeriodService::poll() {
 
         if (r.histogram_bytes && ReportNightHistogramCodec::decode(
                 r.histogram_bytes->data(), r.histogram_bytes->size(), r.histogram) &&
-            r.histogram.matches(r.saved->sleep_day, r.saved->source_revision,
+            r.histogram.matches(r.saved->sleep_day, r.histogram_revision,
                                 r.saved->generation, r.saved->checkpoint_slot)) {
             cache_->remember_histogram(*r.saved, r.histogram_bytes, r.histogram);
             r.metric = 0;
@@ -1133,8 +1137,7 @@ bool ReportPeriodService::poll() {
         }
         const auto &night = r.metadata.view.night;
         if (!ReportBuildCheckpointCodec::decode(r.bytes->data(), r.bytes->size(), r.checkpoint) ||
-            r.checkpoint.sleep_day != night.sleep_day || r.checkpoint.source_revision != night.source_revision ||
-            r.checkpoint.generation != night.generation || r.checkpoint.track_count != night.track_count ||
+            !r.checkpoint.matches(night) ||
             !r.night_metrics.restore(r.checkpoint.metrics, r.checkpoint.metrics_size)) {
             r.fail("period_checkpoint_invalid");
             return true;

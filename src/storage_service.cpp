@@ -472,9 +472,7 @@ void queue_report_source_change(const JobSlot &job) {
     merge_report_source_change(
         pending_report_source_changes,
         pending_report_source_change_count,
-        ReportSourceChange{job.source_change_day,
-                           job.source_change_day,
-                           0});
+        ReportSourceChange::str(job.source_change_day, job.source_change_day));
 }
 
 // Fold both ends of a user move or the removed children of a delete into one notice.

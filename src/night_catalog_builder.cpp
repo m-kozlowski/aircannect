@@ -343,6 +343,14 @@ bool apply_metrics(NightCatalogMetrics &out,
     return used;
 }
 
+void apply_str(NightCatalogRecord &night, const ReportDailyMetrics &metrics,
+               const ReportTherapySettings &settings, const ReportDailyStatistics &statistics) {
+    night.settings = settings;
+    night.statistics = statistics;
+    night.metrics = {};
+    (void)apply_metrics(night.metrics, metrics, NightCatalogMetricSource::Str, false, false);
+}
+
 uint64_t hash_byte(uint64_t hash, uint8_t value) {
     hash ^= value;
     return hash * FNV_PRIME;
@@ -1104,24 +1112,7 @@ uint16_t find_session_index(const NightCatalog &catalog,
     return NIGHT_CATALOG_NO_SESSION;
 }
 
-uint64_t calculate_revision(const NightCatalog &catalog,
-                            const NightCatalogRecord &record) {
-    uint64_t hash = FNV_OFFSET;
-    hash = hash_u32(hash, NIGHT_CATALOG_SOURCE_REVISION_POLICY);
-    hash = hash_u32(hash,
-                    static_cast<uint32_t>(record.sleep_day.epoch_days()));
-    hash = hash_i64(hash, record.day_start_ms);
-    hash = hash_i64(hash, record.day_end_ms);
-    hash = hash_byte(hash, record.timezone_offset_valid ? 1 : 0);
-    if (record.timezone_offset_valid) {
-        hash = hash_i64(hash, record.timezone_offset_minutes);
-    }
-    hash = hash_byte(
-        hash,
-        record.source_flags & ~NIGHT_CATALOG_SOURCE_SUMMARY_EXPIRED);
-    if ((record.source_flags & NIGHT_CATALOG_SOURCE_EDF) != 0) {
-        hash = hash_u32(hash, NIGHT_CATALOG_EDF_DERIVATION_POLICY);
-    }
+uint64_t hash_daily_statistics(uint64_t hash, const NightCatalogRecord &record) {
     hash = hash_u32(hash, record.metrics.valid_mask);
     hash = hash_u32(hash, record.metrics.str_mask);
     hash = hash_u32(hash, record.metrics.summary_mask);
@@ -1152,6 +1143,31 @@ uint64_t calculate_revision(const NightCatalog &catalog,
         hash = hash_u32(hash, row.valid_mask);
         for (int32_t value : row.values) hash = hash_u32(hash, value);
     }
+    return hash;
+}
+
+uint64_t calculate_revision(const NightCatalog &catalog,
+                            const NightCatalogRecord &record,
+                            const NightCatalogRecord *previous_day = nullptr,
+                            uint64_t previous_str_identity = 0) {
+    uint64_t hash = FNV_OFFSET;
+    hash = hash_u32(hash, NIGHT_CATALOG_SOURCE_REVISION_POLICY);
+    hash = hash_u32(hash,
+                    static_cast<uint32_t>(record.sleep_day.epoch_days()));
+    hash = hash_i64(hash, record.day_start_ms);
+    hash = hash_i64(hash, record.day_end_ms);
+    hash = hash_byte(hash, record.timezone_offset_valid ? 1 : 0);
+    if (record.timezone_offset_valid) {
+        hash = hash_i64(hash, record.timezone_offset_minutes);
+    }
+    hash = hash_byte(
+        hash,
+        record.source_flags & ~NIGHT_CATALOG_SOURCE_SUMMARY_EXPIRED);
+    if ((record.source_flags & NIGHT_CATALOG_SOURCE_EDF) != 0) {
+        hash = hash_u32(hash, NIGHT_CATALOG_EDF_DERIVATION_POLICY);
+    }
+
+    hash = hash_daily_statistics(hash, previous_day ? *previous_day : record);
 
     if ((record.source_flags & NIGHT_CATALOG_SOURCE_SUMMARY_FALLBACK) != 0) {
         hash = hash_u64(hash, record.summary_identity);
@@ -1181,7 +1197,8 @@ uint64_t calculate_revision(const NightCatalog &catalog,
     for (size_t i = 0; i < file_count; ++i) {
         const NightCatalogSourceFile &file = files[i];
         hash = hash_byte(hash, static_cast<uint8_t>(file.kind));
-        hash = hash_u64(hash, file.identity);
+        hash = hash_u64(hash, previous_day && file.kind == NightCatalogFileKind::Str
+            ? previous_str_identity : file.identity);
         // STR identity covers this day's record, not writes to other days.
         if (file.kind != NightCatalogFileKind::Str) {
             hash = hash_u64(hash, file.file_size);
@@ -1409,13 +1426,7 @@ struct NightCatalogBuilder::Runtime {
         }
 
         if (source.has_str) {
-            record.settings = source.settings;
-            record.statistics = source.statistics;
-            (void)apply_metrics(record.metrics,
-                                source.str_metrics,
-                                NightCatalogMetricSource::Str,
-                                false,
-                                false);
+            apply_str(record, source.str_metrics, source.settings, source.statistics);
         }
         if (source.has_summary) {
             record.source_flags |= NIGHT_CATALOG_SOURCE_SUMMARY_FALLBACK;
@@ -2462,6 +2473,72 @@ NightCatalogBuilder::select_night(const NightCatalog &source, SleepDayId sleep_d
     if (!source.find(sleep_day)) return {};
 
     return project(source, Projection::Night, sleep_day);
+}
+
+bool NightCatalogBuilder::can_refresh_str(const NightCatalogRecord &night) {
+    constexpr unsigned required = NIGHT_CATALOG_SOURCE_EDF | NIGHT_CATALOG_SOURCE_STR;
+    constexpr unsigned allowed = required | NIGHT_CATALOG_SOURCE_SPOOL_FALLBACK;
+    return night.session_count && !night.unresolved_history &&
+           (night.source_flags & required) == required && !(night.source_flags & ~allowed);
+}
+
+std::shared_ptr<const NightCatalog> NightCatalogBuilder::replace_str(
+    const NightCatalog &catalog, const NightCatalogStrInput &source) {
+    auto selected = select_night(catalog, source.record.sleep_day);
+    if (!selected) return {};
+
+    auto updated = std::const_pointer_cast<NightCatalog>(selected);
+    auto &night = updated->records_[0];
+    if (night.sources_external || !can_refresh_str(night)) return {};
+
+    for (size_t i = 0; i < night.file_count; ++i) {
+        auto &file = updated->files_[i];
+        if (file.kind != NightCatalogFileKind::Str) continue;
+
+        file.file_size = source.file_size;
+        file.last_write_ms = source.last_write_ms;
+        file.data_offset = source.record_offset;
+        file.data_size = source.record_size;
+        file.record_size = source.record_size;
+        file.identity = source.record.source_identity;
+
+        // As in ingest_str, the EDF sessions own the recording windows.
+        apply_str(night, source.record.metrics, source.record.settings, source.record.statistics);
+        night.source_revision = SourceRevision(calculate_revision(*updated, night));
+        updated->summarize();
+        return updated;
+    }
+    return {};
+}
+
+bool NightCatalogBuilder::same_recordings(const NightCatalog &previous,
+                                          const NightCatalog &current, SleepDayId day) {
+    const auto *before = previous.find(day);
+    const auto *after = current.find(day);
+    if (!before || !after || before->sources_external || after->sources_external ||
+        !can_refresh_str(*before) || !can_refresh_str(*after)) return false;
+
+    const auto &a = before->settings;
+    const auto &b = after->settings;
+    if (a.valid_mask != b.valid_mask || a.normalized_enums != b.normalized_enums ||
+        memcmp(a.values, b.values, sizeof(a.values)) != 0) return false;
+
+    // The stored revision covers session times, but not file-to-session indices.
+    size_t old_count = 0, new_count = 0;
+    const auto *old_files = previous.files(*before, old_count);
+    const auto *new_files = current.files(*after, new_count);
+    if (old_count != new_count) return false;
+
+    uint64_t str_identity = 0;
+    for (size_t i = 0; i < old_count; ++i) {
+        if (old_files[i].session_index != new_files[i].session_index) return false;
+        if (old_files[i].kind == NightCatalogFileKind::Str) str_identity = old_files[i].identity;
+    }
+
+    // The current files, session windows and clocks must reproduce the
+    // published revision when only the old daily STR values are substituted.
+    return str_identity && calculate_revision(current, *after, before, str_identity) ==
+                           before->source_revision.value();
 }
 
 std::shared_ptr<const NightCatalog> NightCatalogBuilder::without_night(

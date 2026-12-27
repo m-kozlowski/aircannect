@@ -29,6 +29,11 @@ constexpr uint32_t KNOWN_NIGHT_FLAGS =
     REPORT_SIGNAL_STORE_NIGHT_TIME_UNRESOLVED;
 constexpr size_t EVENT_BITMAP_OFFSET = 48;
 
+// Keep the v7 header and absolute presence offsets. Only a night whose
+// summary and payload have different revisions needs the v8 trailer.
+constexpr uint16_t NIGHT_BASE_VERSION = 7;
+constexpr size_t PAYLOAD_REVISION_BYTES = 8;
+
 void put_i32(uint8_t *out, int32_t value) {
     put_le32(out, static_cast<uint32_t>(value));
 }
@@ -145,7 +150,7 @@ bool tracks_valid(const ReportSignalStoreNight &night, size_t &indexed_tracks) {
         const ReportSignalStoreTrack &track = night.tracks[i];
         if (!report_signal_store_track_valid(track) || !presence_valid(track, night) ||
             track.sleep_day != night.sleep_day ||
-            track.source_revision != night.source_revision ||
+            track.source_revision != night.data_revision() ||
             track.generation != night.generation) {
             return false;
         }
@@ -200,7 +205,7 @@ bool decode_track(const uint8_t *in,
     track = {};
     const auto &night = view.night;
     track.sleep_day = night.sleep_day;
-    track.source_revision = night.source_revision;
+    track.source_revision = night.data_revision();
     track.generation = night.generation;
     track.signal = static_cast<ReportSignalId>(in[0]);
     track.encoding = static_cast<ReportSignalStoreEncoding>(in[1]);
@@ -302,37 +307,10 @@ bool ReportSignalStoreNightView::track(
                         track);
 }
 
-std::shared_ptr<const LargeByteBuffer> ReportSignalStoreNightCodec::encode(
-    const ReportSignalStoreNight &night,
-    ReportSignalStoreNightView *view) {
-    if (view) *view = {};
-    size_t indexed_tracks;
-    if (!night_data_valid(night) || !sessions_valid(night) ||
-        !tracks_valid(night, indexed_tracks)) {
-        return {};
-    }
-
-    size_t total_bytes = HeaderBytes;
-    if (!CheckedSize::add_array(total_bytes,
-                                night.session_count,
-                                SessionBytes) ||
-        !CheckedSize::add_array(total_bytes,
-                                night.track_count,
-                                TrackBytes) ||
-        !CheckedSize::add_array(total_bytes, indexed_tracks,
-                                ReportSamplePresence::IndexBytes) ||
-        total_bytes > MaxBytes) {
-        return {};
-    }
-
-    std::unique_ptr<LargeByteBuffer> output =
-        LargeByteBuffer::allocate(total_bytes);
-    if (!output) return {};
-
-    uint8_t *bytes = output->data();
-    memset(bytes, 0, total_bytes);
+void ReportSignalStoreNightCodec::encode_header(
+    uint8_t *bytes, size_t total_bytes, const ReportSignalStoreNight &night) {
     memcpy(bytes, NIGHT_MAGIC, sizeof(NIGHT_MAGIC));
-    put_le16(bytes + 8, Version);
+    put_le16(bytes + 8, night.payload_revision.valid() ? Version : NIGHT_BASE_VERSION);
     put_le16(bytes + 10, HeaderBytes);
     put_le32(bytes + 12, static_cast<uint32_t>(total_bytes));
     put_i32(bytes + 16, night.sleep_day.epoch_days());
@@ -393,6 +371,42 @@ std::shared_ptr<const LargeByteBuffer> ReportSignalStoreNightCodec::encode(
     put_le32(bytes + 212, night.events.csr);
     put_le64(bytes + 224, night.rejected_source_revision.value());
     encode_night_details(bytes, night);
+
+    if (night.payload_revision.valid()) {
+        put_le64(bytes + total_bytes - PAYLOAD_REVISION_BYTES, night.payload_revision.value());
+    }
+}
+
+std::shared_ptr<const LargeByteBuffer> ReportSignalStoreNightCodec::encode(
+    const ReportSignalStoreNight &night,
+    ReportSignalStoreNightView *view) {
+    if (view) *view = {};
+    size_t indexed_tracks;
+    if (!night_data_valid(night) || !sessions_valid(night) ||
+        !tracks_valid(night, indexed_tracks)) {
+        return {};
+    }
+
+    size_t total_bytes = HeaderBytes + (night.payload_revision.valid() ? PAYLOAD_REVISION_BYTES : 0);
+    if (!CheckedSize::add_array(total_bytes,
+                                night.session_count,
+                                SessionBytes) ||
+        !CheckedSize::add_array(total_bytes,
+                                night.track_count,
+                                TrackBytes) ||
+        !CheckedSize::add_array(total_bytes, indexed_tracks,
+                                ReportSamplePresence::IndexBytes) ||
+        total_bytes > MaxBytes) {
+        return {};
+    }
+
+    std::unique_ptr<LargeByteBuffer> output =
+        LargeByteBuffer::allocate(total_bytes);
+    if (!output) return {};
+
+    uint8_t *bytes = output->data();
+    memset(bytes, 0, total_bytes);
+    encode_header(bytes, total_bytes, night);
 
     uint8_t *session_records = bytes + HeaderBytes;
     for (size_t i = 0; i < night.session_count; ++i) {
@@ -457,6 +471,12 @@ bool ReportSignalStoreNightCodec::decode(
     }
     night.generation = get_le32(bytes + 20);
     night.source_revision = SourceRevision(get_le64(bytes + 24));
+    if (version >= 8) {
+        if (length < header_bytes + PAYLOAD_REVISION_BYTES) return false;
+        length -= PAYLOAD_REVISION_BYTES;
+        night.payload_revision = SourceRevision(get_le64(bytes + length));
+        if (!night.payload_revision.valid()) return false;
+    }
     if (version >= 3) {
         night.rejected_source_revision = SourceRevision(get_le64(bytes + 224));
     }
@@ -655,55 +675,64 @@ ReportSignalStoreMetadata ReportSignalStoreNightCodec::repair_date(
         day.epoch_days() != saved.view.night.sleep_day.epoch_days() - 1 ||
         !revision.valid() || !generation) return {};
 
-    auto upgraded = reject_revision(saved, {});
-    if (!upgraded.metadata) return {};
-    auto bytes = LargeByteBuffer::allocate(upgraded.metadata->size());
-    if (!bytes) return {};
-    memcpy(bytes->data(), upgraded.metadata->data(), bytes->size());
-    auto view = upgraded.view;
-    view.night.sleep_day = day;
-    view.night.source_revision = revision;
-    view.night.generation = generation;
-    view.night.timezone_offset_minutes -= 1440;
-    view.night.flags &= ~REPORT_SIGNAL_STORE_NIGHT_TIME_UNRESOLVED;
-    if (revision != saved.view.night.source_revision &&
-        view.night.compression_version > ReportSignalTile::FlatOverviewVersion) {
-        view.night.compression_version = REPORT_SIGNAL_STORE_PLANES_ONLY;
-        put_le16(bytes->data() + 94, view.night.compression_version);
+    auto updated = saved.view;
+    auto &night = updated.night;
+    night.sleep_day = day;
+    night.source_revision = revision;
+    night.payload_revision = {};
+    night.rejected_source_revision = {};
+    night.generation = generation;
+    night.timezone_offset_minutes -= 1440;
+    night.flags &= ~REPORT_SIGNAL_STORE_NIGHT_TIME_UNRESOLVED;
+    if (revision != saved.view.night.data_revision() &&
+        night.compression_version > ReportSignalTile::FlatOverviewVersion) {
+        night.compression_version = REPORT_SIGNAL_STORE_PLANES_ONLY;
     }
+    return rewrite(saved, updated);
+}
 
-    put_le32(bytes->data() + 16, day.epoch_days());
-    put_le32(bytes->data() + 20, generation);
-    put_le64(bytes->data() + 24, revision.value());
-    put_le32(bytes->data() + 56, view.night.flags);
-    put_le32(bytes->data() + 60, view.night.timezone_offset_minutes);
-    view.session_records = bytes->data() + HeaderBytes;
-    view.track_records = view.session_records + view.night.session_count * SessionBytes;
-    view.presence_base = bytes->data();
-    return {LargeByteBuffer::freeze(std::move(bytes)), view};
+ReportSignalStoreMetadata ReportSignalStoreNightCodec::with_daily_summary(
+    const ReportSignalStoreMetadata &saved,
+    const ReportSignalStoreNight &summary) {
+    auto updated = saved.view;
+    auto &night = updated.night;
+    const auto data_revision = night.data_revision();
+    night.source_revision = summary.source_revision;
+    night.payload_revision = data_revision == night.source_revision ? SourceRevision{} : data_revision;
+    night.rejected_source_revision = {};
+
+    night.flags = summary.flags;
+    night.source_flags = summary.source_flags;
+    night.metrics = summary.metrics;
+    night.settings = summary.settings;
+    night.daily_statistics = summary.daily_statistics;
+    return rewrite(saved, updated);
 }
 
 ReportSignalStoreMetadata ReportSignalStoreNightCodec::reject_revision(
     const ReportSignalStoreMetadata &saved,
     SourceRevision revision) {
+    auto updated = saved.view;
+    updated.night.rejected_source_revision = revision;
+    return rewrite(saved, updated);
+}
+
+ReportSignalStoreMetadata ReportSignalStoreNightCodec::rewrite(
+    const ReportSignalStoreMetadata &saved,
+    ReportSignalStoreNightView &updated) {
     const auto &view = saved.view;
     const size_t records_size = saved.metadata->size() -
-        (view.session_records - saved.metadata->data());
-    const size_t total_bytes = HeaderBytes + records_size;
+        (view.session_records - saved.metadata->data()) -
+        (view.night.payload_revision.valid() ? PAYLOAD_REVISION_BYTES : 0);
+    const size_t total_bytes = HeaderBytes + records_size +
+        (updated.night.payload_revision.valid() ? PAYLOAD_REVISION_BYTES : 0);
     if (total_bytes > MaxBytes) return {};
     auto output = LargeByteBuffer::allocate(total_bytes);
     if (!output) return {};
 
-    // Accepted versions share the first 224 bytes. Preserve available details.
     uint8_t *bytes = output->data();
     memset(bytes, 0, HeaderBytes);
-    memcpy(bytes, saved.metadata->data(), 224);
-    put_le16(bytes + 8, Version);
-    put_le16(bytes + 10, HeaderBytes);
-    put_le32(bytes + 12, static_cast<uint32_t>(total_bytes));
-    put_le64(bytes + 224, revision.value());
-    put_le32(bytes + 56, view.night.flags);
-    encode_night_details(bytes, view.night);
+    encode_header(bytes, total_bytes, updated.night);
     memcpy(bytes + HeaderBytes, view.session_records, records_size);
 
     uint8_t *tracks = bytes + HeaderBytes + view.night.session_count * SessionBytes;
@@ -715,8 +744,6 @@ ReportSignalStoreMetadata ReportSignalStoreNightCodec::reject_revision(
         }
     }
 
-    auto updated = view;
-    updated.night.rejected_source_revision = revision;
     updated.session_records = bytes + HeaderBytes;
     updated.track_records = tracks;
     updated.presence_base = bytes;

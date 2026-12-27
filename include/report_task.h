@@ -219,6 +219,7 @@ struct ReportSignalRangeQuery {
     std::shared_ptr<const ReportSignalStoreCatalog> generation_owner;
     ReportStoreQueryState state = ReportStoreQueryState::Unavailable;
     bool outdated = false;
+    SourceRevision source_revision;
     ReportSignalStoreTrack track;
     uint16_t compression_version = 0;
     ReportSignalStoreLevel level = ReportSignalStoreLevel::Raw;

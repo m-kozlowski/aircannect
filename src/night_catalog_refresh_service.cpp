@@ -1378,13 +1378,18 @@ OperationAdmission NightCatalogRefreshService::request_refresh(
     }
     if (generation == 0) return OperationAdmission::Rejected;
     if (indexed_days && (target.valid() || previous_catalog)) return OperationAdmission::Rejected;
+    if (target.str_only && (!target.valid() || target.directory_day.valid())) return OperationAdmission::Rejected;
 
     if (target.valid()) {
         if (layout_issues && layout_issues->blocked(target.sleep_day)) {
             return OperationAdmission::Rejected;
         }
 
-        if (!previous_catalog || strlen(target.datalog_sleep_day) != 8) {
+        if (!previous_catalog) return OperationAdmission::Rejected;
+    }
+
+    if (target.valid() && !target.str_only) {
+        if (strlen(target.datalog_sleep_day) != 8) {
             return OperationAdmission::Rejected;
         }
         for (size_t i = 0; i < 8; ++i) {
@@ -1439,7 +1444,7 @@ OperationAdmission NightCatalogRefreshService::request_refresh(
     }
 
     const auto *prior = target.valid() ? runtime_->previous_catalog->find(target.sleep_day) : nullptr;
-    if (archive && ((runtime_->sweep && (runtime_->summary || runtime_->inputs)) ||
+    if (!target.str_only && archive && ((runtime_->sweep && (runtime_->summary || runtime_->inputs)) ||
                     (target.valid() && (!prior || !prior->session_count)))) {
         if (target.valid()) {
             runtime_->pending_session_summary = queued_session_summary
@@ -1455,7 +1460,7 @@ OperationAdmission NightCatalogRefreshService::request_refresh(
         }
     }
 
-    if (target.valid()) {
+    if (target.valid() && !target.str_only) {
         const auto *night = runtime_->previous_catalog->find(target.sleep_day);
         if (night && (night->source_flags & NIGHT_CATALOG_SOURCE_SUMMARY_FALLBACK)) {
             const auto selected = NightCatalogBuilder::select_night(
@@ -1471,7 +1476,9 @@ OperationAdmission NightCatalogRefreshService::request_refresh(
 
     StorageScanRoot roots[5] = {};
     size_t root_count = 0;
-    if (target.valid()) {
+    if (target.str_only) {
+        roots[root_count++] = {"/STR.edf", false};
+    } else if (target.valid()) {
         const int datalog_length = snprintf(
             runtime_->datalog_root,
             sizeof(runtime_->datalog_root),
@@ -1784,8 +1791,7 @@ bool prepare_scan_sources(NightCatalogRefreshRuntime &runtime,
             if (entry.size <= SOURCE_READ_BUFFER_BYTES) {
                 read_bytes = std::max(read_bytes, static_cast<size_t>(entry.size));
             }
-        } else if (entry.root_index == STR_SCAN_ROOT &&
-                   strcmp(entry.path, "/STR.edf") == 0) {
+        } else if (strcmp(entry.path, "/STR.edf") == 0) {
             scan_entry_kinds.data()[i] =
                 static_cast<uint8_t>(ScanSourceKind::Str);
             runtime.str_file_found = true;
@@ -2966,6 +2972,51 @@ bool begin_catalog_build(NightCatalogRefreshRuntime &runtime,
 
 }  // namespace
 
+bool NightCatalogRefreshService::refresh_str() {
+    auto &r = *runtime_;
+    const auto day = r.target.sleep_day;
+    const auto *prior = r.previous_catalog->find(day);
+    if (!prior || !NightCatalogBuilder::can_refresh_str(*prior)) {
+        status_.needs_source_scan = true;
+        fail("night_catalog_str_base_unavailable");
+        return true;
+    }
+
+    if (prior->sources_external) {
+        const char *error = nullptr;
+        if (!load_previous_sources(r, day, status_.generation, error)) {
+            if (!error) return false;
+
+            const auto &loaded = r.previous_source_loader.status();
+            status_.needs_source_scan = loaded.unusable_sources() ||
+                strcmp(loaded.error, "night_catalog_sources_revision_mismatch") == 0;
+            fail(error, !status_.needs_source_scan);
+            return true;
+        }
+
+        // Legacy sources.bin can be newer than its index after an interrupted save.
+        const auto *saved = r.previous_sources->record(0);
+        if (saved->source_revision != prior->source_revision || saved->source_flags != prior->source_flags) {
+            status_.needs_source_scan = true;
+            fail("night_catalog_sources_revision_mismatch");
+            return true;
+        }
+    }
+
+    // Retention or a failed STR read leaves the last accepted values intact.
+    const auto &base = prior->sources_external ? r.previous_sources : r.previous_catalog;
+    r.building_catalog = r.str_record_count
+        ? NightCatalogBuilder::replace_str(*base, r.str_records[0]) : base;
+    if (!r.building_catalog) {
+        fail("night_catalog_str_update_failed", true);
+        return true;
+    }
+
+    r.phase = r.previous_catalog->size() == 1 ? NightCatalogRefreshRuntime::Phase::Publish
+                                             : NightCatalogRefreshRuntime::Phase::Merge;
+    return true;
+}
+
 bool NightCatalogRefreshService::poll() {
     if (!runtime_ || !scan_port_ || !read_port_) return false;
 
@@ -3333,8 +3384,13 @@ bool NightCatalogRefreshService::poll() {
                 fail("night_catalog_str_changed", true);
                 return true;
             }
-            runtime_->phase = NightCatalogRefreshRuntime::Phase::SelectEdf;
-            status_.state = NightCatalogRefreshState::ReadingEdf;
+            if (runtime_->target.str_only) {
+                runtime_->phase = NightCatalogRefreshRuntime::Phase::SubmitStr;
+                status_.state = NightCatalogRefreshState::ReadingStr;
+            } else {
+                runtime_->phase = NightCatalogRefreshRuntime::Phase::SelectEdf;
+                status_.state = NightCatalogRefreshState::ReadingEdf;
+            }
             return true;
         }
 
@@ -3426,6 +3482,8 @@ bool NightCatalogRefreshService::poll() {
             return parse_str_chunk_record(*runtime_, status_);
 
         case NightCatalogRefreshRuntime::Phase::SortLayouts:
+            if (runtime_->target.str_only) return refresh_str();
+
             if (runtime_->sort.poll(
                     runtime_->parsed_edf_files, runtime_->parsed_edf_file_count,
                     [](const ParsedEdfLayouts &a, const ParsedEdfLayouts &b) {

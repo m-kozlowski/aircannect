@@ -133,7 +133,71 @@ void destroy_bundle(ReportSignalStoreBundle *bundle) {
     Memory::free(bundle);
 }
 
+void add_csr_duration(const ReportEventRecord &event, uint64_t &csr_duration_ms) {
+    if (static_cast<ReportEventCode>(event.code) == ReportEventCode::Csr &&
+        event.duration_ms > 0) {
+        const uint64_t duration = static_cast<uint64_t>(event.duration_ms);
+        csr_duration_ms = csr_duration_ms > UINT64_MAX - duration
+            ? UINT64_MAX
+            : csr_duration_ms + duration;
+    }
+}
+
+void apply_daily_summary(ReportSignalStoreNight &night, const NightCatalogRecord &source,
+                         uint64_t csr_duration_ms) {
+    night.flags &= ~REPORT_SIGNAL_STORE_NIGHT_SUMMARY_AVAILABLE;
+    if (source.metrics.valid_mask) night.flags |= REPORT_SIGNAL_STORE_NIGHT_SUMMARY_AVAILABLE;
+
+    night.metrics = {};
+    report_night_metrics_from_catalog(source.metrics, night.metrics);
+    if (!source.metrics.has(NightCatalogMetric::DurationMinutes)) {
+        const uint64_t minutes = (night.closed_therapy_duration_ms + 30000ULL) / 60000ULL;
+        night.metrics.duration_minutes = minutes > UINT32_MAX
+            ? UINT32_MAX
+            : static_cast<uint32_t>(minutes);
+    }
+
+    night.settings = source.settings;
+    night.daily_statistics = source.statistics;
+    report_night_complete_metrics(
+        night.metrics,
+        night.events,
+        night.statistics,
+        night.requested_event_mask,
+        night.missing_event_mask,
+        csr_duration_ms);
+}
+
 }  // namespace
+
+ReportSignalStoreMetadata ReportSignalStoreBuilder::refresh_daily_summary(
+    const ReportSignalStoreMetadata &saved,
+    const NightCatalogRecord &source,
+    const ReportBuildCheckpointView &checkpoint) {
+    // When STR drops its CSR value the same fallback as a fresh build needs
+    // the event durations, not the previously published STR total.
+    uint64_t csr_duration_ms = 0;
+    if (!source.metrics.has(NightCatalogMetric::CsrMinutes)) {
+        ReportSignalStoreEventFileView events;
+        if (!ReportSignalStoreEventCodec::inspect(
+                checkpoint.events, checkpoint.events_size, events) ||
+            events.sleep_day != source.sleep_day ||
+            events.source_revision != saved.view.night.data_revision() ||
+            events.generation != saved.view.night.generation) return {};
+
+        for (size_t i = 0; i < events.event_count; ++i) {
+            ReportEventRecord event;
+            if (!ReportSignalStoreEventCodec::event(events, i, event)) return {};
+            add_csr_duration(event, csr_duration_ms);
+        }
+    }
+
+    auto night = saved.view.night;
+    night.source_revision = source.source_revision;
+    night.source_flags = source.source_flags;
+    apply_daily_summary(night, source, csr_duration_ms);
+    return ReportSignalStoreNightCodec::with_daily_summary(saved, night);
+}
 
 struct ReportSignalStoreBuilder::Runtime {
     ReportArtifactRequest request;
@@ -1415,13 +1479,7 @@ bool ReportSignalStoreBuilder::finish_build(bool *progressed) {
     for (size_t i = 0; i < runtime_->event_count; ++i) {
         const ReportEventRecord &event = runtime_->events[i];
         report_night_count_event(event_counts, event);
-        if (static_cast<ReportEventCode>(event.code) == ReportEventCode::Csr &&
-            event.duration_ms > 0) {
-            const uint64_t duration = static_cast<uint64_t>(event.duration_ms);
-            csr_duration_ms = csr_duration_ms > UINT64_MAX - duration
-                ? UINT64_MAX
-                : csr_duration_ms + duration;
-        }
+        add_csr_duration(event, csr_duration_ms);
     }
 
     void *bundle_storage = Memory::alloc_large(
@@ -1530,10 +1588,6 @@ bool ReportSignalStoreBuilder::finish_build(bool *progressed) {
 
     night.compression_version = REPORT_SIGNAL_STORE_PLANES_ONLY;
 
-    night.flags = runtime_->plan->night().metrics.valid_mask != 0
-        ? static_cast<uint32_t>(
-              REPORT_SIGNAL_STORE_NIGHT_SUMMARY_AVAILABLE)
-        : 0u;
     night.timezone_offset_minutes =
         runtime_->plan->night().timezone_offset_valid
             ? runtime_->plan->night().timezone_offset_minutes : 0;
@@ -1551,25 +1605,8 @@ bool ReportSignalStoreBuilder::finish_build(bool *progressed) {
     night.requested_event_mask = runtime_->plan->requested_event_mask();
     night.missing_event_mask = runtime_->plan->missing_event_mask();
     night.events = event_counts;
-    report_night_metrics_from_catalog(
-        runtime_->plan->night().metrics, night.metrics);
-    if (!runtime_->plan->night().metrics.has(
-            NightCatalogMetric::DurationMinutes)) {
-        const uint64_t minutes = (duration_ms + 30000ULL) / 60000ULL;
-        night.metrics.duration_minutes = minutes > UINT32_MAX
-            ? UINT32_MAX
-            : static_cast<uint32_t>(minutes);
-    }
     night.statistics = runtime_->closed_metrics.finish();
-    night.settings = runtime_->plan->night().settings;
-    night.daily_statistics = runtime_->plan->night().statistics;
-    report_night_complete_metrics(
-        night.metrics,
-        night.events,
-        night.statistics,
-        night.requested_event_mask,
-        night.missing_event_mask,
-        csr_duration_ms);
+    apply_daily_summary(night, runtime_->plan->night(), csr_duration_ms);
     night.session_count = runtime_->plan->session_count();
     night.track_count = runtime_->track_count;
 

@@ -144,7 +144,7 @@ StorageWritePayload ReportSessionStatistics::finish(
     put_le32(p + 4, packed_bytes_);
     put_le32(p + 8, night.sleep_day.epoch_days());
     put_le32(p + 12, night.generation);
-    put_le64(p + 16, night.source_revision.value());
+    put_le64(p + 16, night.data_revision().value());
     put_le16(p + 24, night.session_count);
     p[26] = night.checkpoint_slot;
     put_le64(p + 32, static_cast<uint64_t>(closed_before_ms));
@@ -197,7 +197,7 @@ bool matches_header(const LargeByteBuffer &bytes, size_t length,
         get_le32(p + 4) == length &&
         get_le32(p + 8) == uint32_t(night.sleep_day.epoch_days()) &&
         get_le32(p + 12) == night.generation &&
-        get_le64(p + 16) == night.source_revision.value() &&
+        get_le64(p + 16) == night.data_revision().value() &&
         get_le16(p + 24) == night.session_count && p[26] == night.checkpoint_slot;
 }
 } // namespace

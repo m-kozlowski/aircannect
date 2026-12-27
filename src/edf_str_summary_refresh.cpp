@@ -379,7 +379,7 @@ void EdfStrSummaryRefresh::update_next_record() {
         if (!status_.start_day.valid()) {
             SleepDayId changed_day;
             SleepDayId::from_epoch_days(day, changed_day);
-            pending_source_change_.merge({changed_day, changed_day, 0});
+            pending_source_change_.merge(ReportSourceChange::str(changed_day, changed_day));
         }
     } else {
         status_.unchanged++;
@@ -514,10 +514,7 @@ void EdfStrSummaryRefresh::poll() {
         if (result == StorageFileClientResult::Ready) {
             source_change_pending_ = status_.updated != 0;
             if (source_change_pending_ && status_.start_day.valid()) {
-                pending_source_change_ = {
-                    status_.start_day,
-                    status_.end_day,
-                    0};
+                pending_source_change_ = ReportSourceChange::str(status_.start_day, status_.end_day);
             }
             finish();
             (void)deliver_source_change();

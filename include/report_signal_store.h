@@ -249,6 +249,8 @@ enum ReportSignalStoreNightFlag : uint32_t {
 struct ReportSignalStoreNight {
     SleepDayId sleep_day;
     SourceRevision source_revision;
+    // A daily summary update can reuse files published under an earlier revision.
+    SourceRevision payload_revision;
     // Sources already found unable to reproduce this saved report; zero if none.
     SourceRevision rejected_source_revision;
     int64_t day_start_ms = 0;
@@ -256,7 +258,7 @@ struct ReportSignalStoreNight {
     uint64_t closed_therapy_duration_ms = 0;
     uint32_t generation = 0;
     uint32_t flags = 0;
-    // Optional completion for this metadata's generation and source revision.
+    // Optional completion for this generation and its data revision.
     uint16_t compression_version = 0;
     int32_t timezone_offset_minutes = 0;
     uint8_t available_event_mask = 0;
@@ -277,6 +279,10 @@ struct ReportSignalStoreNight {
     size_t session_count = 0;
     const ReportSignalStoreTrack *tracks = nullptr;
     size_t track_count = 0;
+
+    SourceRevision data_revision() const {
+        return payload_revision.valid() ? payload_revision : source_revision;
+    }
 };
 
 struct ReportSignalStoreNightView {
@@ -345,7 +351,7 @@ public:
         const ReportSignalStoreMetadata &saved, SleepDayId day,
         SourceRevision revision, uint32_t generation);
     static constexpr size_t MaxBytes = 64 * 1024;
-    static constexpr uint16_t Version = 7;
+    static constexpr uint16_t Version = 8;
     static constexpr size_t ExtraStatisticsOffset = 520;
     static constexpr size_t LeakDurationOffset = ExtraStatisticsOffset +
         (ReportCalculatedMetrics::Count - 8) * 24;
@@ -361,6 +367,10 @@ public:
                        size_t length,
                        ReportSignalStoreNightView &view);
 
+    static ReportSignalStoreMetadata with_daily_summary(
+        const ReportSignalStoreMetadata &saved,
+        const ReportSignalStoreNight &summary);
+
     // Copy accepted metadata, preserving its report identity and record bytes.
     static ReportSignalStoreMetadata reject_revision(
         const ReportSignalStoreMetadata &saved,
@@ -368,6 +378,13 @@ public:
     static ReportSignalStoreMetadata with_compression_version(
         const ReportSignalStoreMetadata &saved,
         uint16_t version);
+
+private:
+    static void encode_header(uint8_t *bytes, size_t total_bytes,
+                              const ReportSignalStoreNight &night);
+    static ReportSignalStoreMetadata rewrite(
+        const ReportSignalStoreMetadata &saved,
+        ReportSignalStoreNightView &updated);
 };
 
 struct ReportSignalStoreEventFileData {
