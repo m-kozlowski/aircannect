@@ -70,6 +70,7 @@ public:
     bool has_more_datalog_days() const {
         return catalog_ && datalog_day_index_ < catalog_->datalog_day_count();
     }
+    bool extend_import(const char *day);
 
     // Root metadata shared by normal day batches and recovery follow-ups.
     bool sleep_hq_root_changed() const;

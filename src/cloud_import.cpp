@@ -7,6 +7,7 @@
 #include "hex_util.h"
 #include "large_json_allocator.h"
 #include "oximetry_archive.h"
+#include "sleep_day_id.h"
 #include "storage_read_port.h"
 #include "string_util.h"
 
@@ -14,6 +15,7 @@ namespace aircannect {
 namespace {
 
 using Outcome = CloudBatch::Outcome;
+using Directory = CloudBatch::Directory;
 constexpr const char *Phases[] = {"planned", "receiving", "processing", "verifying", "done", "failed"};
 constexpr const char *Outcomes[] = {
     "pending", "stored", "confirmed", "rejected", "deferred", "import_failed"
@@ -30,9 +32,10 @@ bool read_enum(JsonVariantConst field, const char *const (&names)[N], T &value) 
     return false;
 }
 
-bool belongs_to_batch(const CloudBatch &batch, const char *path) {
+bool belongs_to_batch(const CloudBatch &batch, const char *path, Directory &directory) {
     if (!storage_user_path_valid(path)) return false;
     if (batch.oximetry()) {
+        directory = Directory::Day;
         std::string_view source, suffix, id;
         return oximetry_archive_path(path, source, suffix) && source == batch.source &&
                suffix.substr(0, 8) == batch.day &&
@@ -41,7 +44,10 @@ bool belongs_to_batch(const CloudBatch &batch, const char *path) {
 
     char date[9]{};
     if (storage_export_datalog_day_from_descendant(path, date, sizeof(date))) {
-        return !strcmp(batch.day, date) && path[strlen(AC_STORAGE_EXPORT_DATALOG_PREFIX) + 8] == '/';
+        if (!strcmp(batch.day, date)) directory = Directory::Day;
+        else if (!strcmp(batch.previous_day, date)) directory = Directory::PreviousDay;
+        else return false;
+        return path[strlen(AC_STORAGE_EXPORT_DATALOG_PREFIX) + 8] == '/';
     }
 
     for (const char *root : AC_STORAGE_IMPORT_ROOT_FILES) {
@@ -58,12 +64,21 @@ bool CloudBatch::select(const char *date, const char *oximetry_source) {
         (*oximetry_source && (!*date || !oximetry_source_valid(oximetry_source)))) return false;
 
     copy_cstr(day, sizeof(day), date);
+    previous_day[0] = 0;
     copy_cstr(source, sizeof(source), oximetry_source);
     return true;
 }
 
+bool CloudBatch::include_previous_day() {
+    SleepDayId current, previous;
+    return !oximetry() && SleepDayId::from_yyyymmdd(day, current) &&
+           SleepDayId::from_epoch_days(current.epoch_days() - 1, previous) &&
+           previous.format_yyyymmdd(previous_day, sizeof(previous_day));
+}
+
 bool CloudBatch::add(const char *local_path, const char *upload_name, uint64_t offset) {
-    if (!local_path || !belongs_to_batch(*this, local_path)) return false;
+    Directory directory = Directory::Common;
+    if (!local_path || !belongs_to_batch(*this, local_path, directory)) return false;
 
     const auto *local = storage_basename_from_path(local_path);
     if (!upload_name) upload_name = local;
@@ -78,6 +93,7 @@ bool CloudBatch::add(const char *local_path, const char *upload_name, uint64_t o
     const auto location = paths.file(local_path, upload_name);
     auto &file = files.emplace_back();
     file.location = location;
+    file.directory = directory;
     file.offset = offset;
     return true;
 }
@@ -120,7 +136,8 @@ ExportText CloudImport::rejection_key(const CloudBatch::File *file) const {
 std::shared_ptr<const LargeByteBuffer> CloudImport::encode(const char *account) const {
     LargeJsonAllocator allocator;
     JsonDocument doc(&allocator);
-    doc["v"] = 1;
+    // Only the two-directory Breathing Room plan needs a wider path scope.
+    doc["v"] = *batch.previous_day ? 2 : 1;
     doc["account"] = account;
     doc["id"] = id.text;
     if (!sessions.empty()) {
@@ -177,10 +194,16 @@ CloudImport::Decode CloudImport::decode(const char *account, const LargeByteBuff
     JsonDocument doc(&allocator);
     const auto error = deserializeJson(doc, json, size);
     if (allocator.allocation_failed() || error == DeserializationError::NoMemory) return Decode::OutOfMemory;
-    if (error || doc["v"] != 1 || doc["account"] != account ||
+    if (error || doc["account"] != account ||
         !read_enum(doc["phase"], Phases, phase) ||
         !batch.select(doc["day"].as<const char *>(), doc["source"].as<const char *>()) ||
         doc["kind"] != (batch.oximetry() ? "oximetry" : "cpap")) return Decode::Damaged;
+
+    if (doc["v"] == 2) {
+        if (!per_session || !batch.include_previous_day()) return Decode::Damaged;
+    } else if (doc["v"] != 1) {
+        return Decode::Damaged;
+    }
 
     const auto uuid = doc["id"].as<JsonString>();
     if (!uuid || (uuid.size() && !id.assign(uuid.c_str(), uuid.size()))) return Decode::Damaged;

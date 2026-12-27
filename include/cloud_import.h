@@ -14,6 +14,7 @@ namespace aircannect {
 // source and the local path. A CSV can start after its metadata line.
 struct CloudBatch {
     enum class Outcome { Pending, Stored, Confirmed, Rejected, Deferred, ImportFailed };
+    enum class Directory : uint8_t { Common, Day, PreviousDay };
     static constexpr uint64_t BreathingRoomRecordingLimit = 8ULL * 1024 * 1024;
 
     struct File {
@@ -23,6 +24,7 @@ struct CloudBatch {
         uint64_t modified = 0;
         char hash[33]{};
         bool included = false;  // Selected for this upload or receipt pass only.
+        Directory directory = Directory::Common;
 
         bool primary = false;  // EDF used for session precheck.
         int16_t offset_minutes = 0;
@@ -31,11 +33,13 @@ struct CloudBatch {
     };
 
     char day[9]{};
+    char previous_day[9]{};
     char source[33]{};
     StorageExportPaths paths;
     std::vector<File, LargeAllocator<File>> files;
 
     bool select(const char *date, const char *oximetry_source = "");
+    bool include_previous_day();
     bool add(const char *local_path, const char *upload_name = nullptr, uint64_t offset = 0);
     const char *path(const File &file) const { return paths[file.location.path]; }
     const char *name(const File &file) const { return paths[file.location.name]; }

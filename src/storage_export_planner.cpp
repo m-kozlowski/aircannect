@@ -382,6 +382,19 @@ void StorageExportPlanner::resume_sleep_hq_day(const char *day) {
     datalog_day_index_ = catalog_->datalog_day_count();
 }
 
+bool StorageExportPlanner::extend_import(const char *day) {
+    // Continue only within the caller's original catalog and date window.
+    // The common files are already in the request.
+    if (!day_complete_emitted_ || !has_more_datalog_days() || !datalog_day_allowed(day)) return false;
+    const char *next = catalog_->datalog_day_at(datalog_day_index_);
+    if (!next || strcmp(next, day)) return false;
+
+    const auto metadata = day_metadata_index_;
+    activate_datalog_day(day, false);
+    day_metadata_index_ = metadata;
+    return true;
+}
+
 void StorageExportPlanner::activate_datalog_day(const char *day,
                                                 bool force_export) {
     copy_cstr(day_name_, sizeof(day_name_), day);

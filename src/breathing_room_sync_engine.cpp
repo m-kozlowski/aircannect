@@ -2,8 +2,10 @@
 
 #include <algorithm>
 
+#include "calendar_utils.h"
 #include "debug_log.h"
 #include "edf_file_inventory.h"
+#include "edf_storage_catalog.h"
 #include "runtime_clock.h"
 #include "string_util.h"
 
@@ -11,15 +13,33 @@ namespace aircannect {
 namespace {
 
 using Phase = CloudImport::Phase;
+using Directory = CloudBatch::Directory;
 using File = CloudBatch::File;
 using Outcome = CloudBatch::Outcome;
 using Kind = EdfInventoryFileKind;
 
-bool daily(const CloudBatch &batch, const File &file) {
-    return storage_export_path_starts_with(batch.path(file), AC_STORAGE_EXPORT_DATALOG_PREFIX);
-}
-
 }  // namespace
+
+bool BreathingRoomSyncEngine::pair_with_previous_day(const StorageExportInventory &day) const {
+    // At therapy end the recorder supplies the actual directories. After a
+    // restart only the card remains. Look for a signal starting at local noon.
+    if (sync_->reason == ExportReason::PostTherapy) {
+        return sync_->session_days && sync_->session_days->size() > 1;
+    }
+    if (*sync_->day) return false;
+
+    int year;
+    unsigned month, date;
+    if (!calendar_parse_yyyymmdd(day.loaded_datalog_day(), year, month, date)) return false;
+
+    const EdfLocalDateTime noon{year, int(month), int(date), 12, 0, 0};
+    for (auto kind : {EdfFileKind::Brp, EdfFileKind::Pld, EdfFileKind::Sa2}) {
+        char path[AC_STORAGE_PATH_MAX];
+        StorageExportInventoryEntryView entry;
+        if (edf_datalog_path(kind, noon, path, sizeof(path)) && day.find_file(path, entry)) return true;
+    }
+    return false;
+}
 
 bool BreathingRoomSyncEngine::select_files(bool recovered) {
     auto &batch = journal_.batch;
@@ -64,7 +84,7 @@ bool BreathingRoomSyncEngine::select_files(bool recovered) {
             ++i;
         } while (i < original && !strncmp(name, batch.name(files[i]), 15));
 
-        if (kept == begin || !daily(batch, files[begin])) continue;
+        if (kept == begin || files[begin].directory == Directory::Common) continue;
         if (!signal || stub) {
             kept = begin;
             continue;
@@ -78,8 +98,9 @@ bool BreathingRoomSyncEngine::select_files(bool recovered) {
     if (!pending) {
         // A directory can contain only stubs in addition to confirmed data.
         files.erase(std::remove_if(files.begin(), files.end(),
-                                   [&](const File &f) { return daily(batch, f); }), files.end());
+                                   [](const File &f) { return f.directory != Directory::Common; }), files.end());
         batch.day[0] = 0;
+        batch.previous_day[0] = 0;
     }
     return true;
 }
@@ -94,7 +115,7 @@ struct BreathingRoomSyncEngine::Upload {
 
     bool send(const File &item) const {
         return item.outcome == Outcome::Pending &&
-               (!roots_only || !daily(engine.journal_.batch, item));
+               (!roots_only || item.directory == Directory::Common);
     }
 
     static bool describe(void *ctx, size_t index, ExportUpload &part) {
@@ -168,8 +189,9 @@ ExportStep BreathingRoomSyncEngine::upload(bool roots_only) {
     }
 
     Log::logf(CAT_EXPORT, LOG_INFO,
-              "[BR] day=%s files=%u bytes=%llu created=%u skipped=%lu deferred=%lu\n",
-              batch.day, unsigned(parts.count), static_cast<unsigned long long>(result.bytes),
+              "[BR] day=%s%s%s files=%u bytes=%llu created=%u skipped=%lu deferred=%lu\n",
+              batch.previous_day, *batch.previous_day ? "," : "", batch.day,
+              unsigned(parts.count), static_cast<unsigned long long>(result.bytes),
               unsigned(result.sessions.size()), static_cast<unsigned long>(result.skipped),
               static_cast<unsigned long>(result.deferred));
 
@@ -232,6 +254,18 @@ ExportStep BreathingRoomSyncEngine::verify_sessions() {
         const auto &file = batch.files[cursor_++];
         if (!file.primary || file.outcome == Outcome::Rejected) continue;
 
+        // A single head can match its neighbour. Never split the two sides
+        // of noon between precheck requests, even on a busy card.
+        if (heads.size() + 1 == limit && file.directory == Directory::PreviousDay) {
+            const auto neighbour = std::find_if(batch.files.begin() + cursor_, batch.files.end(),
+                [](const File &f) { return f.primary && f.outcome != Outcome::Rejected; });
+
+            if (neighbour != batch.files.end() && neighbour->directory == Directory::Day) {
+                --cursor_;
+                break;
+            }
+        }
+
         auto &head = heads.emplace_back();
         StorageStreamReader stream;
         configure_stream(stream, file);
@@ -271,6 +305,7 @@ ExportStep BreathingRoomSyncEngine::finish(const char *error) {
     journal_.deferred = false;
     client_.disconnect();
     inventory_.reset();
+    other_day_.reset();
     cursor_ = 0;
     return checkpoint(Work::Catalog);
 }

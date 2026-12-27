@@ -13,6 +13,7 @@ public:
 
 private:
     CloudImportClient &client() override { return client_; }
+    bool pair_with_previous_day(const StorageExportInventory &day) const override;
     bool select_files(bool recovered) override;
     ExportStep transfer() override;
 

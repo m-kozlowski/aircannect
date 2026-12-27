@@ -85,6 +85,7 @@ protected:
     ~CloudSyncEngine() = default;
 
     virtual CloudImportClient &client() = 0;
+    virtual bool pair_with_previous_day(const StorageExportInventory &) const { return false; }
     virtual bool select_files(bool /*recovered*/) { return true; }
     virtual bool take_request() { return true; }
     virtual ExportStep transfer() = 0;
@@ -124,7 +125,7 @@ protected:
 
     ExportStep inventory();
     ExportStep inspect();
-    const StorageExportInventory &owner(const CloudBatch::File &file) const;
+    const StorageExportInventory &select_inventory(const CloudBatch::File &file);
     void configure_stream(StorageStreamReader &reader, const CloudBatch::File &file);
     bool hash_file(const CloudBatch::File &file, char (&hash)[33]);
     ExportStep receipts();
@@ -149,6 +150,7 @@ protected:
     // Storage operations are serialized with the network step that needs them.
     StorageStreamPort *stream_ = nullptr;
     StorageExportInventorySession inventory_;
+    std::shared_ptr<const StorageExportInventory> other_day_;
     StorageFileClient io_;
     StoragePreparedFile prepared_;
     std::unique_ptr<LargeByteBuffer> reading_;

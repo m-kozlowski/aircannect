@@ -225,6 +225,7 @@ void CloudSyncEngine::reset_run() {
     planner_.reset();
     oximetry_.reset();
     inventory_.reset();
+    other_day_.reset();
     prepared_.reset();
     io_.reset();
     reading_.reset();
@@ -479,9 +480,11 @@ ExportStep CloudSyncEngine::decode() {
     if (sync_ && sync_->reason == ExportReason::PostTherapy) {
         const auto &days = sync_->session_days;
         const auto &batch = journal_.batch;
-        const bool in_session = days && std::find(days->begin(), days->end(), batch.day) != days->end();
+        const auto in_session = [&](const char *day) {
+            return !*day || (days && std::find(days->begin(), days->end(), day) != days->end());
+        };
 
-        if (batch.oximetry() || (*batch.day && !in_session)) {
+        if (batch.oximetry() || !in_session(batch.day) || !in_session(batch.previous_day)) {
             Log::logf(CAT_EXPORT, LOG_INFO, "[%s] import day=%s left for idle backfill\n", tag_,
                       batch.day);
 
@@ -571,6 +574,7 @@ ExportStep CloudSyncEngine::persist() {
 }
 
 ExportStep CloudSyncEngine::select() {
+    other_day_.reset();
     if (sync_) {
         // The planner retains its list of days. Receipts loaded before a
         // completed import are stale, including refusals of common files.
@@ -626,6 +630,7 @@ ExportStep CloudSyncEngine::load_plan() {
     config.now_epoch = storage_export_current_epoch_seconds_or_zero();
     config.only_datalog_day = *sync_->day ? sync_->day : nullptr;
     config.require_pending_datalog_file = true;
+    config.defer_datalog_day_decision = scope_ == StorageExportPlannerScope::BreathingRoom;
 
     if (!planner_.begin(config, inventory_.catalog(), error_, sizeof(error_))) return fail(error_);
     return next(Work::Plan);
@@ -647,15 +652,39 @@ ExportStep CloudSyncEngine::plan() {
         }
 
         case Result::Yield: return ExportStep::Working;
-        case Result::DecisionRequired: return fail("unexpected_day_decision");
+        case Result::DecisionRequired: {
+            // A confirmed noon segment may be needed beside an unconfirmed
+            // morning segment. Decide before discarding the newer directory.
+            const auto &day = *inventory_.datalog_day();
+            const bool pair = pair_with_previous_day(day);
+            if (pair && (!batch.select(day.loaded_datalog_day()) || !batch.include_previous_day())) {
+                return fail("invalid_import_day");
+            }
+
+            if (!planner_.resolve_datalog_day_decision(pair, error_, sizeof(error_))) return fail(error_);
+            return ExportStep::Working;
+        }
+
         case Result::Error: return fail(error_);
         case Result::Item:
-            if (item.kind == StorageExportPlannerItemKind::DatalogDayComplete) break;
+            if (item.kind == StorageExportPlannerItemKind::DatalogDayComplete) {
+                if (!*batch.previous_day || other_day_) break;
+                if (!planner_.extend_import(batch.previous_day)) {
+                    batch.previous_day[0] = 0;
+                    break;
+                }
+
+                other_day_ = inventory_.datalog_day();
+                return ExportStep::Working;
+            }
+
             // Breathing Room groups nearby sessions within one request.
             // A new file needs the rest of that day, even confirmed files.
             if (item.local_state_complete && !item.force_export &&
                 scope_ != StorageExportPlannerScope::BreathingRoom) return ExportStep::Working;
-            if (batch.files.empty() && !batch.select(item.datalog_day)) return fail("invalid_import_day");
+            if (batch.files.empty() && !*batch.day && !batch.select(item.datalog_day)) {
+                return fail("invalid_import_day");
+            }
             if (!batch.add(item.path)) return fail("invalid_import_path");
             batch.files.back().size = item.info.size;
             batch.files.back().included = !item.local_state_complete;
@@ -802,9 +831,15 @@ ExportStep CloudSyncEngine::inventory() {
         if (result == Load::Error) return fail(error_);
         if (load_day) return next(Work::Day);
     } else {
-        const auto result = inventory_.poll_saved_day(state_dir_, source, batch.day, error_, sizeof(error_));
+        const char *day = other_day_ ? batch.previous_day : batch.day;
+        const auto result = inventory_.poll_saved_day(state_dir_, source, day, error_, sizeof(error_));
         if (result == Load::Waiting) return ExportStep::Waiting;
         if (result == Load::Error) return fail(error_);
+
+        if (*batch.previous_day && !other_day_) {
+            other_day_ = inventory_.datalog_day();
+            return next(Work::Day);
+        }
     }
 
     cursor_ = 0;
@@ -813,10 +848,19 @@ ExportStep CloudSyncEngine::inventory() {
     return next(Work::Inspect);
 }
 
-const StorageExportInventory &CloudSyncEngine::owner(const File &file) const {
-    const bool daily = journal_.batch.oximetry() ||
-        storage_export_path_starts_with(journal_.batch.path(file), AC_STORAGE_EXPORT_DATALOG_PREFIX);
-    return daily ? *inventory_.datalog_day() : *inventory_.catalog();
+const StorageExportInventory &CloudSyncEngine::select_inventory(const File &file) {
+    const auto &batch = journal_.batch;
+    if (file.directory == CloudBatch::Directory::Common) return *inventory_.catalog();
+
+    // Keep the receipt layout of the selected directory active through
+    // replace_receipt(), including when only one day uses a legacy path.
+    if (other_day_) {
+        const char *day = file.directory == CloudBatch::Directory::PreviousDay ? batch.previous_day : batch.day;
+        if (strcmp(inventory_.datalog_day()->loaded_datalog_day(), day)) {
+            inventory_.swap_datalog_day(other_day_);
+        }
+    }
+    return *inventory_.datalog_day();
 }
 
 void CloudSyncEngine::configure_stream(StorageStreamReader &reader, const File &file) {
@@ -891,7 +935,7 @@ ExportStep CloudSyncEngine::inspect() {
         const auto key = journal_.rejection_key();
         if (key.empty()) return fail("submission_key_invalid");
         for (const auto &file : files) {
-            const auto *rejected = owner(file).rejected_file(batch.path(file));
+            const auto *rejected = select_inventory(file).rejected_file(batch.path(file));
             if (rejected && key == rejected->key) {
                 note_saved_refusal(*rejected);
                 return next(saved_ ? Work::Remove : Work::Select);
@@ -913,7 +957,7 @@ ExportStep CloudSyncEngine::inspect() {
         return ExportStep::Working;
     }
 
-    const auto &snapshot = owner(file);
+    const auto &snapshot = select_inventory(file);
     StorageExportInventoryEntryView entry;
     const bool present = snapshot.find_file(batch.path(file), entry) && entry.info.size >= file.offset;
     const bool same = present && file.size == entry.info.size && file.modified == entry.info.mtime;
@@ -933,7 +977,7 @@ ExportStep CloudSyncEngine::inspect() {
     if (!present) return ExportStep::Working;
     // A changed CSV needs a fresh projection from its new header.
     if (file.offset && file.size && !same) return ExportStep::Working;
-    const bool daily = &snapshot == inventory_.datalog_day().get();
+    const bool daily = file.directory != CloudBatch::Directory::Common;
     if (daily && entry.local_state_complete &&
         (batch.oximetry() || scope_ != StorageExportPlannerScope::BreathingRoom)) return ExportStep::Working;
 
@@ -975,7 +1019,7 @@ ExportStep CloudSyncEngine::receipts() {
     if (cursor_ == files.size()) return next(Work::Remove);
 
     const auto &first = files[cursor_];
-    const auto &snapshot = owner(first);
+    const auto &snapshot = select_inventory(first);
     if (!storage_export_build_state_path(state_dir_, batch.path(first), receipt_path_, sizeof(receipt_path_))) {
         return fail("receipt_path_invalid");
     }
