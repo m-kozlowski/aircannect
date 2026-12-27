@@ -43,6 +43,38 @@
       }
     });
 
+    function setCardExpanded(button, expanded) {
+      document.getElementById(button.getAttribute("aria-controls")).hidden = !expanded;
+      button.setAttribute("aria-expanded", String(expanded));
+    }
+
+    function cardKey(button) {
+      const group = button.closest("[data-card-group]").dataset.cardGroup;
+      return "aircannect." + group + ".expanded." + button.getAttribute("aria-controls");
+    }
+
+    AirCANnect.startup.register(() => {
+      for (const button of document.querySelectorAll(".card-toggle")) {
+        try {
+          setCardExpanded(button, localStorage.getItem(cardKey(button)) === "1");
+        } catch {
+          // The markup supplies the default when browser storage is unavailable.
+        }
+      }
+    });
+
+    AirCANnect.actions.register("app.toggle-card", (_event, button) => {
+      const expanded = button.getAttribute("aria-expanded") !== "true";
+      setCardExpanded(button, expanded);
+
+      try {
+        if (expanded) localStorage.setItem(cardKey(button), "1");
+        else localStorage.removeItem(cardKey(button));
+      } catch {
+        // The card still toggles for this page visit.
+      }
+    });
+
     AirCANnect.actions.register("app.show-tab", (event, element) => {
       event.preventDefault();
       AirCANnect.pages.show(element.dataset.value);

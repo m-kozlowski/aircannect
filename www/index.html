@@ -146,9 +146,9 @@
 
       <div class="content">
         <section class="pane active" id="p-dash">
-          <div class="grid dashboard-cards">
+          <div class="grid dashboard-cards" data-card-group="dashboard">
             <div class="card">
-              <button type="button" class="card-head dashboard-toggle" data-action="dashboard.toggle-card"
+              <button type="button" class="card-head card-toggle" data-action="app.toggle-card"
                       aria-controls="dashDeviceDetails" aria-expanded="false">
                 <span class="label" data-i18n="ui.device"></span>
                 <span class="badge" id="therapyBadge"><span id="therapyState" data-i18n="ui.unknown"></span><span id="therapyElapsed" hidden></span></span>
@@ -192,7 +192,7 @@
             </div>
 
             <div class="card">
-              <button type="button" class="card-head dashboard-toggle" data-action="dashboard.toggle-card"
+              <button type="button" class="card-head card-toggle" data-action="app.toggle-card"
                       aria-controls="dashSystemDetails" aria-expanded="false">
                 <span class="label" data-i18n="ui.system"></span>
               </button>
@@ -227,7 +227,7 @@
             </div>
 
             <div class="card">
-              <button type="button" class="card-head dashboard-toggle" data-action="dashboard.toggle-card"
+              <button type="button" class="card-head card-toggle" data-action="app.toggle-card"
                       aria-controls="dashOximetryDetails" aria-expanded="false">
                 <span class="label" data-i18n="ui.oximetry"></span>
                 <span class="badge" id="oxiBadge" data-i18n="ui.off"></span>
@@ -468,7 +468,7 @@
         </section>
 
         <section class="pane" id="p-sync">
-          <div class="grid edf-grid">
+          <div class="grid edf-grid" data-card-group="sync">
             <div class="card">
               <div class="card-head subsystem-head">
                 <span class="label" data-i18n="ui.edf.capture"></span>
@@ -486,43 +486,49 @@
 
             <template id="edfExportCard">
               <div class="card">
-                <div class="card-head">
+                <button type="button" class="card-head card-toggle" data-action="app.toggle-card"
+                        aria-expanded="false">
                   <span class="label" data-status="Title"></span>
                   <span class="badge" data-status="Badge">--</span>
-                </div>
-                <div class="row">
-                  <label data-i18n="ui.endpoint"></label>
-                  <span class="value wrap" data-status="Endpoint">--</span>
-                </div>
-                <div class="row">
-                  <label data-i18n="ui.status"></label>
-                  <span class="value wrap" data-status="Result">--</span>
-                </div>
+                </button>
                 <div class="row">
                   <label data-i18n="ui.last.sync"></label>
                   <span class="value wrap" data-status="Last">--</span>
-                </div>
-                <div class="row">
-                  <label data-i18n="ui.last.check"></label>
-                  <span class="value wrap" data-status="Check">--</span>
-                </div>
-                <div class="row">
-                  <label data-i18n="ui.activity"></label>
-                  <span class="value wrap" data-status="Current">--</span>
                 </div>
                 <div class="btns">
                   <button class="btn primary" data-action="sync.start" data-i18n="ui.sync.export" disabled></button>
                   <button class="btn" data-control="CheckBtn" data-action="sync.check" data-i18n="ui.check" disabled></button>
                   <button class="btn" data-control="EditBtn" data-action="config.endpoint-toggle" data-i18n="ui.edit"></button>
                 </div>
-                <div class="msg" data-control="Msg"></div>
-                <div class="endpoint-config" data-control="Config" hidden>
-                  <div data-control="ConfigFields"></div>
-                  <div class="btns">
-                    <button class="btn primary" data-control="SaveBtn" data-action="config.endpoint-save" data-i18n="ui.save"></button>
-                    <button class="btn" data-action="config.endpoint-cancel" data-i18n="ui.cancel"></button>
+                <div class="export-body">
+                  <div class="msg" data-control="Msg"></div>
+                  <div class="export-panel export-details" data-control="Details" hidden>
+                    <div class="row">
+                      <label data-i18n="ui.endpoint"></label>
+                      <span class="value wrap" data-status="Endpoint">--</span>
+                    </div>
+                    <div class="row">
+                      <label data-i18n="ui.status"></label>
+                      <span class="value wrap" data-status="Result">--</span>
+                      <small class="export-error"></small>
+                    </div>
+                    <div class="row">
+                      <label data-i18n="ui.last.check"></label>
+                      <span class="value wrap" data-status="Check">--</span>
+                    </div>
+                    <div class="row">
+                      <label data-i18n="ui.activity"></label>
+                      <span class="value wrap" data-status="Current">--</span>
+                    </div>
                   </div>
-                  <div class="msg" data-control="ConfigMsg"></div>
+                  <div class="export-panel endpoint-config" data-control="Config" hidden>
+                    <div data-control="ConfigFields"></div>
+                    <div class="btns">
+                      <button class="btn primary" data-control="SaveBtn" data-action="config.endpoint-save" data-i18n="ui.save"></button>
+                      <button class="btn" data-action="config.endpoint-cancel" data-i18n="ui.cancel"></button>
+                    </div>
+                    <div class="msg" data-control="ConfigMsg"></div>
+                  </div>
                 </div>
               </div>
             </template>

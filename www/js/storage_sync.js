@@ -31,14 +31,20 @@
       card.querySelectorAll("[data-status]").forEach(node => node.id = status + node.dataset.status);
       card.querySelectorAll("[data-control]").forEach(node => node.id = prefix + node.dataset.control);
       card.querySelectorAll("[data-action]").forEach(node => node.dataset.value = id);
+      card.querySelector(".card-toggle").setAttribute("aria-controls", prefix + "Details");
 
       const start = card.querySelector('[data-action="sync.start"]');
       const check = card.querySelector('[data-action="sync.check"]');
+      const body = card.querySelector(".export-body");
+      const resultRow = card.querySelector('[data-status="Result"]').parentElement;
+      const endpointRow = card.querySelector('[data-status="Endpoint"]').parentElement;
+
       start.id = id === "smb" ? "edfSyncBtn" : prefix + "SyncBtn";
       i18n.text(card.querySelector(".label"), i18n.message("ui.export.sync", {name}));
       template.before(card);
 
       return {id, name, base, account, status, start, check, msg: prefix + "Msg",
+        body, resultRow, endpointRow,
         busy: false, configured: false, checking: false, settledMs: null};
     }
 
@@ -605,6 +611,26 @@
       return "badge good";
     }
 
+    function showSyncResult(target, data) {
+      const {body, resultRow, endpointRow} = target;
+      const active = target.busy || data?.checking;
+      const error = !data || data.ok === false || data.state === "error";
+      const warning = target.configured && (syncHasNotice(data) || data.files_failed);
+
+      const detail = data?.state === "error" && target.configured ?
+        data.error || i18n.message("storage.export_failed", {name: target.name}) : "";
+      i18n.text(resultRow.querySelector(".export-error"), i18n.error(detail));
+
+      // Keep the same translated status visible above the collapsed details.
+      if (error || active || warning) {
+        resultRow.className = "export-notice msg " + (error ? "err" : active ? "progress" : "warn");
+        if (resultRow.parentElement !== body) body.prepend(resultRow);
+      } else if (resultRow.parentElement === body) {
+        resultRow.className = "row";
+        endpointRow.after(resultRow);
+      }
+    }
+
     async function queueSyncAction(target, checking) {
       const {name, msg, account} = target;
       const action = checking ? "check" : "start";
@@ -851,11 +877,10 @@
       const badge = document.getElementById(status + "Badge");
       i18n.text(badge, syncBadgeText(data, target.configured));
       badge.className = syncBadgeClass(data, target.configured);
+      showSyncResult(target, data);
 
-      if (!target.configured) {
+      if (!target.configured || data.state === "error") {
         AirCANnect.ui.clearMessage(msg);
-      } else if (data.state === "error") {
-        AirCANnect.ui.message(msg, data.error || i18n.message("storage.export_failed", {name}), false, true);
       } else if (!target.busy && data.masks_error) {
         AirCANnect.ui.message(msg, i18n.message(
           "storage.mask_error", {error: i18n.error(data.masks_error)}), false, true);

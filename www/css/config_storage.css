@@ -279,6 +279,65 @@
       }
     }
 
+    .edf-grid {
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr));
+      row-gap: 0;
+      align-items: start;
+    }
+
+    .edf-grid > .card { min-width: 0; }
+    .edf-grid > .card:first-child { grid-column: 1 / -1; }
+    .edf-grid .card-toggle { margin-bottom: 6px; }
+
+    /* Align summaries and actions across a pair, but let an open card
+       grow without stretching its neighbour. */
+    .edf-grid > .card:not(:first-child) {
+      display: grid;
+      grid-row: span 4;
+      grid-template-rows: subgrid;
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .edf-grid > .card:has(.export-panel:not([hidden])),
+    .edf-grid > .card:nth-child(even):has(+ .card .export-panel:not([hidden])),
+    .edf-grid > .card:nth-child(even):has(.export-panel:not([hidden])) + .card {
+      display: block;
+    }
+
+    .edf-grid .row { align-items: baseline; }
+    .edf-grid .row label { flex: none; }
+    .edf-grid .value { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+    .export-details { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 3px; }
+    .export-details .row:last-child { padding-bottom: 0; }
+    .export-body .msg { overflow-wrap: anywhere; line-height: 1.45; }
+    .export-error:empty, .export-notice label { display: none; }
+    .export-notice .value { font: inherit; color: var(--text); }
+
+    .export-notice .export-error:not(:empty) {
+      display: block;
+      margin-top: 4px;
+      font: 12px Consolas, monospace;
+    }
+
+    .export-notice.progress {
+      display: block;
+      border: 1px solid var(--line);
+      background: var(--surface);
+    }
+
+    .export-notice.progress .value { color: var(--blue); }
+
+    .edf-grid .endpoint-config .row {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 6px;
+    }
+
+    .edf-grid .endpoint-config :is(input, select, .config-helper, .config-helper .btn) {
+      min-width: 0;
+      width: 100%;
+    }
+
     .storage-toolbar {
       display: flex;
       align-items: center;

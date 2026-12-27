@@ -357,10 +357,6 @@
       gap: 14px;
     }
 
-    .edf-grid {
-      grid-template-columns: minmax(0, 1fr);
-    }
-
     .card {
       background: var(--panel);
       border: 1px solid var(--line);
@@ -400,14 +396,14 @@
       min-height: 10.5rem;
     }
 
-    .dashboard-cards > .card:has(.dashboard-toggle[aria-expanded="true"]) {
+    .dashboard-cards > .card:has(.card-toggle[aria-expanded="true"]) {
       height: 21rem;
       overflow-y: auto;
     }
 
     .dashboard-cards .metric-grid:has(+ [hidden]) { margin-bottom: 0; }
 
-    .dashboard-toggle {
+    .card-toggle {
       width: 100%;
       min-height: 24px;
       padding: 0;
@@ -419,12 +415,12 @@
       cursor: pointer;
     }
 
-    .dashboard-toggle:focus-visible {
+    .card-toggle:focus-visible {
       outline: 2px solid var(--accent);
       outline-offset: 3px;
     }
 
-    .dashboard-toggle .label::before {
+    .card-toggle .label::before {
       content: "";
       display: inline-block;
       width: 6px;
@@ -435,7 +431,7 @@
       transform: rotate(-45deg);
     }
 
-    .dashboard-toggle[aria-expanded="true"] .label::before {
+    .card-toggle[aria-expanded="true"] .label::before {
       transform: translateY(-2px) rotate(45deg);
     }
 
