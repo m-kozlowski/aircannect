@@ -240,7 +240,7 @@ struct ReportEventFileQuery {
     SleepDayId sleep_day;
     SourceRevision source_revision;
     uint32_t generation = 0;
-    uint64_t file_size = 0;
+    ReportEventRange range;
     uint32_t event_count = 0;
     char path[AC_STORAGE_PATH_MAX] = {};
 };
@@ -250,6 +250,7 @@ struct ReportNightFailureStatus {
     uint32_t retry_after_ms = 0;
     bool retryable = true;
     bool source_preservation_failed = false;
+    bool missing_input = false;
 
     bool valid() const { return error[0] != '\0'; }
 };

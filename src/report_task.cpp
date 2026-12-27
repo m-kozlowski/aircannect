@@ -119,6 +119,7 @@ struct ReportNightFailureEntry {
     uint32_t retry_at_ms = 0;
     bool retryable = true;
     bool source_preservation_failed = false;
+    bool missing_input = false;
 
     bool valid() const {
         return sleep_day.valid() && source_revision.valid() && error[0];
@@ -324,12 +325,6 @@ NightCatalogRefreshTarget source_change_target(
         target = {};
     }
     return target;
-}
-
-int64_t align_block_start(int64_t timestamp_ms) {
-    int64_t remainder = timestamp_ms % REPORT_SIGNAL_STORE_BLOCK_MS;
-    if (remainder < 0) remainder += REPORT_SIGNAL_STORE_BLOCK_MS;
-    return timestamp_ms - remainder;
 }
 
 }  // namespace
@@ -1678,6 +1673,8 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
             completion.request.artifact.source_revision;
         copy_cstr(entry->error, sizeof(entry->error), completion.error);
         entry->source_preservation_failed = completion.source_preservation_failed;
+        entry->missing_input = completion.executor_error == ReportExecutorError::StorageFailed &&
+            strcmp(completion.error, "read_not_found") == 0;
         entry->retryable =
             strcmp(completion.error, "report_source_expired") != 0 &&
             strcmp(completion.error, "report_source_changed_incomplete") != 0 &&
@@ -1722,7 +1719,10 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
                 continue;
             }
 
-            if ((intent == ReportRequestIntent::LoadMetadata || repairing) && entry.retryable &&
+            const bool waiting_for_input = stored && entry.missing_input &&
+                stored->source_revision != night->source_revision;
+            if ((intent == ReportRequestIntent::LoadMetadata || repairing || waiting_for_input) &&
+                entry.retryable &&
                 deadline_due(last_step_ms, entry.retry_at_ms)) {
                 continue;
             }
@@ -1730,6 +1730,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
             copy_cstr(out.error, sizeof(out.error), entry.error);
             out.retryable = entry.retryable;
             out.source_preservation_failed = entry.source_preservation_failed;
+            out.missing_input = entry.missing_input;
             out.retry_after_ms = entry.retryable
                 ? deadline_remaining(last_step_ms, entry.retry_at_ms) : 0;
             unlock();
@@ -4553,11 +4554,12 @@ ReportNightQuery ReportTask::query_night(SleepDayId sleep_day) const {
     out.outdated = !stored->ready(source->source_revision);
     if (interrupted || (out.outdated && (source->source_flags & NIGHT_CATALOG_SOURCE_EDF) &&
                         (stored->source_flags & NIGHT_CATALOG_SOURCE_EDF))) {
-        // After a failed rebuild the old generation remains readable except
-        // for the marked ranges. Never expose a write still in progress.
+        // The catalog can advance before the first plot is marked. If the
+        // input disappeared, serve the last publication until the retry.
         ReportNightFailureStatus failure;
         if (!runtime_->find_failure(sleep_day, failure, 0) ||
-            (!interrupted && strcmp(failure.error, "report_source_changed_incomplete") != 0)) {
+            (!interrupted && !failure.missing_input &&
+             strcmp(failure.error, "report_source_changed_incomplete") != 0)) {
             out.state = ReportStoreQueryState::StorePending;
             return out;
         }
@@ -4633,29 +4635,16 @@ ReportEventFileQuery ReportTask::query_events(SleepDayId sleep_day) const {
         return out;
     }
 
-    const ReportSignalStoreNightView &view = night.view;
-    const int64_t first_block = align_block_start(view.night.day_start_ms);
-    const int64_t last_block = align_block_start(view.night.day_end_ms - 1);
-    const int64_t block_count =
-        (last_block - first_block) / REPORT_SIGNAL_STORE_BLOCK_MS + 1;
-    size_t file_size = 0;
-    if (block_count <= 0 || block_count > UINT16_MAX ||
-        !ReportSignalStoreEventCodec::file_size(
-            static_cast<uint16_t>(block_count),
-            view.night.event_count,
-            file_size) ||
-        !report_signal_store_events_path(
-            sleep_day, view.night.generation,
-            out.path, sizeof(out.path))) {
+    const auto &published = night.view.night;
+    if (!ReportSignalStoreEventCodec::locate(published, out.path, sizeof(out.path), out.range)) {
         out.state = ReportStoreQueryState::InvalidRange;
         return out;
     }
 
     out.state = ReportStoreQueryState::Ready;
-    out.source_revision = view.night.source_revision;
-    out.generation = view.night.generation;
-    out.file_size = file_size;
-    out.event_count = view.night.event_count;
+    out.source_revision = published.source_revision;
+    out.generation = published.generation;
+    out.event_count = published.event_count;
     return out;
 }
 

@@ -275,6 +275,8 @@ struct ReportSignalStoreNight {
     uint8_t source_flags = 0;
     uint8_t checkpoint_slot = 0;
     bool fixed_signal_headers = false;
+    // Zero selects the standalone event file of an older publication.
+    uint32_t checkpoint_size = 0;
     uint32_t event_count = 0;
     uint32_t requested_signal_mask = 0;
     uint32_t missing_required_signal_mask = 0;
@@ -334,7 +336,6 @@ public:
     uint32_t generation = 0;
     std::shared_ptr<const LargeByteBuffer> metadata;
     ReportSignalStoreNightView metadata_view;
-    std::shared_ptr<const LargeByteBuffer> events;
     std::shared_ptr<const LargeByteBuffer> checkpoint;
     std::shared_ptr<const LargeByteBuffer> histogram;
     StorageWritePayload session_statistics;
@@ -347,13 +348,11 @@ public:
 
 private:
     bool allocate_signals(size_t count);
-    void release_events();
 
     ReportSignalStoreFilePayload *signals_ = nullptr;
     size_t signal_count_ = 0;
 
     friend class ReportSignalStoreBuilder;
-    friend class ReportSignalStoreService;
 };
 
 class ReportSignalStoreNightCodec {
@@ -399,6 +398,15 @@ public:
         uint16_t version);
 
 private:
+    // The builder packs track indexes before releasing its working set.
+    // Freeze that buffer once the checkpoint size is known.
+    friend class ReportSignalStoreBuilder;
+    static std::unique_ptr<LargeByteBuffer> prepare(
+        const ReportSignalStoreNight &night, ReportSignalStoreNightView *view);
+    static std::shared_ptr<const LargeByteBuffer> finish(
+        std::unique_ptr<LargeByteBuffer> bytes, ReportSignalStoreNightView &view,
+        const LargeByteBuffer &checkpoint);
+
     static void encode_header(uint8_t *bytes, size_t total_bytes,
                               const ReportSignalStoreNight &night);
     static ReportSignalStoreMetadata rewrite(
@@ -415,6 +423,14 @@ struct ReportSignalStoreEventFileData {
     uint16_t block_slot_count = 0;
     const ReportEventRecord *events = nullptr;
     size_t event_count = 0;
+};
+
+struct ReportEventRange {
+    size_t offset = 0;
+    size_t length = 0;
+
+    // Events occupy the end of their file in both layouts.
+    size_t file_size() const { return offset + length; }
 };
 
 struct ReportSignalStoreEventFileView {
@@ -446,9 +462,8 @@ public:
     static bool inspect(const uint8_t *bytes,
                         size_t length,
                         ReportSignalStoreEventFileView &view);
-    static bool file_size(uint16_t block_slot_count,
-                          uint32_t event_count,
-                          size_t &size);
+    static bool locate(const ReportSignalStoreNight &night, char *path,
+                       size_t path_size, ReportEventRange &range);
     static bool block(const ReportSignalStoreEventFileView &view,
                       int64_t block_start_ms,
                       uint32_t &first_event,
@@ -456,6 +471,9 @@ public:
     static bool event(const ReportSignalStoreEventFileView &view,
                       size_t index,
                       ReportEventRecord &event);
+
+private:
+    static bool file_size(int64_t block_slot_count, size_t event_count, size_t &size);
 };
 
 bool report_signal_store_night_path(SleepDayId sleep_day,

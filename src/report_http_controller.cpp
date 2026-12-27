@@ -1633,8 +1633,8 @@ void ReportHttpController::send_plot(AsyncWebServerRequest *request) {
         }
 
         pending.kind = PendingKind::Events;
-        pending.response_size = query.file_size;
-        pending.raw_response_size = query.file_size;
+        pending.response_size = query.range.length;
+        pending.raw_response_size = query.range.length;
         pending.source_revision = query.source_revision;
         pending.generation = query.generation;
         pending.generation_owner = query.generation_owner;
@@ -1654,8 +1654,9 @@ void ReportHttpController::send_plot(AsyncWebServerRequest *request) {
         }
 
         command.path = query.path;
-        command.expected_size = query.file_size;
-        command.source_length = query.file_size;
+        command.expected_size = query.range.file_size();
+        command.source_offset = query.range.offset;
+        command.source_length = query.range.length;
     } else if (part == "signal") {
         uint64_t track_index = 0;
         uint64_t from = 0;

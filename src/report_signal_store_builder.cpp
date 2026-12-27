@@ -1625,8 +1625,8 @@ bool ReportSignalStoreBuilder::finish_build(bool *progressed) {
     event_data.block_slot_count = runtime_->block_slot_count;
     event_data.events = runtime_->events;
     event_data.event_count = runtime_->event_count;
-    bundle->events = ReportSignalStoreEventCodec::encode(event_data);
-    if (!bundle->events) {
+    const auto events = ReportSignalStoreEventCodec::encode(event_data);
+    if (!events) {
         failure_reason_ = "report_signal_store_events_encode_failed";
         return false;
     }
@@ -1713,12 +1713,12 @@ bool ReportSignalStoreBuilder::finish_build(bool *progressed) {
         night.tracks = tracks;
     }
 
-    bundle->metadata = ReportSignalStoreNightCodec::encode(
+    auto metadata = ReportSignalStoreNightCodec::prepare(
         night, &bundle->metadata_view);
     Memory::free(tracks);
     Memory::free(sessions);
 
-    if (!bundle->metadata) {
+    if (!metadata) {
         failure_reason_ = "report_signal_store_metadata_encode_failed";
         return false;
     }
@@ -1779,10 +1779,10 @@ bool ReportSignalStoreBuilder::finish_build(bool *progressed) {
     checkpoint.progress_size = progress->size();
     checkpoint.metrics = metrics->data();
     checkpoint.metrics_size = metrics->size();
-    checkpoint.events = bundle->events->data();
-    checkpoint.events_size = bundle->events->size();
+    checkpoint.events = events->data();
+    checkpoint.events_size = events->size();
 
-    // The checkpoint now refers only to owned snapshots and bundle bytes.
+    // The checkpoint now refers only to owned snapshots and event bytes.
     runtime_->clear_work();
 
     bundle->checkpoint = ReportBuildCheckpointCodec::encode(
@@ -1791,6 +1791,9 @@ bool ReportSignalStoreBuilder::finish_build(bool *progressed) {
     if (!bundle->checkpoint) {
         return false;
     }
+
+    bundle->metadata = ReportSignalStoreNightCodec::finish(
+        std::move(metadata), bundle->metadata_view, *bundle->checkpoint);
 
     runtime_->completed = std::move(bundle);
     failure_reason_ = nullptr;

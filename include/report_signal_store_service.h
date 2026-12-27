@@ -13,7 +13,6 @@ namespace aircannect {
 enum class ReportSignalStoreState : uint8_t {
     Idle,
     WritingBlock,
-    PublishingEvents,
     PublishingMetadata,
     Ready,
     Failed,
@@ -118,7 +117,7 @@ public:
         const ReportSignalStoreMetadata &previous = {},
         uint32_t protected_signals = 0);
 
-    // Replace only accepted metadata; signal, event and checkpoint files stay intact.
+    // Replace only accepted metadata. Signal files and checkpoints stay intact.
     OperationAdmission start_metadata(
         ReportSignalStoreMetadata metadata,
         uint32_t operation_generation,
@@ -149,8 +148,6 @@ private:
         SubmitPreservedRead,
         WaitPreservedRead,
         ComparePreservedSamples,
-        SubmitEvents,
-        WaitEvents,
         SubmitCheckpoint,
         WaitCheckpoint,
         SubmitHistogram,
@@ -178,7 +175,7 @@ private:
     void advance_level();
     void finish_blocks();
 
-    // Events and metadata publication
+    // Checkpoint and metadata publication
     StorageWritePayload current_payload() const;
     bool current_path(char *path, size_t path_size) const;
     bool submit_current();
@@ -227,7 +224,8 @@ private:
     size_t read_offset_ = 0;
     uint8_t read_low_byte_ = 0;
     OperationTicket range_ticket_;
-    // Events and metadata publication
+
+    // Checkpoint and metadata publication
     std::shared_ptr<ReportSignalStoreBundle> bundle_;
     ReportSignalStoreMetadata published_metadata_;
     OperationTicket write_ticket_;

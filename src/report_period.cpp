@@ -978,11 +978,10 @@ bool ReportPeriodService::poll() {
             if (!night.available_event_mask) { r.phase = Phase::Finish; return true; }
 
             char path[AC_STORAGE_PATH_MAX];
-            size_t size = 0;
-            if (!ReportSignalStoreEventCodec::file_size(REPORT_SIGNAL_STORE_MAX_BLOCKS,
-                    night.event_count, size) || !report_signal_store_events_path(night.sleep_day,
-                    night.generation, path, sizeof(path)) ||
-                loader_.start(path, size, 1, StorageReadLane::Report, true) != OperationAdmission::Accepted) {
+            ReportEventRange range;
+            if (!ReportSignalStoreEventCodec::locate(night, path, sizeof(path), range) ||
+                loader_.start(path, range.length, 1, StorageReadLane::Report,
+                              range.offset == 0, range.offset) != OperationAdmission::Accepted) {
                 r.fail("session_events_read_rejected");
             } else r.phase = Phase::SessionEventsRead;
             return true;
@@ -1033,7 +1032,9 @@ bool ReportPeriodService::poll() {
         loader_.reset();
         const auto &night = r.metadata.view.night;
         if (!r.bytes) r.fail(status.error[0] ? status.error : "session_events_unavailable");
-        else if (!ReportSignalStoreEventCodec::inspect(r.bytes->data(), r.bytes->size(), r.event_view) ||
+        else if ((night.checkpoint_size && status.file_size != night.checkpoint_size) ||
+                 !ReportSignalStoreEventCodec::inspect(r.bytes->data(), r.bytes->size(), r.event_view) ||
+                 r.event_view.event_count != night.event_count ||
                  r.event_view.sleep_day != night.sleep_day || r.event_view.generation != night.generation ||
                  r.event_view.source_revision != night.data_revision()) r.fail("session_events_changed");
         else r.phase = Phase::SessionEvents;

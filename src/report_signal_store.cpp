@@ -7,6 +7,7 @@
 
 #include "little_endian.h"
 #include "memory_manager.h"
+#include "report_build_checkpoint.h"
 #include "storage_path.h"
 #include "storage_scan_port.h"
 
@@ -129,14 +130,9 @@ bool ReportSignalStoreBundle::allocate_signals(size_t count) {
     return true;
 }
 
-void ReportSignalStoreBundle::release_events() {
-    events.reset();
-}
-
 bool ReportSignalStoreBundle::valid() const {
     if (!sleep_day.valid() || !source_revision.valid() || generation == 0 ||
-        !metadata || !events || (signal_count_ > 0 && !signals_) ||
-        static_cast<bool>(checkpoint) != (checkpoint_slot != 0)) {
+        !metadata || !checkpoint || !checkpoint_slot || (signal_count_ > 0 && !signals_)) {
         return false;
     }
 
@@ -147,13 +143,18 @@ bool ReportSignalStoreBundle::valid() const {
         night.night.source_revision != source_revision ||
         night.night.generation != generation ||
         night.night.track_count != signal_count_ ||
-        night.night.checkpoint_slot != checkpoint_slot) {
+        night.night.checkpoint_slot != checkpoint_slot ||
+        night.night.checkpoint_size != checkpoint->size()) {
         return false;
     }
 
+    ReportBuildCheckpointView state;
+    if (!ReportBuildCheckpointCodec::decode(checkpoint->data(), checkpoint->size(), state) ||
+        !state.matches(night.night)) return false;
+
     ReportSignalStoreEventFileView event_view;
     if (!ReportSignalStoreEventCodec::inspect(
-            events->data(), events->size(), event_view) ||
+            state.events, state.events_size, event_view) ||
         event_view.sleep_day != sleep_day ||
         event_view.source_revision != night.night.data_revision() ||
         event_view.generation != generation ||

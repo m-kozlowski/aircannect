@@ -20,7 +20,6 @@ namespace {
 
 bool publishing_state(ReportSignalStoreState state) {
     return state == ReportSignalStoreState::WritingBlock ||
-           state == ReportSignalStoreState::PublishingEvents ||
            state == ReportSignalStoreState::PublishingMetadata;
 }
 
@@ -264,8 +263,8 @@ OperationAdmission ReportSignalStoreService::start(
     status_.signal_count = bundle_->signal_count();
     status_.signal_index = status_.signal_count;
     phase_ = range_write_port_ ? Phase::SubmitFinish :
-        preservation_ ? Phase::SelectPreservedBlock : Phase::SubmitEvents;
-    status_.state = ReportSignalStoreState::PublishingEvents;
+        preservation_ ? Phase::SelectPreservedBlock : Phase::SubmitCheckpoint;
+    status_.state = ReportSignalStoreState::PublishingMetadata;
     return OperationAdmission::Accepted;
 }
 
@@ -289,10 +288,7 @@ OperationAdmission ReportSignalStoreService::start_metadata(
     bundle->metadata_view = metadata.view;
 
     const auto admitted = start(std::move(bundle), operation_generation, lane);
-    if (admitted == OperationAdmission::Accepted) {
-        phase_ = Phase::SubmitMetadata;
-        status_.state = ReportSignalStoreState::PublishingMetadata;
-    }
+    if (admitted == OperationAdmission::Accepted) phase_ = Phase::SubmitMetadata;
     return admitted;
 }
 
@@ -785,7 +781,7 @@ bool ReportSignalStoreService::finish_writes() {
     if (completion.outcome.disposition != OperationDisposition::Succeeded) {
         fail(completion.error[0] ? completion.error : "report_signal_store_close_failed");
     } else {
-        phase_ = preservation_ ? Phase::SelectPreservedBlock : Phase::SubmitEvents;
+        phase_ = preservation_ ? Phase::SelectPreservedBlock : Phase::SubmitCheckpoint;
     }
     return true;
 }
@@ -795,7 +791,7 @@ bool ReportSignalStoreService::select_preserved_block() {
     if (check.track_index == check.previous.view.night.track_count) {
         LargeObject::destroy(preservation_);
         preservation_ = nullptr;
-        phase_ = Phase::SubmitEvents;
+        phase_ = Phase::SubmitCheckpoint;
         return true;
     }
 
@@ -1055,9 +1051,6 @@ StorageWritePayload ReportSignalStoreService::current_payload() const {
     if (!bundle_) return {};
 
     switch (phase_) {
-        case Phase::SubmitEvents:
-        case Phase::WaitEvents:
-            return {bundle_->events};
         case Phase::SubmitMetadata:
         case Phase::WaitMetadata:
             return {bundle_->metadata};
@@ -1084,13 +1077,6 @@ bool ReportSignalStoreService::current_path(
     if (!bundle_) return false;
 
     switch (phase_) {
-        case Phase::SubmitEvents:
-        case Phase::WaitEvents:
-            return report_signal_store_events_path(
-                bundle_->sleep_day,
-                bundle_->generation,
-                path,
-                path_size);
         case Phase::SubmitMetadata:
         case Phase::WaitMetadata:
             return report_signal_store_night_path(
@@ -1136,9 +1122,6 @@ bool ReportSignalStoreService::submit_current() {
 
     write_ticket_ = submission.ticket;
     switch (phase_) {
-        case Phase::SubmitEvents:
-            phase_ = Phase::WaitEvents;
-            break;
         case Phase::SubmitMetadata:
             phase_ = Phase::WaitMetadata;
             break;
@@ -1178,12 +1161,6 @@ bool ReportSignalStoreService::finish_current() {
     status_.bytes_written += completion.bytes_written;
 
     switch (phase_) {
-        case Phase::WaitEvents:
-            bundle_->release_events();
-            phase_ = bundle_->checkpoint ? Phase::SubmitCheckpoint
-                                         : Phase::SubmitMetadata;
-            status_.state = ReportSignalStoreState::PublishingMetadata;
-            break;
         case Phase::WaitCheckpoint:
             bundle_->checkpoint.reset();
             phase_ = bundle_->histogram ? Phase::SubmitHistogram : Phase::SubmitMetadata;
@@ -1254,13 +1231,11 @@ bool ReportSignalStoreService::poll() {
             return finish_preserved_read();
         case Phase::ComparePreservedSamples:
             return compare_preserved_samples();
-        case Phase::SubmitEvents:
         case Phase::SubmitCheckpoint:
         case Phase::SubmitHistogram:
         case Phase::SubmitMetadata:
         case Phase::SubmitSessionStatistics:
             return submit_current();
-        case Phase::WaitEvents:
         case Phase::WaitCheckpoint:
         case Phase::WaitHistogram:
         case Phase::WaitMetadata:

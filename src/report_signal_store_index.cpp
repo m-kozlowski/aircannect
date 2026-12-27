@@ -5,6 +5,7 @@
 
 #include "checked_size.h"
 #include "little_endian.h"
+#include "report_build_checkpoint.h"
 #include "report_signal_tile.h"
 
 namespace aircannect {
@@ -34,6 +35,7 @@ constexpr size_t EVENT_BITMAP_OFFSET = 48;
 // summary and payload have different revisions needs the v8 trailer.
 constexpr uint16_t NIGHT_BASE_VERSION = 7;
 constexpr size_t PAYLOAD_REVISION_BYTES = 8;
+constexpr size_t CHECKPOINT_SIZE_OFFSET = ReportSignalStoreNightCodec::LeakDurationOffset + 20;
 
 void put_i32(uint8_t *out, int32_t value) {
     put_le32(out, static_cast<uint32_t>(value));
@@ -253,9 +255,6 @@ bool event_data_valid(const ReportSignalStoreEventFileData &data) {
     if (!data.sleep_day.valid() || !data.source_revision.valid() ||
         data.generation == 0 || data.first_block_start_ms <= 0 ||
         (data.first_block_start_ms % REPORT_SIGNAL_STORE_BLOCK_MS) != 0 ||
-        data.block_slot_count == 0 ||
-        data.block_slot_count > REPORT_SIGNAL_STORE_MAX_BLOCKS ||
-        data.event_count > UINT32_MAX ||
         (data.event_count > 0 && !data.events)) {
         return false;
     }
@@ -381,6 +380,7 @@ void ReportSignalStoreNightCodec::encode_header(
     put_le32(bytes + 212, night.events.csr);
     put_le64(bytes + 224, night.rejected_source_revision.value());
     encode_night_details(bytes, night);
+    put_le32(bytes + CHECKPOINT_SIZE_OFFSET, night.checkpoint_size);
 
     if (night.payload_revision.valid()) {
         put_le64(bytes + total_bytes - PAYLOAD_REVISION_BYTES, night.payload_revision.value());
@@ -390,6 +390,12 @@ void ReportSignalStoreNightCodec::encode_header(
 std::shared_ptr<const LargeByteBuffer> ReportSignalStoreNightCodec::encode(
     const ReportSignalStoreNight &night,
     ReportSignalStoreNightView *view) {
+    auto bytes = prepare(night, view);
+    return bytes ? LargeByteBuffer::freeze(std::move(bytes)) : nullptr;
+}
+
+std::unique_ptr<LargeByteBuffer> ReportSignalStoreNightCodec::prepare(
+    const ReportSignalStoreNight &night, ReportSignalStoreNightView *view) {
     if (view) *view = {};
     size_t indexed_tracks;
     if (!night_data_valid(night) || !sessions_valid(night) ||
@@ -449,7 +455,15 @@ std::shared_ptr<const LargeByteBuffer> ReportSignalStoreNightCodec::encode(
         view->presence_base = bytes;
     }
 
-    return LargeByteBuffer::freeze(std::move(output));
+    return output;
+}
+
+std::shared_ptr<const LargeByteBuffer> ReportSignalStoreNightCodec::finish(
+    std::unique_ptr<LargeByteBuffer> bytes, ReportSignalStoreNightView &view,
+    const LargeByteBuffer &checkpoint) {
+    view.night.checkpoint_size = checkpoint.size();
+    put_le32(bytes->data() + CHECKPOINT_SIZE_OFFSET, view.night.checkpoint_size);
+    return LargeByteBuffer::freeze(std::move(bytes));
 }
 
 bool ReportSignalStoreNightCodec::decode(
@@ -538,6 +552,9 @@ bool ReportSignalStoreNightCodec::decode(
     night.checkpoint_slot = bytes[70];
     night.fixed_signal_headers = version >= NIGHT_BASE_VERSION &&
         bytes[71] == ReportSignalStoreFileCodec::Version;
+    if (version >= NIGHT_BASE_VERSION) {
+        night.checkpoint_size = get_le32(bytes + CHECKPOINT_SIZE_OFFSET);
+    }
     if (night.checkpoint_slot > 2) return false;
     night.event_count = get_le32(bytes + 72);
     night.requested_signal_mask = get_le32(bytes + 80);
@@ -821,18 +838,9 @@ ReportSignalStoreMetadata::ReportSignalStoreMetadata(
 
 std::shared_ptr<const LargeByteBuffer> ReportSignalStoreEventCodec::encode(
     const ReportSignalStoreEventFileData &data) {
-    if (!event_data_valid(data)) return {};
-
-    size_t total_bytes = HeaderBytes;
-    if (!CheckedSize::add_array(total_bytes,
-                                data.block_slot_count,
-                                BlockDirectoryBytes) ||
-        !CheckedSize::add_array(total_bytes,
-                                data.event_count,
-                                EventBytes) ||
-        total_bytes > UINT32_MAX) {
-        return {};
-    }
+    size_t total_bytes;
+    if (!file_size(data.block_slot_count, data.event_count, total_bytes) ||
+        !event_data_valid(data)) return {};
 
     std::unique_ptr<LargeByteBuffer> output =
         LargeByteBuffer::allocate(total_bytes);
@@ -913,22 +921,11 @@ bool ReportSignalStoreEventCodec::inspect(
     memcpy(view.present_blocks,
            bytes + EVENT_BITMAP_OFFSET,
            REPORT_SIGNAL_STORE_BLOCK_BITMAP_BYTES);
+    size_t expected;
     if (!view.sleep_day.valid() || !view.source_revision.valid() ||
         view.generation == 0 || view.first_block_start_ms <= 0 ||
         (view.first_block_start_ms % REPORT_SIGNAL_STORE_BLOCK_MS) != 0 ||
-        view.block_slot_count == 0 ||
-        view.block_slot_count > REPORT_SIGNAL_STORE_MAX_BLOCKS) {
-        view = {};
-        return false;
-    }
-
-    size_t expected = HeaderBytes;
-    if (!CheckedSize::add_array(expected,
-                                view.block_slot_count,
-                                BlockDirectoryBytes) ||
-        !CheckedSize::add_array(expected,
-                                view.event_count,
-                                EventBytes) ||
+        !file_size(view.block_slot_count, view.event_count, expected) ||
         expected != length) {
         view = {};
         return false;
@@ -983,16 +980,35 @@ bool ReportSignalStoreEventCodec::inspect(
 }
 
 bool ReportSignalStoreEventCodec::file_size(
-    uint16_t block_slot_count,
-    uint32_t event_count,
-    size_t &size) {
+    int64_t block_slot_count, size_t event_count, size_t &size) {
     size = HeaderBytes;
     return block_slot_count > 0 &&
-           block_slot_count <= REPORT_SIGNAL_STORE_MAX_BLOCKS &&
+           block_slot_count <= static_cast<int64_t>(REPORT_SIGNAL_STORE_MAX_BLOCKS) &&
            CheckedSize::add_array(
                size, block_slot_count, BlockDirectoryBytes) &&
            CheckedSize::add_array(size, event_count, EventBytes) &&
            size <= UINT32_MAX;
+}
+
+bool ReportSignalStoreEventCodec::locate(
+    const ReportSignalStoreNight &night, char *path, size_t path_size, ReportEventRange &range) {
+    range = {};
+    const auto first = night.day_start_ms / REPORT_SIGNAL_STORE_BLOCK_MS;
+    const auto last = (night.day_end_ms - 1) / REPORT_SIGNAL_STORE_BLOCK_MS;
+    if (!file_size(last - first + 1, night.event_count, range.length)) return false;
+
+    if (!night.checkpoint_size) {
+        return report_signal_store_events_path(night.sleep_day, night.generation, path, path_size);
+    }
+
+    const size_t prefix = ReportBuildCheckpointCodec::HeaderBytes +
+        night.track_count * ReportBuildCheckpointCodec::TrackBytes;
+    if (night.checkpoint_size > ReportBuildCheckpointCodec::MaxBytes ||
+        night.checkpoint_size < prefix || range.length > night.checkpoint_size - prefix) return false;
+
+    range.offset = night.checkpoint_size - range.length;
+    return report_build_checkpoint_path(
+        night.sleep_day, night.generation, night.checkpoint_slot, path, path_size);
 }
 
 bool ReportSignalStoreEventCodec::block(
