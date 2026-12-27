@@ -68,20 +68,22 @@ bool AerivueBatch::select(const char *date, const char *oximetry_source) {
     return true;
 }
 
-bool AerivueBatch::add(const char *path, const char *name, uint64_t offset) {
-    if (!path || !belongs_to_batch(*this, path)) return false;
-    const auto *local = storage_basename_from_path(path);
-    if (!name) name = local;
-    if (!storage_valid_child_name(name) || strchr(name, '"') || strlen(name) >= AC_STORAGE_NAME_MAX ||
-        (!oximetry() && (offset || strcmp(name, local)))) return false;
+bool AerivueBatch::add(const char *local_path, const char *upload_name, uint64_t offset) {
+    if (!local_path || !belongs_to_batch(*this, local_path)) return false;
+
+    const auto *local = storage_basename_from_path(local_path);
+    if (!upload_name) upload_name = local;
+    if (!storage_valid_child_name(upload_name) || strchr(upload_name, '"') ||
+        strlen(upload_name) >= AC_STORAGE_NAME_MAX ||
+        (!oximetry() && (offset || strcmp(upload_name, local)))) return false;
 
     for (const auto &file : files) {
-        if (!strcmp(file.path, path) || (oximetry() && !strcmp(file.name, name))) return false;
+        if (!strcmp(path(file), local_path) || (oximetry() && !strcmp(name(file), upload_name))) return false;
     }
 
+    const auto location = paths.file(local_path, upload_name);
     auto &file = files.emplace_back();
-    copy_cstr(file.path, sizeof(file.path), path);
-    copy_cstr(file.name, sizeof(file.name), name);
+    file.location = location;
     file.offset = offset;
     return true;
 }
@@ -92,8 +94,9 @@ void AerivueBatch::folder(const File &file, char (&out)[AC_STORAGE_PATH_MAX]) co
         return;
     }
 
-    const size_t length = strrchr(file.path, '/') - file.path;
-    if (length) memcpy(out, file.path + 1, length - 1);
+    const char *local = path(file);
+    const size_t length = strrchr(local, '/') - local;
+    if (length) memcpy(out, local + 1, length - 1);
     out[length ? length - 1 : 0] = 0;
 }
 
@@ -118,7 +121,7 @@ void AerivueImport::finish(const AerivueImportResult &result) {
             }
             file.reason = "missing_cpap_result";
         } else {
-            const auto *match = result.recording(file.name);
+            const auto *match = result.recording(batch.name(file));
             if (match && match->imported) {
                 file.outcome = Outcome::Confirmed;
                 continue;
@@ -139,8 +142,8 @@ void AerivueImport::finish(const AerivueImportResult &result) {
 AerivueText AerivueImport::rejection_key(const AerivueBatch::File *file) const {
     // An individual refusal follows the file. Failure of an entire import
     // must not exclude common files such as STR.edf from a different night.
-    const auto version = [](const AerivueBatch::File &item) {
-        const auto digest = StorageDayReceipt::file_digest(item.path, item.hash);
+    const auto version = [this](const AerivueBatch::File &item) {
+        const auto digest = StorageDayReceipt::file_digest(batch.path(item), item.hash);
         // A file over the size limit has no content hash.
         return *item.hash ? digest : digest ^ (item.size - item.offset);
     };
@@ -170,8 +173,8 @@ std::shared_ptr<const LargeByteBuffer> AerivueImport::encode(const char *account
     auto list = doc["files"].to<JsonArray>();
     for (const auto &file : batch.files) {
         auto row = list.add<JsonObject>();
-        row["path"] = file.path;
-        row["name"] = file.name;
+        row["path"] = batch.path(file);
+        row["name"] = batch.name(file);
         row["offset"] = file.offset;
         row["size"] = file.size;
         row["mtime"] = file.modified;

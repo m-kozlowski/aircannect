@@ -1,10 +1,11 @@
 #pragma once
 
 #include <memory>
-#include <stddef.h>
 #include <stdint.h>
+#include <vector>
 
 #include "large_byte_buffer.h"
+#include "storage_export_paths.h"
 #include "storage_path.h"
 
 namespace aircannect {
@@ -14,12 +15,15 @@ class StorageExportInventoryView;
 class StorageExportStateBatch {
 public:
     void clear();
-    bool add(const char *state_path,
-             const char *local_path,
-             uint64_t size,
-             uint64_t mtime);
+    bool empty() const { return entries_.empty(); }
 
-    bool empty() const { return count_ == 0; }
+    // Copy transient paths, or borrow offsets from one import that
+    // remains alive until the receipts are flushed or cleared.
+    bool add(const char *state_path, const char *local_path,
+             uint64_t size, uint64_t mtime);
+    bool add(const char *state_path, const StorageExportPaths &paths,
+             StorageExportPaths::Offset local_path, uint64_t size, uint64_t mtime);
+
     const char *first_state_path() const;
     std::shared_ptr<const LargeByteBuffer> build_file(
         const StorageExportInventoryView &inventory,
@@ -28,19 +32,19 @@ public:
 
 private:
     struct Entry {
-        char state_path[AC_STORAGE_PATH_MAX] = {};
-        char local_path[AC_STORAGE_PATH_MAX] = {};
-        uint64_t size = 0;
-        uint64_t mtime = 0;
+        StorageExportPaths::Offset state;
+        StorageExportPaths::Offset local;
+        uint64_t size;
+        uint64_t mtime;
     };
 
-    bool reserve(size_t needed);
-    Entry *entries();
-    const Entry *entries() const;
+    const char *local_path(const Entry &entry) const;
+    bool store(const char *state_path, const char *path, uint64_t size, uint64_t mtime,
+               const StorageExportPaths *source, StorageExportPaths::Offset offset);
 
-    std::unique_ptr<LargeByteBuffer> entries_buffer_;
-    size_t count_ = 0;
-    size_t capacity_ = 0;
+    StorageExportPaths owned_;
+    const StorageExportPaths *import_ = nullptr;
+    std::vector<Entry, LargeAllocator<Entry>> entries_;
 };
 
 }  // namespace aircannect

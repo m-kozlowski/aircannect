@@ -20,6 +20,7 @@
 #include "sleephq_sync_file.h"
 #include "storage_atomic_write_port.h"
 #include "storage_export_inventory_session.h"
+#include "storage_export_paths.h"
 #include "storage_export_plan.h"
 #include "storage_export_planner.h"
 #include "storage_export_state_batch.h"
@@ -191,19 +192,23 @@ private:
     };
 
     struct StagedFile {
-        char path[AC_STORAGE_PATH_MAX] = {};
-        char state_path[AC_SLEEPHQ_SYNC_STATE_PATH_MAX] = {};
-        char upload_name[SleepHqOximetryPlan::UploadNameSize] = {};
-        char content_hash[AC_SLEEPHQ_CONTENT_HASH_MAX] = {};
         uint64_t size = 0;
         uint64_t mtime = 0;
-        uint32_t import_id = 0;
+        StorageExportPaths::File location;
+        StorageExportPaths::Offset receipt;
+        char content_hash[AC_SLEEPHQ_CONTENT_HASH_MAX] = {};
         bool remote_present = false;
         bool confirmed = false;
+    };
 
-        const char *remote_name() const {
-            return upload_name[0] ? upload_name : storage_basename_from_path(path);
-        }
+    struct StagedFiles {
+        StorageExportPaths paths;
+        std::vector<StagedFile, LargeAllocator<StagedFile>> files;
+
+        StagedFile *add(const char *path, const char *state_path, const char *name);
+        const char *path(const StagedFile &file) const { return paths[file.location.path]; }
+        const char *name(const StagedFile &file) const { return paths[file.location.name]; }
+        const char *state_path(const StagedFile &file) const { return paths[file.receipt]; }
     };
 
     using DeferredFiles = std::vector<SleepHqSyncFileState, LargeAllocator<SleepHqSyncFileState>>;
@@ -221,11 +226,7 @@ private:
         char rebuild_day[9]{};
         std::shared_ptr<const StorageExportInventory> inventory;
         DeferredFiles deferred;
-        StagedFile *files = nullptr;
-        size_t count = 0;
-        size_t capacity = 0;
-
-        ~WaitingImport() { Memory::free(files); }
+        StagedFiles staged;
     };
 
     struct FileWarning {
@@ -359,7 +360,6 @@ private:
     bool prepare_done_marker_locked();
     void continue_after_state_flush_locked();
     uint32_t next_storage_generation_locked();
-    bool reserve_staged_locked(size_t needed);
     bool add_staged_locked(const char *hash);
     void clear_staged_locked();
     ExportStep finish_upload_locked(const SleepHqUploadResult &upload);
@@ -464,9 +464,7 @@ private:
     bool import_batch_active_ = false;
     std::shared_ptr<WaitingImport> waiting_import_;
     SleepHqSyncFile current_file_;
-    StagedFile *staged_ = nullptr;
-    size_t staged_count_ = 0;
-    size_t staged_capacity_ = 0;
+    StagedFiles staged_;
     SleepHqRemoteFileCache remote_files_;
     char remote_file_prefix_[AC_STORAGE_PATH_MAX] = {};
     // Hashes are indexed by the immutable inventory used for this probe.

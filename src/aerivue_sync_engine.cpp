@@ -229,7 +229,7 @@ ExportStep AerivueSyncEngine::next(Work work) {
         const auto &files = journal_.batch.files;
         while (cursor_ < files.size() && files[cursor_].outcome != Outcome::Pending) ++cursor_;
         copy_cstr(status_.current_path, sizeof(status_.current_path),
-                  cursor_ < files.size() ? files[cursor_].path : "");
+                  cursor_ < files.size() ? journal_.batch.path(files[cursor_]) : "");
     }
     return ExportStep::Working;
 }
@@ -825,13 +825,13 @@ ExportStep AerivueSyncEngine::inventory() {
 
 const StorageExportInventory &AerivueSyncEngine::owner(const File &file) const {
     const bool daily = journal_.batch.oximetry() ||
-        storage_export_path_starts_with(file.path, AC_STORAGE_EXPORT_DATALOG_PREFIX);
+        storage_export_path_starts_with(journal_.batch.path(file), AC_STORAGE_EXPORT_DATALOG_PREFIX);
     return daily ? *inventory_.datalog_day() : *inventory_.catalog();
 }
 
 void AerivueSyncEngine::configure_stream(StorageStreamReader &reader, const File &file) {
     StorageStreamCommand cmd;
-    cmd.path = file.path;
+    cmd.path = journal_.batch.path(file);
     cmd.expected_size = file.size;
     cmd.expected_modified = file.modified;
     cmd.verification = StorageStreamVerification::SizeAndModified;
@@ -846,7 +846,7 @@ bool AerivueSyncEngine::hash_file(const File &file, char (&hash)[33]) {
     ExportUploadReader reader(stream, op);
 
     return stream.open(op, error_, sizeof(error_)) &&
-           reader.compute_content_hash(file.name, hash, sizeof(hash), error_, sizeof(error_));
+           reader.compute_content_hash(journal_.batch.name(file), hash, sizeof(hash), error_, sizeof(error_));
 }
 
 ExportStep AerivueSyncEngine::inspect() {
@@ -879,7 +879,7 @@ ExportStep AerivueSyncEngine::inspect() {
         const auto key = journal_.rejection_key();
         if (key.empty()) return fail("submission_key_invalid");
         for (const auto &file : files) {
-            const auto *rejected = owner(file).rejected_file(file.path);
+            const auto *rejected = owner(file).rejected_file(batch.path(file));
             if (rejected && key == rejected->key) {
                 note_saved_refusal(*rejected);
                 return next(saved_ ? Work::Remove : Work::Select);
@@ -903,7 +903,7 @@ ExportStep AerivueSyncEngine::inspect() {
 
     const auto &snapshot = owner(file);
     StorageExportInventoryEntryView entry;
-    const bool present = snapshot.find_file(file.path, entry) && entry.info.size >= file.offset;
+    const bool present = snapshot.find_file(batch.path(file), entry) && entry.info.size >= file.offset;
     const bool same = present && file.size == entry.info.size && file.modified == entry.info.mtime;
 
     if (!preparing_) {
@@ -937,7 +937,7 @@ ExportStep AerivueSyncEngine::inspect() {
         return fail(error_);
     }
 
-    const auto *rejected = snapshot.rejected_file(file.path);
+    const auto *rejected = snapshot.rejected_file(batch.path(file));
     if (rejected && journal_.rejection_key(&file) == rejected->key) {
         note_saved_refusal(*rejected);
         return ExportStep::Working;
@@ -947,7 +947,7 @@ ExportStep AerivueSyncEngine::inspect() {
     changed_ |= !entry.local_state_complete;
 
     // FAT timestamps can hide rewrites. Refresh a receipt without a hash once.
-    if (!strcmp(file.path, "/STR.edf")) {
+    if (!strcmp(batch.path(file), "/STR.edf")) {
         changed_ |= strcmp(file.hash, snapshot.str_content_hash()) != 0;
     }
 
@@ -980,7 +980,7 @@ ExportStep AerivueSyncEngine::upload() {
     ExportUploadReader reader(stream, op);
     ExportUpload request;
     request.path = folder;
-    request.name = file.name;
+    request.name = journal_.batch.name(file);
     request.size = length;
     request.content_hash = file.hash;
     request.operation = &op;
@@ -1049,19 +1049,20 @@ ExportStep AerivueSyncEngine::verify_missing() {
 }
 
 ExportStep AerivueSyncEngine::receipts() {
-    auto &files = journal_.batch.files;
+    auto &batch = journal_.batch;
+    auto &files = batch.files;
     while (cursor_ < files.size() && !files[cursor_].included) ++cursor_;
     if (cursor_ == files.size()) return next(Work::Remove);
 
     const auto &first = files[cursor_];
     const auto &snapshot = owner(first);
-    if (!storage_export_build_state_path(state_dir_, first.path, receipt_path_, sizeof(receipt_path_))) {
+    if (!storage_export_build_state_path(state_dir_, batch.path(first), receipt_path_, sizeof(receipt_path_))) {
         return fail("receipt_path_invalid");
     }
 
     // One replacement per day or common file. Preserve unrelated negative
     // receipts, just as StorageExportStateBatch preserves positive ones.
-    StorageExportStateBatch batch;
+    StorageExportStateBatch receipts;
     LargeTextBuffer header;
     const auto belongs = [&](const char *path) {
         char other[AC_STORAGE_PATH_MAX];
@@ -1074,24 +1075,27 @@ ExportStep AerivueSyncEngine::receipts() {
         if (!snapshot.entry(rejected.source_index, entry)) return fail("receipt_source_missing");
         if (!belongs(entry.path)) continue;
 
-        const auto replaces = [&](const File &f) { return f.included && !strcmp(f.path, entry.path); };
+        const auto replaces = [&](const File &f) {
+            return f.included && !strcmp(batch.path(f), entry.path);
+        };
         if (std::none_of(files.begin(), files.end(), replaces)) header += rejected.record.c_str();
     }
 
     const auto failed_import = journal_.phase == Phase::Failed
         ? journal_.rejection_key() : AerivueText{};
     for (auto &file : files) {
-        if (!file.included || !belongs(file.path)) continue;
+        const char *path = batch.path(file);
+        if (!file.included || !belongs(path)) continue;
         file.included = false;
 
         if (file.outcome == Outcome::Confirmed) {
-            if (!strcmp(file.path, "/STR.edf")) {
+            if (!strcmp(path, "/STR.edf")) {
                 header += "str_hash\t";
                 header += file.hash;
                 header += '\n';
             }
 
-            if (!batch.add(receipt_path_, file.path, file.size, file.modified)) {
+            if (!receipts.add(receipt_path_, batch.paths, file.location.path, file.size, file.modified)) {
                 return fail("receipt_alloc_failed");
             }
             ++status_.files_uploaded;
@@ -1110,17 +1114,17 @@ ExportStep AerivueSyncEngine::receipts() {
             header += '\t';
         }
 
-        header += file.path;
+        header += path;
         header += "\n{";
         json_add_string(header, "id", journal_.id.text, false);
         json_add_string(header, "status", journal_.phase_name());
-        json_add_string(header, "name", file.name);
+        json_add_string(header, "name", batch.name(file));
         json_add_string(header, "reason", file.reason.c_str());
         header += "}\n";
     }
 
     if (header.overflowed()) return fail("receipt_alloc_failed");
-    writing_ = batch.build_file(snapshot, receipt_path_, header.c_str());
+    writing_ = receipts.build_file(snapshot, receipt_path_, header.c_str());
     if (!writing_) return fail("receipt_build_failed");
     return persist();
 }

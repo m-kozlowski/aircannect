@@ -719,15 +719,8 @@ void SleepHqSyncEngine::clear_current_file_locked() {
 }
 
 void SleepHqSyncEngine::clear_staged_locked() {
-    if (staged_) {
-        for (size_t i = 0; i < staged_capacity_; ++i) {
-            staged_[i].~StagedFile();
-        }
-        Memory::free(staged_);
-    }
-    staged_ = nullptr;
-    staged_count_ = 0;
-    staged_capacity_ = 0;
+    state_batch_.clear();
+    staged_ = {};
 }
 
 void SleepHqSyncEngine::clear_remote_files_locked() {
@@ -951,7 +944,6 @@ void SleepHqSyncEngine::reset_run_locked(bool keep_status) {
     probed_inventory_.reset();
     decltype(probed_hashes_)().swap(probed_hashes_);
     reset_remote_reconcile_locked();
-    state_batch_.clear();
     state_io_.reset();
     rebuild_marker_file_.reset();
     reset_inflight_reader_locked();
@@ -1285,15 +1277,16 @@ bool SleepHqSyncEngine::reconcile_submission_day_locked() {
     if (!accept(submission_day_) || !accept(pending_done_day_) || !accept(pending_rebuild_day_))
         return false;
 
-    for (size_t i = 0; i < staged_count_; ++i) {
+    for (const auto &file : staged_.files) {
+        const char *path = staged_.path(file);
         char file_day[9]{};
         if (oximetry_source_) {
             std::string_view source, suffix;
-            if (!oximetry_archive_path(staged_[i].path, source, suffix) ||
+            if (!oximetry_archive_path(path, source, suffix) ||
                 source != oximetry_source_ || suffix.size() < 9 || suffix[8] != '/') return false;
             suffix.copy(file_day, 8);
             if (!storage_export_is_datalog_day_name(file_day)) return false;
-        } else if (!storage_export_datalog_day_from_descendant(staged_[i].path, file_day, sizeof(file_day))) {
+        } else if (!storage_export_datalog_day_from_descendant(path, file_day, sizeof(file_day))) {
             continue;
         }
         if (!accept(file_day)) return false;
@@ -1321,10 +1314,11 @@ bool SleepHqSyncEngine::ensure_submission_key_locked() {
     if (!identify_submission_day_locked()) return false;
 
     uint64_t digest = 0;
-    for (size_t i = 0; i < staged_count_; ++i) {
+    for (const auto &file : staged_.files) {
+        const char *path = staged_.path(file);
         char day[9]{};
-        if (oximetry_source_ || storage_export_datalog_day_from_descendant(staged_[i].path, day, sizeof(day)))
-            digest += StorageDayReceipt::file_digest(staged_[i].path, staged_[i].content_hash);
+        if (oximetry_source_ || storage_export_datalog_day_from_descendant(path, day, sizeof(day)))
+            digest += StorageDayReceipt::file_digest(path, file.content_hash);
     }
 
     return set_submission_key_locked(digest, legacy);
@@ -1353,10 +1347,11 @@ bool SleepHqSyncEngine::remember_rejected_day_locked() try {
     if (!identify_submission_day_locked()) return false;
 
     if (oximetry_source_) {
-        if (!staged_count_ || !*submission_key_) return false;
+        if (staged_.files.empty() || !*submission_key_) return false;
         // SleepHQ reports the outcome of the whole import. Only a single
         // recording can be blamed unambiguously. Replan this source/day.
-        if (staged_count_ == 1 && !update_file_warning(rejected_recordings_, staged_[0].path, submission_day_))
+        if (staged_.files.size() == 1 &&
+            !update_file_warning(rejected_recordings_, staged_.path(staged_.files.front()), submission_day_))
             return false;
 
         replan_after_import_ = true;
@@ -1395,9 +1390,7 @@ void SleepHqSyncEngine::exchange_import_locked() {
 
     inventory_session_.swap_datalog_day(other.inventory);
     deferred_files_.swap(other.deferred);
-    std::swap(staged_, other.files);
-    std::swap(staged_count_, other.count);
-    std::swap(staged_capacity_, other.capacity);
+    std::swap(staged_, other.staged);
 
     alternate_inflight_ = !alternate_inflight_;
     status_.import_status[0] = 0;
@@ -1420,17 +1413,14 @@ void SleepHqSyncEngine::overlap_next_day_locked() {
 
     try {
         waiting_import_ = std::allocate_shared<WaitingImport>(LargeAllocator<WaitingImport>());
+        waiting_import_->staged.files.reserve(8);
     } catch (const std::bad_alloc &) {
+        // Keep the current import active if a second file list cannot fit.
+        waiting_import_.reset();
         return;
     }
 
     exchange_import_locked();
-    if (!reserve_staged_locked(1)) {
-        // No room for a second file list. The planner has not advanced.
-        exchange_import_locked();
-        return;
-    }
-
     if (check_other_journal_) {
         check_other_journal_ = false;
         reset_inflight_reader_locked();
@@ -1465,7 +1455,6 @@ void SleepHqSyncEngine::complete_import_batch_reset_locked() {
     discarded_done_ = check_rejected_receipt_ = false;
     clear_current_file_locked();
     clear_staged_locked();
-    state_batch_.clear();
     staged_validation_index_ = 0;
     status_.import_id = 0;
     status_.import_status[0] = '\0';
@@ -1544,7 +1533,7 @@ bool SleepHqSyncEngine::next_file_locked() {
         case StorageExportPlannerResult::Item:
             if (oximetry_source_) {
                 if (item.kind == StorageExportPlannerItemKind::DatalogDayComplete) {
-                    if (status_.import_id && staged_count_ && !replan_after_import_)
+                    if (status_.import_id && !staged_.files.empty() && !replan_after_import_)
                         phase_ = WorkPhase::ProcessImport;
                     return true;
                 }
@@ -1613,7 +1602,7 @@ bool SleepHqSyncEngine::next_file_locked() {
             return true;
         }
         case StorageExportPlannerResult::Done:
-            if (oximetry_source_ && !staged_count_) {
+            if (oximetry_source_ && staged_.files.empty()) {
                 // An interrupted create may have reserved an empty remote import.
                 // Keep its journal for a later eligible file, never process it empty.
                 status_.import_id = 0;
@@ -1806,7 +1795,7 @@ std::shared_ptr<const LargeByteBuffer> SleepHqSyncEngine::build_oximetry_receipt
         StorageExportInventoryEntryView entry;
         if (!day.entry(rejected.source_index, entry)) return {};
         const auto *file = find_staged_locked(entry.path);
-        if (file && (file->confirmed || (failure && staged_count_ == 1))) continue;
+        if (file && (file->confirmed || (failure && staged_.files.size() == 1))) continue;
         header += rejected.record;
     }
 
@@ -1892,9 +1881,10 @@ ExportStep SleepHqSyncEngine::step_write_rejection_locked() {
     char prefix[AC_STORAGE_PATH_MAX + StorageDayReceipt::SubmissionKeySize + 16];
     if (!oximetry_source_) {
         snprintf(prefix, sizeof(prefix), "failed\t%s\n", submission_key_);
-    } else if (staged_count_ == 1) {
-        snprintf(prefix, sizeof(prefix), "failed_file\t%s\t%s\n", submission_key_, staged_[0].path);
-        details["file"] = staged_[0].remote_name();
+    } else if (staged_.files.size() == 1) {
+        const auto &file = staged_.files.front();
+        snprintf(prefix, sizeof(prefix), "failed_file\t%s\t%s\n", submission_key_, staged_.path(file));
+        details["file"] = staged_.name(file);
     } else {
         copy_cstr(prefix, sizeof(prefix), "split\n");
     }
@@ -1948,11 +1938,10 @@ bool SleepHqSyncEngine::staged_contains_locked(const char *path,
                                             uint64_t size,
                                             uint64_t mtime) const {
     if (!path) return false;
-    for (size_t i = 0; i < staged_count_; ++i) {
-        const StagedFile &entry = staged_[i];
+    for (const auto &entry : staged_.files) {
         if (entry.mtime != 0 && entry.size == size &&
             entry.mtime == mtime &&
-            strcmp(entry.path, path) == 0) {
+            strcmp(staged_.path(entry), path) == 0) {
             return true;
         }
     }
@@ -1961,21 +1950,20 @@ bool SleepHqSyncEngine::staged_contains_locked(const char *path,
 
 SleepHqSyncEngine::StagedFile *
 SleepHqSyncEngine::find_staged_locked(const char *path) {
-    for (size_t i = 0; i < staged_count_; ++i) {
-        if (strcmp(staged_[i].path, path) == 0) return &staged_[i];
+    for (auto &entry : staged_.files) {
+        if (strcmp(staged_.path(entry), path) == 0) return &entry;
     }
     return nullptr;
 }
 
 bool SleepHqSyncEngine::merge_import_files_locked(
-    const SleepHqRemoteFileCache &files) {
+    const SleepHqRemoteFileCache &files) try {
     SleepHqRemoteFile file;
     for (size_t i = 0; files.get(i, file); ++i) {
         if (oximetry_source_ && !legacy_oximetry_journal_) {
             bool matched = false;
-            for (size_t j = 0; j < staged_count_; ++j) {
-                auto &entry = staged_[j];
-                if (entry.size != file.size || strcmp(entry.remote_name(), file.name) ||
+            for (auto &entry : staged_.files) {
+                if (entry.size != file.size || strcmp(staged_.name(entry), file.name) ||
                     strcmp(entry.content_hash, file.content_hash)) continue;
                 entry.remote_present = true;
                 matched = true;
@@ -2011,15 +1999,13 @@ bool SleepHqSyncEngine::merge_import_files_locked(
 
         StagedFile *entry = find_staged_locked(path);
         if (!entry) {
-            if (!reserve_staged_locked(staged_count_ + 1)) return false;
-            entry = &staged_[staged_count_++];
-            *entry = {};
-            copy_cstr(entry->path, sizeof(entry->path), path);
-            if (!storage_export_build_state_path(
-                    state_dir_, path, entry->state_path,
-                    sizeof(entry->state_path))) {
-                return false;
-            }
+            char receipt[AC_SLEEPHQ_SYNC_STATE_PATH_MAX];
+            if (!storage_export_build_state_path(state_dir_, path, receipt, sizeof(receipt))) return false;
+
+            entry = staged_.add(path, receipt, alias);
+            if (!entry) return false;
+        } else if (oximetry_source_) {
+            staged_.paths.set_name(entry->location, alias);
         }
 
         if (entry->size != file.size ||
@@ -2027,13 +2013,13 @@ bool SleepHqSyncEngine::merge_import_files_locked(
             entry->mtime = 0;
         }
         entry->size = file.size;
-        copy_cstr(entry->upload_name, sizeof(entry->upload_name), alias);
         copy_cstr(entry->content_hash, sizeof(entry->content_hash),
                   file.content_hash);
-        entry->import_id = status_.import_id;
         entry->remote_present = true;
     }
     return true;
+} catch (const std::bad_alloc &) {
+    return false;
 }
 
 bool SleepHqSyncEngine::defer_current_file_locked() {
@@ -2173,13 +2159,13 @@ bool SleepHqSyncEngine::build_inflight_bytes_locked(InflightPhase phase) {
             line, sizeof(line), "%llu\t%llu\t%s\t%lu\t%s\t%s%s%s\n",
             static_cast<unsigned long long>(entry.size),
             static_cast<unsigned long long>(entry.mtime), hash,
-            static_cast<unsigned long>(entry.import_id), entry.path,
-            entry.state_path, oximetry_source_ ? "\t" : "",
-            oximetry_source_ ? entry.remote_name() : "");
+            static_cast<unsigned long>(status_.import_id), staged_.path(entry),
+            staged_.state_path(entry), oximetry_source_ ? "\t" : "",
+            oximetry_source_ ? staged_.name(entry) : "");
     };
 
-    for (size_t i = 0; i < staged_count_; ++i) {
-        const int line_length = format_entry(staged_[i]);
+    for (const auto &file : staged_.files) {
+        const int line_length = format_entry(file);
         if (line_length <= 0 ||
             static_cast<size_t>(line_length) >= sizeof(line) ||
             static_cast<size_t>(line_length) > SIZE_MAX - total) {
@@ -2195,8 +2181,8 @@ bool SleepHqSyncEngine::build_inflight_bytes_locked(InflightPhase phase) {
     size_t offset = 0;
     memcpy(bytes->data() + offset, header, static_cast<size_t>(header_length));
     offset += static_cast<size_t>(header_length);
-    for (size_t i = 0; i < staged_count_; ++i) {
-        const int line_length = format_entry(staged_[i]);
+    for (const auto &file : staged_.files) {
+        const int line_length = format_entry(file);
         if (line_length <= 0 ||
             static_cast<size_t>(line_length) >= sizeof(line)) {
             return false;
@@ -2445,22 +2431,16 @@ bool SleepHqSyncEngine::parse_inflight_line_locked(char *line) {
         !storage_user_path_valid(state_path)) {
         return false;
     }
-    if (!reserve_staged_locked(staged_count_ + 1)) {
+    StagedFile *entry = staged_.add(local_path, state_path, name);
+    if (!entry) {
         inflight_alloc_failed_ = true;
         return false;
     }
 
-    StagedFile &entry = staged_[staged_count_++];
-    entry = {};
-    if (name && strcmp(name, storage_basename_from_path(local_path)))
-        copy_cstr(entry.upload_name, sizeof(entry.upload_name), name);
-    entry.size = size;
-    entry.mtime = mtime;
-    entry.import_id = import_id;
-    copy_cstr(entry.content_hash, sizeof(entry.content_hash),
+    entry->size = size;
+    entry->mtime = mtime;
+    copy_cstr(entry->content_hash, sizeof(entry->content_hash),
               strcmp(hash, "-") == 0 ? "" : hash);
-    copy_cstr(entry.path, sizeof(entry.path), local_path);
-    copy_cstr(entry.state_path, sizeof(entry.state_path), state_path);
     return true;
 }
 
@@ -2473,9 +2453,11 @@ void SleepHqSyncEngine::complete_inflight_load_locked() {
 
         bool defer = outside_session(submission_day_) || outside_session(pending_done_day_) ||
                      outside_session(pending_rebuild_day_);
-        for (size_t i = 0; i < staged_count_ && !defer; ++i) {
+        for (const auto &file : staged_.files) {
+            if (defer) break;
+
             char day[9]{};
-            if (storage_export_datalog_day_from_descendant(staged_[i].path, day, sizeof(day)))
+            if (storage_export_datalog_day_from_descendant(staged_.path(file), day, sizeof(day)))
                 defer = outside_session(day);
         }
 
@@ -2492,7 +2474,7 @@ void SleepHqSyncEngine::complete_inflight_load_locked() {
               "[SLEEPHQ] resuming import=%lu day=%s phase=%s files=%u\n",
               static_cast<unsigned long>(status_.import_id), log_day_locked(),
               inflight_phase_name(inflight_phase_),
-              static_cast<unsigned>(staged_count_));
+              static_cast<unsigned>(staged_.files.size()));
     import_batch_active_ = true;
     resuming_import_ = true;
     status_.import_status[0] = 0;
@@ -2664,12 +2646,12 @@ ExportStep SleepHqSyncEngine::step_load_inflight_locked() {
 
 bool SleepHqSyncEngine::prepare_staged_state_locked() {
     state_batch_.clear();
-    for (size_t i = 0; i < staged_count_; ++i) {
-        const StagedFile &entry = staged_[i];
+    for (const auto &entry : staged_.files) {
         if (!entry.confirmed) continue;
-        if (oximetry_source_) oximetry_plan_.inspect(entry.path, true);
-        if (!state_batch_.add(entry.state_path, entry.path,
-                              entry.size, entry.mtime)) {
+        if (oximetry_source_) oximetry_plan_.inspect(staged_.path(entry), true);
+
+        if (!state_batch_.add(staged_.state_path(entry), staged_.paths,
+                              entry.location.path, entry.size, entry.mtime)) {
             state_batch_.clear();
             return false;
         }
@@ -2679,28 +2661,29 @@ bool SleepHqSyncEngine::prepare_staged_state_locked() {
 
 bool SleepHqSyncEngine::configure_staged_hash_locked(
     const StagedFile &entry, const StorageFileInfo &info) {
+    const char *path = staged_.path(entry);
     char directory[AC_STORAGE_PATH_MAX] = {};
     char name[AC_STORAGE_NAME_MAX] = {};
     if (!stream_port_ ||
-        !upload_location(oximetry_source_ != nullptr, entry.path, entry.upload_name, directory, name)) {
+        !upload_location(oximetry_source_ != nullptr, path, staged_.name(entry), directory, name)) {
         return false;
     }
 
-    current_file_.configure(*stream_port_, entry.path, directory, name,
-                            entry.state_path, info.size, info.modified,
+    current_file_.configure(*stream_port_, path, directory, name,
+                            staged_.state_path(entry), info.size, info.modified,
                             StorageExportStateWriteMode::Replace, false);
-    copy_cstr(status_.current_path, sizeof(status_.current_path), entry.path);
+    copy_cstr(status_.current_path, sizeof(status_.current_path), path);
     return true;
 }
 
 void SleepHqSyncEngine::accept_staged_hash_locked(const char *hash) {
-    StagedFile &entry = staged_[staged_validation_index_];
+    StagedFile &entry = staged_.files[staged_validation_index_];
     const auto &file = current_file_.state();
     entry.confirmed = strcmp(entry.content_hash, hash) == 0;
     if (entry.confirmed) {
         entry.size = file.size;
         entry.mtime = file.mtime;
-        forget_deferred_file_locked(entry.path);
+        forget_deferred_file_locked(staged_.path(entry));
     } else {
         current_file_.set_content_hash(hash);
         if (!defer_current_file_locked()) {
@@ -2716,7 +2699,7 @@ void SleepHqSyncEngine::accept_staged_hash_locked(const char *hash) {
 }
 
 ExportStep SleepHqSyncEngine::step_validate_staged_locked() {
-    if (staged_validation_index_ >= staged_count_) {
+    if (staged_validation_index_ >= staged_.files.size()) {
         if (!prepare_staged_state_locked()) {
             fail_locked("state_batch_failed");
             return ExportStep::Idle;
@@ -2738,10 +2721,10 @@ ExportStep SleepHqSyncEngine::step_validate_staged_locked() {
     if (io_result == StorageFileClientResult::Ready) {
         const StorageFileInfo info = state_io_.info();
         state_io_.reset();
-        StagedFile &entry = staged_[staged_validation_index_];
+        StagedFile &entry = staged_.files[staged_validation_index_];
         entry.confirmed = false;
         if (!info.exists || info.directory) {
-            forget_deferred_file_locked(entry.path);
+            forget_deferred_file_locked(staged_.path(entry));
             pending_done_day_[0] = '\0';
             pending_rebuild_day_[0] = '\0';
             staged_validation_index_++;
@@ -2751,7 +2734,7 @@ ExportStep SleepHqSyncEngine::step_validate_staged_locked() {
         if (entry.mtime != 0 && info.size == entry.size &&
             info.modified == entry.mtime) {
             entry.confirmed = true;
-            forget_deferred_file_locked(entry.path);
+            forget_deferred_file_locked(staged_.path(entry));
             staged_validation_index_++;
             return ExportStep::Working;
         }
@@ -2761,7 +2744,7 @@ ExportStep SleepHqSyncEngine::step_validate_staged_locked() {
             return ExportStep::Idle;
         }
         for (const auto &pending : deferred_files_) {
-            if (strcmp(pending.path, entry.path) == 0 &&
+            if (strcmp(pending.path, staged_.path(entry)) == 0 &&
                 pending.size == info.size && pending.mtime == info.modified &&
                 pending.content_hash[0]) {
                 // The source has not changed since hashing it during resume.
@@ -2777,9 +2760,9 @@ ExportStep SleepHqSyncEngine::step_validate_staged_locked() {
         return ExportStep::Working;
     }
 
-    const StagedFile &entry = staged_[staged_validation_index_];
+    const StagedFile &entry = staged_.files[staged_validation_index_];
     const OperationAdmission admission = state_io_.request_stat(
-        entry.path, next_storage_generation_locked());
+        staged_.path(entry), next_storage_generation_locked());
     if (admission == OperationAdmission::Busy) return ExportStep::Waiting;
     if (admission != OperationAdmission::Accepted) {
         fail_locked("staged_stat_rejected");
@@ -2790,10 +2773,10 @@ ExportStep SleepHqSyncEngine::step_validate_staged_locked() {
 
 void SleepHqSyncEngine::continue_after_state_flush_locked() {
     if (oximetry_source_ && !rejected_recordings_.empty()) {
-        for (size_t i = 0; i < staged_count_; ++i) {
-            if (!staged_[i].confirmed) continue;
+        for (const auto &file : staged_.files) {
+            if (!file.confirmed) continue;
 
-            update_file_warning(rejected_recordings_, staged_[i].path, nullptr);
+            update_file_warning(rejected_recordings_, staged_.path(file), nullptr);
         }
     }
 
@@ -3064,42 +3047,24 @@ ExportStep SleepHqSyncEngine::step_write_done_marker_locked() {
     return ExportStep::Waiting;
 }
 
-bool SleepHqSyncEngine::reserve_staged_locked(size_t needed) {
-    if (needed <= staged_capacity_) return true;
-    size_t next = staged_capacity_ == 0 ? 8 : staged_capacity_ * 2;
-    while (next < needed) next *= 2;
-    StagedFile *items = static_cast<StagedFile *>(
-        Memory::alloc_large(sizeof(StagedFile) * next, false));
-    if (!items) {
-        const bool optional = waiting_import_ && !status_.import_id;
-        Log::logf(CAT_EXPORT, optional ? LOG_DEBUG : LOG_ERROR,
-                  "[SLEEPHQ] staged allocation failed entries=%u bytes=%u\n",
-                  static_cast<unsigned>(next),
-                  static_cast<unsigned>(sizeof(StagedFile) * next));
-        return false;
-    }
-    for (size_t i = 0; i < next; ++i) new (&items[i]) StagedFile();
-    for (size_t i = 0; i < staged_count_; ++i) items[i] = staged_[i];
-    if (staged_) Memory::free(staged_);
-    staged_ = items;
-    staged_capacity_ = next;
-    return true;
+SleepHqSyncEngine::StagedFile *SleepHqSyncEngine::StagedFiles::add(
+    const char *path, const char *state_path, const char *name) try {
+    StagedFile file;
+    file.location = paths.file(path, name);
+    file.receipt = paths.receipt(state_path);
+    return &files.emplace_back(file);
+} catch (const std::bad_alloc &) {
+    return nullptr;
 }
 
 bool SleepHqSyncEngine::add_staged_locked(const char *hash) {
-    if (!reserve_staged_locked(staged_count_ + 1)) return false;
+    const auto &file = current_file_.state();
+    StagedFile *entry = staged_.add(file.path, file.state_path, file.name);
+    if (!entry) return false;
 
-    const SleepHqSyncFileState &file = current_file_.state();
-    StagedFile &entry = staged_[staged_count_++];
-    entry = {};
-    copy_cstr(entry.path, sizeof(entry.path), file.path);
-    const bool renamed = strcmp(file.name, storage_basename_from_path(file.path)) != 0;
-    copy_cstr(entry.upload_name, sizeof(entry.upload_name), renamed ? file.name : "");
-    copy_cstr(entry.state_path, sizeof(entry.state_path), file.state_path);
-    copy_cstr(entry.content_hash, sizeof(entry.content_hash), hash);
-    entry.size = file.size;
-    entry.mtime = file.mtime;
-    entry.import_id = status_.import_id;
+    copy_cstr(entry->content_hash, sizeof(entry->content_hash), hash);
+    entry->size = file.size;
+    entry->mtime = file.mtime;
     return true;
 }
 
@@ -3431,7 +3396,7 @@ ExportStep SleepHqSyncEngine::step_resolve_remote_file_locked() {
             return ExportStep::Idle;
         }
 
-        if (staged_count_ == 1) fingerprint_ = 0;
+        if (staged_.files.size() == 1) fingerprint_ = 0;
         fingerprint_ += digest;
         if (!set_submission_key_locked(fingerprint_, aircannect_version()) ||
             !prepare_inflight_write_locked(InflightPhase::Uploading, WorkPhase::UploadFile)) {
@@ -4252,27 +4217,28 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
 
             // The remote list, not a possibly interrupted local write, is
             // authoritative for what this import actually contains.
-            for (size_t i = 0; i < staged_count_;) {
-                if (staged_[i].remote_present) {
+            for (size_t i = 0; i < staged_.files.size();) {
+                if (staged_.files[i].remote_present) {
                     ++i;
                 } else {
-                    staged_[i] = staged_[--staged_count_];
+                    staged_.files[i] = staged_.files.back();
+                    staged_.files.pop_back();
                 }
             }
             staged_validation_index_ = 0;
             if (oximetry_source_ && oximetry_plan_.collecting() &&
-                resumed_import_accepts_files_ && staged_count_) {
+                resumed_import_accepts_files_ && !staged_.files.empty()) {
                 // Reserve the accepted recordings during selection across sources.
                 // The upload pass reopens this journal even if nothing else is eligible.
-                for (size_t i = 0; i < staged_count_; ++i)
-                    oximetry_plan_.inspect(staged_[i].path, true);
+                for (const auto &file : staged_.files)
+                    oximetry_plan_.inspect(staged_.path(file), true);
 
                 oximetry_plan_.resume_source_on_upload();
                 replan_after_import_ = false;
                 complete_import_batch_reset_locked();
                 return ExportStep::Working;
             }
-            if (resumed_import_idle_ && !resumed_import_accepts_files_ && staged_count_) {
+            if (resumed_import_idle_ && !resumed_import_accepts_files_ && !staged_.files.empty()) {
                 phase_ = WorkPhase::ProcessImport;
                 return ExportStep::Working;
             }
