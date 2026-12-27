@@ -81,6 +81,7 @@ public:
         bool empty = true;
     };
     OriginalPublication original_publication() const;
+    void cancel_original_read();
     template<class Visitor>
     bool visit_original(std::string_view source, std::string_view id, Visitor visit) {
         std::shared_ptr<const ReportOximetryCatalog> ready;

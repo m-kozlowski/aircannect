@@ -217,6 +217,12 @@ void ReportGenerationCleanup::finish_night(const char *error) {
     }
 }
 
+bool ReportGenerationCleanup::pause_for_report(uint32_t now_ms, StorageSpaceSnapshot space) {
+    if (oximetry_.active()) return oximetry_.pause_for_report(now_ms);
+    // CPAP cleanup already keeps its place when it releases the current night.
+    return poll(false, now_ms, space);
+}
+
 bool ReportGenerationCleanup::poll(bool allowed, uint32_t now_ms,
                                   StorageSpaceSnapshot space) {
     if (!scans_ || !deletes_) return false;

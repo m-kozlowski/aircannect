@@ -1142,6 +1142,12 @@ ReportOximetryArchive::OriginalPublication ReportOximetryArchive::original_publi
     return {generation_, retired_, !media_->visible->size()};
 }
 
+void ReportOximetryArchive::cancel_original_read() {
+    if (!media_ || media_->cleanup_loaded) return;
+    media_->cleanup_reader.reset();
+    media_->cleanup_rows.reset();
+}
+
 bool ReportOximetryArchive::original_day(std::string_view name, std::string_view id,
                                          std::shared_ptr<const Rows> &rows) {
     auto &m = *media_;

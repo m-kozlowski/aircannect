@@ -15,6 +15,7 @@ public:
                StorageReadPort &reads, StorageRangeWritePort &ranges,
                StorageAtomicWritePort &writes, StorageDeletePort &deletes, StoragePathPort &paths);
     bool poll(bool allowed, bool pressure, uint32_t now_ms);
+    bool pause_for_report(uint32_t now_ms);
     bool scan_in_flight() const { return scan_.valid(); }
     bool active() const { return scan_.valid() || levels_[0].listing || entries_ || delete_id_; }
     bool deleting() const { return delete_id_ != 0 || remove_directory_.valid(); }
@@ -25,8 +26,11 @@ public:
 
 private:
     enum class Phase { Select, Contents, Manifest, Verify, Delete, EmptyDirectory };
-    void next();
+    void reset_candidate();
+    void next() { reset_candidate(); ++cursor_; }
+    bool cancel_candidate();
     bool cancel();
+    bool take_scan(uint32_t now_ms);
 
     ReportOximetryArchive *archive_ = nullptr;
     StorageScanPort *scans_ = nullptr;

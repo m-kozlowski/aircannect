@@ -53,7 +53,7 @@ void ReportOximetryCleanup::begin(ReportOximetryArchive &archive, StorageScanPor
     manifest_reader_.begin(reads);
 }
 
-void ReportOximetryCleanup::next() {
+void ReportOximetryCleanup::reset_candidate() {
     verifier_.reset();
     manifest_reader_.reset();
     directory_.clear();
@@ -61,10 +61,9 @@ void ReportOximetryCleanup::next() {
     original_ = {};
     current_ = manifest_ = false;
     phase_ = Phase::Select;
-    ++cursor_;
 }
 
-bool ReportOximetryCleanup::cancel() {
+bool ReportOximetryCleanup::cancel_candidate() {
     if (remove_directory_.valid()) {
         StoragePathCompletion done;
         if (!paths_->take_completion(remove_directory_, done)) return false;
@@ -79,10 +78,24 @@ bool ReportOximetryCleanup::cancel() {
     }
     if (scan_.valid() && !scans_->abandon(scan_)) return false;
     scan_ = {};
+    archive_->cancel_original_read();
+    reset_candidate();
+    return true;
+}
+
+bool ReportOximetryCleanup::pause_for_report(uint32_t now_ms) {
+    // Collect an outstanding directory listing without starting the next one.
+    if (!entries_) return scan_.valid() && take_scan(now_ms);
+
+    // The report may recreate these files. Recheck this candidate on resume.
+    return !directory_.empty() && cancel_candidate();
+}
+
+bool ReportOximetryCleanup::cancel() {
+    if (!cancel_candidate()) return false;
     levels_ = {};
     depth_ = 0;
     entries_.reset();
-    next();
     cursor_ = 0;
     return true;
 }
@@ -90,6 +103,40 @@ bool ReportOximetryCleanup::cancel() {
 void ReportOximetryCleanup::forget_media() {
     publication_ = {};
     copies_only_ = pressure_ = due_ = retry_ = false;
+}
+
+bool ReportOximetryCleanup::take_scan(uint32_t now_ms) {
+    StorageScanCompletion done;
+    if (!scans_->take_completion(scan_, done)) return false;
+    scan_ = {};
+    if (done.outcome.disposition != OperationDisposition::Succeeded || !done.snapshot) {
+        due_ = retry_ = true;
+        failed_at_ms_ = now_ms;
+        return true;
+    }
+    if (!entries_ && depth_ < levels_.size()) {
+        levels_[depth_].listing = std::move(done.snapshot);
+    } else if (!entries_) {
+        entries_ = std::move(done.snapshot);
+        cursor_ = 0;
+    } else {
+        for (size_t i = 0; i < done.snapshot->size(); ++i) {
+            StorageScanEntryView e;
+            if (!done.snapshot->entry(i, e)) { next(); return true; }
+            if (directory_ == e.path) continue;
+            const View name(storage_basename_from_path(e.path));
+            if (e.directory || !known_plane(name)) { next(); return true; }
+            manifest_ |= name == "manifest";
+        }
+        contents_ = std::move(done.snapshot);
+        if (copies_only_) {
+            if (!manifest_ || manifest_reader_.start((directory_ + "/manifest").c_str(),
+                ReportOximetryPlanes::PublicationBytes, 1, StorageReadLane::Maintenance) !=
+                OperationAdmission::Accepted) next();
+            else phase_ = Phase::Manifest;
+        } else phase_ = Phase::Verify;
+    }
+    return true;
 }
 
 bool ReportOximetryCleanup::poll(bool allowed, bool pressure, uint32_t now_ms) try {
@@ -184,37 +231,8 @@ bool ReportOximetryCleanup::poll(bool allowed, bool pressure, uint32_t now_ms) t
             } else scan_ = s.ticket;
             return true;
         }
-        StorageScanCompletion done;
-        if (!scans_->take_completion(scan_, done)) return false;
-        scan_ = {};
-        if (done.outcome.disposition != OperationDisposition::Succeeded || !done.snapshot) {
-            due_ = retry_ = true;
-            failed_at_ms_ = now_ms;
-            return true;
-        }
-        if (inventory && depth_ < levels_.size()) {
-            levels_[depth_].listing = std::move(done.snapshot);
-        } else if (inventory) {
-            entries_ = std::move(done.snapshot);
-            cursor_ = 0;
-        } else {
-            for (size_t i = 0; i < done.snapshot->size(); ++i) {
-                StorageScanEntryView e;
-                if (!done.snapshot->entry(i, e)) { next(); return true; }
-                if (directory_ == e.path) continue;
-                const View name(storage_basename_from_path(e.path));
-                if (e.directory || !known_plane(name)) { next(); return true; }
-                manifest_ |= name == "manifest";
-            }
-            contents_ = std::move(done.snapshot);
-            if (copies_only_) {
-                if (!manifest_ || manifest_reader_.start((directory_ + "/manifest").c_str(),
-                    ReportOximetryPlanes::PublicationBytes, 1, StorageReadLane::Maintenance) !=
-                    OperationAdmission::Accepted) next();
-                else phase_ = Phase::Manifest;
-            } else phase_ = Phase::Verify;
-        }
-        return true;
+
+        return take_scan(now_ms);
     }
 
     if (phase_ == Phase::Select) {

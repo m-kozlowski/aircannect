@@ -1740,9 +1740,12 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
                activity.manual_update_check_active;
     }
 
+    bool foreground_report_active() const {
+        return activity.foreground_report_demand || engine.foreground_active() || period_running;
+    }
+
     bool local_background_work_blocked() const {
-        return device_work_blocks_reports() || activity.foreground_report_demand ||
-               engine.foreground_active() || period_running;
+        return device_work_blocks_reports() || foreground_report_active();
     }
 
     // Only park a completed pass. A false poll from an owner waiting on I/O
@@ -1836,6 +1839,10 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
 
     bool poll_generation_cleanup(bool catalog_current, bool startup_allowed,
                                  uint32_t now_ms) {
+        const auto space = storage_status ? storage_status->space_snapshot() : StorageSpaceSnapshot{};
+        if (foreground_report_active() && !device_work_blocks_reports())
+            return generation_cleanup.pause_for_report(now_ms, space);
+
         // The oximetry walk is independent of CPAP metadata. Cancelling it
         // on a reload would restart the walk at v9/nights.
         const bool loading = (!activity.storage_low_space && store_catalog_load_pending) ||
@@ -1847,7 +1854,6 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
             !rebuild_started && !capture_build.valid() &&
             (activity.storage_low_space || !post_therapy_build.valid());
 
-        const auto space = storage_status ? storage_status->space_snapshot() : StorageSpaceSnapshot{};
         if (!allowed) return generation_cleanup.poll(false, now_ms, space);
 
         const auto before = oximetry_archive.catalog();

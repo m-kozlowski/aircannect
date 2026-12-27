@@ -28,6 +28,7 @@ public:
     void publish_layout(std::shared_ptr<const NightCatalogLayoutIssues> issues);
     ReportOximetryCleanup &oximetry() { return oximetry_; }
     bool poll(bool allowed, uint32_t now_ms, StorageSpaceSnapshot space = {});
+    bool pause_for_report(uint32_t now_ms, StorageSpaceSnapshot space);
     ReportSignalStoreMetadata take_published_metadata();
 
     // Reader-deferred nights do not hold up new background work.
