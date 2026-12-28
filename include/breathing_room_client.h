@@ -8,6 +8,7 @@ namespace aircannect {
 
 struct BreathingRoomUpload {
     std::vector<ExportUuid, LargeAllocator<ExportUuid>> sessions;
+    ExportText refusal;
     uint32_t skipped = 0;
     uint32_t deferred = 0;
     uint64_t bytes = 0;
@@ -41,6 +42,7 @@ public:
 
 private:
     bool error(const char *message);
+    bool upload_refused(ExportText &reason) const;
 };
 
 }  // namespace aircannect

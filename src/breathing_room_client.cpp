@@ -110,6 +110,12 @@ bool BreathingRoomClient::precheck(const char *token, const Head *heads, size_t 
     return true;
 }
 
+bool BreathingRoomClient::upload_refused(ExportText &reason) const {
+    if (strcmp(last_error(), "http_413")) return false;
+    reason = "file_too_large";
+    return true;
+}
+
 bool BreathingRoomClient::upload(const char *token, const ExportUploadFiles &files,
                                  BreathingRoomUpload &out,
                                  const BackgroundOperationControl &operation) {
@@ -119,8 +125,10 @@ bool BreathingRoomClient::upload(const char *token, const ExportUploadFiles &fil
     // Only the bytes received are allocated, including for large nights.
     reply.response.body_limit += 160 * files.count;
     ExportUploadResult sent;
-    if (!http_.upload_files("/api/imports/upload", token, files, sent, reply.response, operation) ||
-        !reply.parse(http_, 201, "invalid_upload_reply")) return false;
+    if (!http_.upload_files("/api/imports/upload", token, files, sent, reply.response, operation))
+        return upload_refused(out.refusal);
+
+    if (!reply.parse(http_, 201, "invalid_upload_reply")) return false;
 
     const auto &doc = reply.document;
     const auto sessions = doc["sessions"].as<JsonArrayConst>();
@@ -150,8 +158,10 @@ bool BreathingRoomClient::upload_oximetry(const char *token, const ExportUpload 
 
     ExportJsonReply reply;
     ExportUploadResult sent;
-    if (!http_.upload_files("/api/oximetry/upload", token, files, sent, reply.response, operation) ||
-        !reply.parse(http_, 200, "invalid_oximetry_reply")) return false;
+    if (!http_.upload_files("/api/oximetry/upload", token, files, sent, reply.response, operation))
+        return upload_refused(rejection);
+
+    if (!reply.parse(http_, 200, "invalid_oximetry_reply")) return false;
 
     const auto rows = reply.document["results"].as<JsonArrayConst>();
     if (rows.size() != 1 || rows[0]["filename"] != file.name)

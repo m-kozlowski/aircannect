@@ -187,6 +187,7 @@ ExportStep BreathingRoomSyncEngine::upload(bool roots_only) {
     if (!client_.upload(config_.key, parts, result, op)) {
         return *error_ ? fail(error_) : remote_failure();
     }
+    if (!result.refusal.empty()) return finish(result.refusal.c_str());
 
     Log::logf(CAT_EXPORT, LOG_INFO,
               "[BR] day=%s%s%s files=%u bytes=%llu created=%u skipped=%lu deferred=%lu\n",
