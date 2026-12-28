@@ -46,7 +46,8 @@
       }
 
       .content {
-        padding: 16px;
+        --content-padding-y: 16px;
+        padding: var(--content-padding-y);
       }
 
       .topbar {

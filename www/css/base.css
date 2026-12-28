@@ -335,10 +335,11 @@
     }
 
     .content {
+      --content-padding-y: 20px;
       flex: 1;
       overflow-y: auto;
       min-height: 0;
-      padding: 20px 24px;
+      padding: var(--content-padding-y) 24px;
       -webkit-overflow-scrolling: touch;
     }
 

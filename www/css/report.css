@@ -172,6 +172,9 @@
     }
 
     .report-zoom-bar {
+      position: sticky;
+      top: calc(-1 * var(--content-padding-y));
+      z-index: 2;
       display: grid;
       grid-template-columns: repeat(5, minmax(0, 38px)) max-content;
       gap: 4px;
@@ -195,9 +198,6 @@
 
     @media (max-width: 760px) {
       .report-zoom-bar {
-        position: sticky;
-        top: 0;
-        z-index: 2;
         grid-template-columns: repeat(5, minmax(0, 44px)) max-content;
       }
 
