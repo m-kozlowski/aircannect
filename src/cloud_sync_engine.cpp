@@ -236,7 +236,7 @@ void CloudSyncEngine::reset_run() {
 
     journal_ = {};
     cursor_ = 0;
-    saved_ = selected_ = preparing_ = changed_ = deferred_ = false;
+    saved_ = selected_ = preparing_ = changed_ = refreshed_str_ = deferred_ = false;
     poll_due_ = poll_started_ = 0;
     if (work_ != Work::Check) work_ = Work::Read;
 }
@@ -844,6 +844,7 @@ ExportStep CloudSyncEngine::inventory() {
 
     cursor_ = 0;
     changed_ = false;
+    refreshed_str_ = false;
     if (oximetry_ && !saved_) return next(Work::OximetryFile);
     return next(Work::Inspect);
 }
@@ -920,15 +921,22 @@ ExportStep CloudSyncEngine::inspect() {
             return next(Work::Inspect);
         }
 
-        if (!preparing_) {
-            if (scope_ == StorageExportPlannerScope::BreathingRoom && !batch.oximetry()) {
-                return next(Work::VerifyMissing);
-            }
-            return next(*journal_.id.text ? Work::Upload : Work::Create);
-        }
-
         files.erase(std::remove_if(files.begin(), files.end(),
                                    [](const File &f) { return !f.included; }), files.end());
+
+        if (!preparing_) {
+            if (files.empty()) return next(Work::Remove);
+
+            // A planned Breathing Room POST may have reached the server.
+            // Updating STR must preserve the session precheck on every retry.
+            const bool verify = scope_ == StorageExportPlannerScope::BreathingRoom &&
+                                !batch.oximetry() && *batch.day;
+            const Work resume = verify ? Work::VerifyMissing
+                : *journal_.id.text ? Work::Upload : Work::Create;
+
+            return refreshed_str_ ? checkpoint(resume) : next(resume);
+        }
+
         if ((!sync_ || saved_) && !select_files(false)) return fail("invalid_import_selection");
         if (!changed_ || files.empty()) return next(saved_ ? Work::Remove : Work::Select);
 
@@ -957,12 +965,24 @@ ExportStep CloudSyncEngine::inspect() {
         return ExportStep::Working;
     }
 
+    // The next therapy can rewrite STR independently of this night's EDFs.
+    // Keep an acknowledged STR in the import. Recheck it for the receipt.
+    const bool dated_str = !preparing_ && !journal_.terminal() && *batch.day &&
+                           !strcmp(batch.path(file), "/STR.edf");
+    if (dated_str && file.outcome == Outcome::Stored) {
+        file.included = true;
+        return ExportStep::Working;
+    }
+
     const auto &snapshot = select_inventory(file);
     StorageExportInventoryEntryView entry;
     const bool present = snapshot.find_file(batch.path(file), entry) && entry.info.size >= file.offset;
     const bool same = present && file.size == entry.info.size && file.modified == entry.info.mtime;
 
-    if (!preparing_) {
+    // Only a plan without an import ID can safely replace a pending STR.
+    // A receiving import may already contain it after a lost file reply.
+    const bool refresh = dated_str && journal_.phase == Phase::Planned && file.outcome == Outcome::Pending;
+    if (!preparing_ && !refresh) {
         file.included = same;
         if (same && *file.hash) {
             char hash[33];
@@ -974,7 +994,10 @@ ExportStep CloudSyncEngine::inspect() {
     }
 
     file.included = false;
-    if (!present) return ExportStep::Working;
+    if (!present) {
+        if (refresh) refreshed_str_ = true;
+        return ExportStep::Working;
+    }
     // A changed CSV needs a fresh projection from its new header.
     if (file.offset && file.size && !same) return ExportStep::Working;
     const bool daily = file.directory != CloudBatch::Directory::Common;
@@ -985,23 +1008,29 @@ ExportStep CloudSyncEngine::inspect() {
     file.modified = entry.info.mtime;
     file.reason.clear();
     file.outcome = Outcome::Pending;
-    file.hash[0] = 0;
+    char hash[33]{};
 
     const bool breathing_room = scope_ == StorageExportPlannerScope::BreathingRoom;
     if (file.size - file.offset > batch.file_limit(file, breathing_room)) {
         file.outcome = Outcome::Rejected;
         file.reason = "file_too_large";
-    } else if (!hash_file(file, file.hash)) {
+    } else if (!hash_file(file, hash)) {
         return fail(error_);
     }
 
+    if (refresh) refreshed_str_ = !same || strcmp(file.hash, hash);
+    copy_cstr(file.hash, sizeof(file.hash), hash);
+
     const auto *rejected = snapshot.rejected_file(batch.path(file));
     if (rejected && journal_.rejection_key(&file) == rejected->key) {
+        if (refresh) refreshed_str_ = true;
         note_saved_refusal(*rejected);
         return ExportStep::Working;
     }
 
     file.included = true;
+    if (refresh) return ExportStep::Working;
+
     changed_ |= !entry.local_state_complete;
 
     // FAT timestamps can hide rewrites. Refresh a receipt without a hash once.

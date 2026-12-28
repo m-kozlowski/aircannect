@@ -174,6 +174,7 @@ protected:
     bool selected_ = false;
     bool preparing_ = false;
     bool changed_ = false;
+    bool refreshed_str_ = false;
     bool deferred_ = false;
     bool saw_refusal_ = false;
     std::shared_ptr<const LargeByteBuffer> writing_;
