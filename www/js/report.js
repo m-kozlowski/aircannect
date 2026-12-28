@@ -976,6 +976,15 @@
       return range !== null && range[0] < to && range[1] > from;
     }
 
+    function subtractWindow(ranges, from, to) {
+      const remaining = [];
+      for (const [lo, hi] of ranges) {
+        if (lo < from) remaining.push([lo, Math.min(hi, from)]);
+        if (hi > to) remaining.push([Math.max(lo, to), hi]);
+      }
+      return remaining;
+    }
+
     function activateSignalStoreNight(nightId, revision, generation, store, changes) {
       abortReportBlockRequests();
       cancelReportRangeRequest();
@@ -990,13 +999,18 @@
         }
         if (entry.revision === store?.dataRevision) return;
 
-        if (changes && entry.revision === reportSignalStore.dataRevision &&
-            !plotChanged(changes[entry.metadataIndex], entry.blockStart,
-              entry.blockStart + SIGNAL_STORE_BLOCK_MS)) {
-          entry.revision = store.dataRevision;
-        } else if (store?.active || !entry.closed) {
-          reportSignalBlockCache.delete(key);
+        if (changes && entry.revision === reportSignalStore.dataRevision) {
+          const change = changes[entry.metadataIndex];
+          // EDF reads can straddle a late append. Stored planes use whole blocks.
+          if (entry.ranges && change) entry.ranges = subtractWindow(entry.ranges, ...change);
+          const reusable = entry.ranges ? entry.ranges.length > 0 :
+            !plotChanged(change, entry.blockStart, entry.blockStart + SIGNAL_STORE_BLOCK_MS);
+          if (reusable) {
+            entry.revision = store.dataRevision;
+            return;
+          }
         }
+        if (store?.active || !entry.closed) reportSignalBlockCache.delete(key);
       });
 
       reportSeries = {};
@@ -3739,11 +3753,11 @@
       signal.addEventListener("abort", release, {once:true});
     }
 
-    function shareReportBlock(url, owner, needed, read) {
+    function shareReportBlock(url, owner, needed, read, {edfWindow = false} = {}) {
       owner.throwIfAborted();
       let flight = reportPendingBlocks.get(url);
       if (!flight || flight.controller.signal.aborted) {
-        flight = {controller:new AbortController(), owners:new Map(), needed};
+        flight = {controller:new AbortController(), owners:new Map(), needed, edfWindow};
         reportPendingBlocks.set(url, flight);
         flight.promise = read(flight.controller.signal).finally(() => {
           for (const [signal, release] of flight.owners)
@@ -4855,20 +4869,124 @@
       return true;
     }
 
-    async function fetchSignalStoreWindow(batch, lo, hi, context) {
-      const indices = batch.map(item => item.track.metadataIndex).join(",");
-      for (let from = lo; from < hi; from += SIGNAL_STORE_BLOCK_MS) {
-        const to = Math.min(hi, from + SIGNAL_STORE_BLOCK_MS);
-        const url = "/api/report/plot?night=" + encodeURIComponent(context.nightId) +
-          "&part=window&tracks=" + indices + "&from=" + from + "&to=" + to +
-          "&v=" + context.generation + "." + encodeURIComponent(context.revision);
+    function signalWindowBuffer(track, from, to) {
+      const first = signalStoreFirstSample(track, from);
+      const count = Math.ceil((to - first) / track.interval);
+      const buffer = new Int16Array(count).fill(track.missingValue).buffer;
+      return {track, first, next: first, buffer};
+    }
+
+    function copySignalWindow(target, saved) {
+      const {track, first, buffer} = target;
+      const samples = new Int16Array(buffer);
+      for (const [from, to] of saved.ranges) {
+        const start = Math.max(first, signalStoreFirstSample(track, from));
+        const offset = (start - first) / track.interval;
+        const count = Math.min(samples.length - offset, Math.ceil((to - start) / track.interval));
+        if (count <= 0) continue;
+
+        const source = (start - saved.first) / track.interval;
+        samples.set(new Int16Array(saved.buffer, source * 2, count), offset);
+        target.gaps = subtractWindow(target.gaps, from, to);
+      }
+    }
+
+    function rememberSignalWindow(context, track, from, to, buffer) {
+      const {metadataIndex, scale, offset, missingValue, phase} = track;
+      const key = signalStoreCacheKey(track, {name: "window"}, from, context) + ":" + to;
+      const saved = {
+        metadataIndex, scale, offset, missingValue, phase, buffer,
+        first: signalStoreFirstSample(track, from), ranges: [[from, to]],
+        revision: context.store.dataRevision,
+      };
+      reportSignalBlockCache.set(key, saved);
+      return saved;
+    }
+
+    async function restoreSignalWindows(context, entries, prefix) {
+      const night = context.nightId + ":" + context.generation + ":";
+      const {lo, hi} = context.edfWindow;
+      for (const [key, saved] of Array.from(reportSignalBlockCache)) {
+        if (!saved.ranges || !key.startsWith(night)) continue;
+        const target = entries.get(saved.metadataIndex);
+        if (!target?.gaps.length || !saved.ranges.some(range => plotChanged(range, lo, hi))) continue;
+        if (signalStoreTouchBlock(key, target.track, context)) copySignalWindow(target, saved);
+      }
+
+      if (![...entries.values()].some(entry => entry.gaps.length)) return;
+      const db = await openReportCache();
+      if (!db || !context.active()) return;
+
+      // Older versions saved whole viewports under the same per-track keys.
+      // Inspect bounds first so overlapping copies never all enter RAM at once.
+      const keys = await new Promise(resolve => {
+        try {
+          const store = db.transaction("entries").objectStore("entries");
+          const request = store.getAllKeys(IDBKeyRange.bound(prefix, prefix + "\uffff"));
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => resolve([]);
+        } catch (_) { resolve([]); }
+      });
+      for (const key of keys) {
+        if (!context.active()) return;
+        const extent = /^(\d+):(\d+):(\d+)$/.exec(key.slice(prefix.length));
+        if (!extent) continue;
+        const [, index, from, to] = extent.map(Number);
+        const target = entries.get(index);
+        if (!target || !Number.isSafeInteger(from) || !Number.isSafeInteger(to) ||
+            to <= from || to - from > SIGNAL_STORE_RAW_CURVE_MAX_SPAN_MS ||
+            !target.gaps.some(range => plotChanged(range, from, to))) continue;
+
+        const buffer = (await readReportCache([key])).get(key);
+        if (!context.active()) return;
+        const {track} = target;
+        const count = Math.ceil((to - signalStoreFirstSample(track, from)) / track.interval);
+        if (buffer instanceof ArrayBuffer && buffer.byteLength === count * 2) {
+          copySignalWindow(target, rememberSignalWindow(context, track, from, to, buffer));
+          trimSignalStoreBlockCache();
+        }
+      }
+    }
+
+    function planSignalWindows(entries, active) {
+      const sessions = reportSessionRanges();
+      const pending = new Map();
+      for (const entry of entries.values()) {
+        const {track, gaps} = entry;
+        entry.gaps = [];
+        for (const [lo, hi] of gaps) {
+          for (let from = lo; from < hi; from += SIGNAL_STORE_BLOCK_MS) {
+            const to = Math.min(hi, from + SIGNAL_STORE_BLOCK_MS);
+            if (signalStoreFirstSample(track, from) >= to ||
+                (active && (from > track.lastValid || to <= track.firstValid)) ||
+                !sessions.some(session => session.start < to && session.end > from)) continue;
+
+            entry.gaps.push([from, to]);
+            const key = from + ":" + to;
+            if (!pending.has(key)) pending.set(key, {from, to, tracks: []});
+            pending.get(key).tracks.push(track);
+          }
+        }
+      }
+      return pending.values();
+    }
+
+    function fetchSignalStoreWindow(tracks, from, to, context, prefix) {
+      const indices = tracks.map(track => track.metadataIndex).join(",");
+      const url = "/api/report/plot?night=" + encodeURIComponent(context.nightId) +
+        "&part=window&tracks=" + indices + "&from=" + from + "&to=" + to +
+        "&v=" + context.generation + "." + encodeURIComponent(context.revision);
+      const needed = (visible, lo, hi) => lo < to && hi > from &&
+        hi - lo <= SIGNAL_STORE_RAW_CURVE_MAX_SPAN_MS && tracks.some(track => visible.includes(track));
+
+      return shareReportBlock(url, context.signal, needed, async signal => {
         const reply = await pollReportFetch({
-          active: context.active, maxAttempts: REPORT_SIGNAL_POLL_MAX_ATTEMPTS,
-          request: () => AirCANnect.http.requestBody(url, {signal: context.signal}).catch(() => null),
+          active: () => !signal.aborted, maxAttempts: REPORT_SIGNAL_POLL_MAX_ATTEMPTS,
+          request: () => AirCANnect.http.requestBody(url, {signal}).catch(() => null),
           handle: value => value?.response.status === 202 ? {waitForReport: true} : {done: true, value},
         });
 
-        if (!reply || !context.active()) return false;
+        if (!reply || signal.aborted) return false;
         const {response, body} = reply;
         if ([400, 404, 422, 503].includes(response.status)) return false;
         if (response.status !== 200) {
@@ -4879,15 +4997,28 @@
             Number(response.headers.get("X-Report-Generation")) !== context.generation) {
           throw i18n.failure("report.signal_identity");
         }
+        const batch = tracks.map(track => signalWindowBuffer(track, from, to));
         if (!decodeSignalStoreWindow(body, batch, from, to)) return false;
-      }
-      return true;
+
+        const parts = batch.map(({track, buffer}) => rememberSignalWindow(context, track, from, to, buffer));
+        trimSignalStoreBlockCache();
+        void writeReportCache(parts.map(({metadataIndex, buffer}) => ({
+          key: prefix + [metadataIndex, from, to].join(":"), value: buffer, bytes: buffer.byteLength,
+        })));
+        return parts;
+      }, {edfWindow: true});
     }
 
     async function loadSignalStoreWindows(context) {
       const {lo, hi, tracks} = context.edfWindow;
       const result = new Map();
-      const entries = [];
+      const entries = new Map();
+      // A pan can claim a pending read even though its new URL would differ.
+      for (const flight of reportPendingBlocks.values()) {
+        if (flight.edfWindow && flight.owners.has(context.signal)) await flight.promise;
+      }
+      if (!context.active()) return result;
+
       for (const track of tracks) {
         const window = signalTrackWindow(track, lo, hi, context);
         if (!window || window.level.name !== "raw") continue;
@@ -4895,31 +5026,23 @@
         if (!track.edfOnly && await ensureSignalStoreTrackBlocks(track, level, from, to, context, true)) continue;
         if (!context.active()) return result;
 
-        const first = signalStoreFirstSample(track, lo);
-        const count = Math.ceil((hi - first) / track.interval);
-        const key = ["window", context.nightId, context.generation, context.store.dataRevision,
-          track.metadataIndex, lo, hi].join(":");
-        entries.push({track, first, next: first, count, key});
+        entries.set(track.metadataIndex, {...signalWindowBuffer(track, lo, hi), gaps: [[lo, hi]]});
       }
 
-      // Only a complete viewport can be reused. It never counts as a full RAW block.
-      const saved = await readReportCache(entries.map(item => item.key));
-      const pending = [];
-      for (const entry of entries) {
-        const buffer = saved.get(entry.key);
-        if (buffer instanceof ArrayBuffer && buffer.byteLength === entry.count * 2) {
-          result.set(entry.track, buffer);
-        } else if (!context.offline) {
-          entry.buffer = new Int16Array(entry.count).fill(entry.track.missingValue).buffer;
-          pending.push(entry);
+      const prefix = ["window", context.nightId, context.generation, context.store.dataRevision, ""].join(":");
+      await restoreSignalWindows(context, entries, prefix);
+      if (!context.active()) return result;
+
+      for (const {from, to, tracks} of planSignalWindows(entries, context.store.active)) {
+        if (context.offline) break;
+        for (let i = 0; i < tracks.length; i += 3) {
+          const parts = await fetchSignalStoreWindow(tracks.slice(i, i + 3), from, to, context, prefix);
+          if (!context.active()) return result;
+          if (parts) parts.forEach(part => copySignalWindow(entries.get(part.metadataIndex), part));
         }
       }
-
-      for (let i = 0; i < pending.length && context.active(); i += 3) {
-        const batch = pending.slice(i, i + 3);
-        if (!await fetchSignalStoreWindow(batch, lo, hi, context)) continue;
-        batch.forEach(item => result.set(item.track, item.buffer));
-        void writeReportCache(batch.map(({key, buffer}) => ({key, value: buffer, bytes: buffer.byteLength})));
+      for (const {track, buffer, gaps} of entries.values()) {
+        if (!gaps.length) result.set(track, buffer);
       }
       return result;
     }
