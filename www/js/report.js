@@ -953,16 +953,48 @@
       return "block:" + context.store.dataRevision + ":" + key;
     }
 
-    function activateSignalStoreNight(nightId, revision, generation, store) {
+    function reportPlotChanges(publication, result) {
+      const changes = publication?.plot_changes;
+      if (!Array.isArray(changes) || publication.forced ||
+          !reportSignalStore?.active || !result.store?.active ||
+          reportSignalStore.rebuildPlots || result.store.rebuildPlots ||
+          publication.night !== reportCurrentNightId ||
+          publication.generation !== reportCurrentGeneration ||
+          publication.generation !== result.generation ||
+          publication.append_base !== reportCurrentRevision ||
+          publication.source_revision !== result.source_revision ||
+          changes.length !== result.store.tracks.length ||
+          changes.length < reportSignalStore.tracks.length) return null;
+
+      return changes.every(range => range === null ||
+        (Array.isArray(range) && range.length === 2 &&
+         Number.isSafeInteger(range[0]) && Number.isSafeInteger(range[1]) &&
+         range[0] < range[1])) ? changes : null;
+    }
+
+    function plotChanged(range, from, to) {
+      return range !== null && range[0] < to && range[1] > from;
+    }
+
+    function activateSignalStoreNight(nightId, revision, generation, store, changes) {
       abortReportBlockRequests();
       cancelReportRangeRequest();
 
       const nightPrefix = String(nightId) + ":";
       const generationPrefix = nightPrefix + generation + ":";
       reportSignalBlockCache.forEach((entry, key) => {
-        if (key.startsWith(nightPrefix) &&
-            (!key.startsWith(generationPrefix) ||
-             (!entry.closed && entry.revision !== store?.dataRevision))) {
+        if (!key.startsWith(nightPrefix)) return;
+        if (!key.startsWith(generationPrefix)) {
+          reportSignalBlockCache.delete(key);
+          return;
+        }
+        if (entry.revision === store?.dataRevision) return;
+
+        if (changes && entry.revision === reportSignalStore.dataRevision &&
+            !plotChanged(changes[entry.metadataIndex], entry.blockStart,
+              entry.blockStart + SIGNAL_STORE_BLOCK_MS)) {
+          entry.revision = store.dataRevision;
+        } else if (store?.active || !entry.closed) {
           reportSignalBlockCache.delete(key);
         }
       });
@@ -978,7 +1010,24 @@
       reportCurrentNightId = String(nightId || "");
       reportCurrentRevision = String(revision || "");
       reportCurrentGeneration = Number(generation) || 0;
-      reportRangeView = null;
+
+      if (changes && reportRangeView && reportRangeView.key === currentSignalStoreRangeKey()) {
+        const view = reportRangeView;
+        view.promise = null;
+        view.requestedCharts.clear();
+        view.failedCharts.clear();
+        for (const key of view.loadedCharts) {
+          const parts = signalStoreChartParts(reportChartDefinition(key));
+          if (key === "events" || parts.some(name => reportSignalTracks(name).some(track =>
+              track.file || plotChanged(changes[track.metadataIndex], view.from, view.to)))) {
+            view.loadedCharts.delete(key);
+          } else {
+            applySignalStoreRangeChart(view, key);
+          }
+        }
+      } else {
+        reportRangeView = null;
+      }
       reportRangeToken++;
     }
 
@@ -2885,8 +2934,12 @@
       }
       if (!previous && !source) return;
       cancelReportRangeRequest();
-      reportRangeView = null;
+      if (previous !== source) reportRangeView = null;
+      else if (reportRangeView) reportRangeView.promise = null;
+
       for (const key of oximetryChannels) {
+        reportRangeView?.loadedCharts.delete(key);
+        reportRangeView?.failedCharts.delete(key);
         delete reportSeries[key]; delete reportBaseSeries[key];
         reportBaseLoadedCharts.delete(key);
         reportBaseChartPromises.delete(key);
@@ -4038,6 +4091,7 @@
       const missingEventMask = view.getUint8(93);
       const availableEventMask = view.getUint8(68);
       const sourceFlags = view.getUint8(69);
+      const active = !!(sourceFlags & 32);
       const edfWindow = !!(sourceFlags & 1) && !!view.getUint8(70);
       const hasEdfOnly = tracks.some(track => track.edfOnly);
       if (hasEdfOnly && !edfWindow) return invalid;
@@ -4098,7 +4152,7 @@
         requested_event_mask: requestedEventMask,
         missing_event_mask: missingEventMask,
         source_flags: sourceFlags,
-        active: !!(sourceFlags & 32),
+        active,
         sessions,
         stream_details: [],
         hypopnea_count: view.getUint32(192, true),
@@ -4107,7 +4161,7 @@
         ua_count: view.getUint32(204, true),
         arousal_count: view.getUint32(208, true),
         csr_count: view.getUint32(212, true),
-        store: {tracks, tracksByName, edfWindow, hasEdfOnly, dataRevision, rebuildPlots},
+        store: {tracks, tracksByName, edfWindow, hasEdfOnly, dataRevision, rebuildPlots, active},
       };
       metrics.forEach(([field, index, value]) => {
         if (!(metricValid & (1 << index))) return;
@@ -4659,13 +4713,13 @@
             const entry = {
               buffer: buffer.slice(packedOffset, packedOffset + blockBytes),
               revision: context.store.dataRevision,
-              closed: blockStart + SIGNAL_STORE_BLOCK_MS <= track.lastValid,
+              closed: !context.store.active && blockStart + SIGNAL_STORE_BLOCK_MS <= track.lastValid,
               scale: track.scale,
               offset: track.offset,
               missingValue: track.missingValue,
               phase: track.phase,
             };
-            reportSignalBlockCache.set(key, entry);
+            reportSignalBlockCache.set(key, {...entry, metadataIndex: track.metadataIndex, blockStart});
             saved.push({key: signalStorePersistentKey(key, context),
               value: entry, bytes: entry.buffer.byteLength});
             packedOffset += blockBytes;
@@ -4684,22 +4738,22 @@
                                                 context, cacheOnly = false) {
       if (!context.active()) return;
 
-      const absent = [];
+      const absent = new Map();
       for (let block = from; block < to; block += SIGNAL_STORE_BLOCK_MS) {
         const slot = (block - track.firstBlock) / SIGNAL_STORE_BLOCK_MS;
         const key = signalStoreCacheKey(track, level, block, context);
         if (signalStoreBlockPresent(track, slot) &&
-            !signalStoreTouchBlock(key, track, context)) absent.push(key);
+            !signalStoreTouchBlock(key, track, context)) absent.set(key, block);
       }
       const stored = await readReportCache(
-        absent.map((key) => signalStorePersistentKey(key, context)));
+        Array.from(absent.keys(), key => signalStorePersistentKey(key, context)));
       if (!context.active()) return;
-      absent.forEach((key) => {
+      absent.forEach((blockStart, key) => {
         const entry = stored.get(signalStorePersistentKey(key, context));
         if (entry && entry.revision === context.store.dataRevision &&
             entry.buffer instanceof ArrayBuffer &&
             entry.buffer.byteLength === signalStoreLevelBlockBytes(track, level)) {
-          reportSignalBlockCache.set(key, entry);
+          reportSignalBlockCache.set(key, {...entry, metadataIndex: track.metadataIndex, blockStart});
         }
       });
       trimSignalStoreBlockCache();
@@ -4709,21 +4763,23 @@
         const tile = signalStoreTransportTileRange(track, level, cursor);
         cursor = tile.to;
 
-        // A wide overview can span an interrupted block. Load each safe side separately.
+        // Historical tiles can be compressed. During capture, request only
+        // consecutive missing blocks, even when a tile spans the whole track.
         let runStart = tile.from;
         let missing = false;
         for (let block = tile.from; block <= tile.to; block += SIGNAL_STORE_BLOCK_MS) {
           const slot = (block - track.firstBlock) / SIGNAL_STORE_BLOCK_MS;
-          if (block === tile.to || track.unavailable?.has(slot)) {
+          const needed = block < tile.to && block >= from && block < to &&
+            signalStoreBlockPresent(track, slot) &&
+            !signalStoreTouchBlock(signalStoreCacheKey(track, level, block, context), track, context);
+
+          if (block === tile.to || track.unavailable?.has(slot) || (context.store.active && !needed)) {
             if (missing) runs.push({from: runStart, to: block});
             runStart = block + SIGNAL_STORE_BLOCK_MS;
             missing = false;
-            continue;
+          } else if (needed) {
+            missing = true;
           }
-          if (block < from || block >= to || !signalStoreBlockPresent(track, slot)) continue;
-
-          const key = signalStoreCacheKey(track, level, block, context);
-          if (!signalStoreTouchBlock(key, track, context)) missing = true;
         }
       }
 
@@ -4756,6 +4812,10 @@
     }
 
     function signalTrackWindow(track, lo, hi, context) {
+      // A late EDF track can first appear entirely outside the open zoom.
+      if (context.store.active && context.edfWindow?.tracks.has(track) &&
+          (hi <= track.firstValid || lo > track.lastValid)) return null;
+
       const trackEnd = track.firstBlock +
         track.blockSlots * SIGNAL_STORE_BLOCK_MS;
       const from = Math.max(track.firstBlock,
@@ -5130,14 +5190,14 @@
       return promise;
     }
 
-    async function loadSignalStoreBase(token, nightId, night, signal) {
+    async function loadSignalStoreBase(token, nightId, night, signal, changes) {
       activateSignalStoreNight(
         nightId,
         reportResult.source_revision,
         reportResult.generation,
-        reportResult.store);
+        reportResult.store, changes);
       renderReportSummary();
-      renderReportCharts();
+      if (!changes) renderReportCharts();
 
       const keys = signalStoreBaseLoadKeys(signalStoreExpandedChartKeys());
       const files = nightOximetryFiles(night);
@@ -5350,7 +5410,7 @@
       startSignalStoreRangeWorker(entry);
     }
 
-    async function loadSelectedReportNight(preserveView = false) {
+    async function loadSelectedReportNight(preserveView = false, publication = null) {
       if (reportViewMode === "period") return loadReportPeriod();
       cancelReportLoadRequest();
       const night = selectedReportNight();
@@ -5365,7 +5425,6 @@
       const nightId = reportNightLoadKey(night);
       const keepView = preserveView && nightId === reportCurrentNightId &&
         !!reportResult;
-      const savedZoom = keepView ? reportZoom : null;
       const token = ++reportLoadToken;
       reportOffline = false;
       if (!keepView) {
@@ -5407,16 +5466,21 @@
           res.result.generation !== reportCurrentGeneration ||
           (res.result.store !== reportSignalStore &&
             (res.result.store?.rebuildPlots || reportSignalStore?.rebuildPlots));
+        const changes = changed && keepView && !res.cached && reportPlotChanges(publication, res.result);
+        const sameLayout = changes && reportSignalStore.tracks.length === changes.length &&
+          reportResult.state === res.result.state && reportResult.events_available === res.result.events_available;
         reportOffline = !!res.cached;
         if (changed) {
+          const savedZoom = keepView ? reportZoom : null;
           const savedPin = keepView ? reportPinnedTime : null;
-          if (keepView) resetReportData();
+          if (changes) reportSelectionResult = null;
+          else if (keepView) resetReportData();
           reportResult = res.result;
           reportZoom = savedZoom;
           setReportPin(savedPin);
 
           const loaded = await loadSignalStoreBase(
-            token, nightId, night, controller.signal);
+            token, nightId, night, controller.signal, changes);
           if (!loaded || token !== reportLoadToken) return;
         } else {
           reportBaseChartPromises.clear();
@@ -5435,7 +5499,7 @@
 
         if (token !== reportLoadToken) return;
         renderReportSummary();
-        renderReportCharts();
+        if (!sameLayout || !updateRenderedReportRange()) renderReportCharts();
         const update = res.update === REPORT_RETAINED_REASON ? "" : res.update;
         AirCANnect.ui.message("reportMsg",
           res.cached ? i18n.message("report.browser_copy") : update
@@ -5678,7 +5742,7 @@
       }
       if (reportIndexNeedsNight || (reload && !reportResult && reportLoadAbortController)) return;
       if (current) cancelReportRequests(!data.forced);
-      if (reload) loadSelectedReportNight(current && !!reportResult);
+      if (reload) loadSelectedReportNight(current && !!reportResult, data);
       if (active) {
         const token = reportLoadToken;
         loadReportSummary(false).then(() => {

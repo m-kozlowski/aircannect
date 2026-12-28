@@ -35,6 +35,7 @@ struct ReportEngineCompletion {
     ReportExecutorError executor_error = ReportExecutorError::None;
     ReportSourceId fallback_source = ReportSourceId::Summary;
     uint32_t store_generation = 0;
+    std::shared_ptr<const ReportPlotChanges> plot_changes;
     bool source_preservation_failed = false;
     bool missing_edf_sources = false;
     char error[AC_STORAGE_ERROR_MAX] = {};
@@ -203,6 +204,7 @@ private:
     bool spool_availability_complete_ = false;
     bool storage_low_space_ = false;
     std::shared_ptr<const ReportReadPlan> active_plan_;
+    std::shared_ptr<const ReportPlotChanges> active_plot_changes_;
     ReportArtifactRequest active_request_;
     ReportEngineCompletion last_completion_;
     ReportSignalStoreCatalogInput published_;

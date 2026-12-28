@@ -1805,6 +1805,20 @@ bool ReportSignalStoreBuilder::finish_build(bool *progressed) {
     checkpoint.events = events->data();
     checkpoint.events_size = events->size();
 
+    if (runtime_->plan->continuous_append()) {
+        try {
+            auto changes = std::allocate_shared<ReportPlotChanges>(
+                LargeAllocator<ReportPlotChanges>(), runtime_->track_count);
+
+            for (size_t i = 0; i < changes->size(); ++i) {
+                (*changes)[i] = runtime_->tracks[i].changed_samples;
+            }
+            bundle->plot_changes = std::move(changes);
+        } catch (const std::bad_alloc &) {
+            // The browser can reload the plots without this hint.
+        }
+    }
+
     // The checkpoint now refers only to owned snapshots and event bytes.
     runtime_->clear_work();
 

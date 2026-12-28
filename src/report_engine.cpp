@@ -1339,6 +1339,8 @@ bool ReportEngine::finish_execution(uint32_t now_ms) {
             active_plan_->missing_required_signal_mask() |
                 active_plan_->missing_optional_signal_mask();
 
+        active_plot_changes_ = std::move(bundle->plot_changes);
+
         const OperationAdmission admitted = store_.start(
             std::move(bundle),
             active_request_.ticket.generation,
@@ -1539,6 +1541,9 @@ void ReportEngine::complete_active(OperationOutcome outcome,
                                    ReportSourceId fallback_source) {
     last_completion_.request = active_request_;
     last_completion_.request.sources.reset();
+    last_completion_.plot_changes = outcome.disposition == OperationDisposition::Succeeded
+        ? std::move(active_plot_changes_) : nullptr;
+
     last_completion_.outcome = outcome;
     last_completion_.plan_status = plan_status;
     last_completion_.executor_error = executor_error;
@@ -1580,6 +1585,7 @@ void ReportEngine::reset_active() {
     store_.release_write_handles();
     fallback_acquisition_.reset();
     active_plan_.reset();
+    active_plot_changes_.reset();
     active_request_ = {};
     cancel_after_marker_ = false;
     active_store_generation_ = 0;

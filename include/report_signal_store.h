@@ -3,7 +3,9 @@
 #include <memory>
 #include <stddef.h>
 #include <stdint.h>
+#include <vector>
 
+#include "large_allocator.h"
 #include "large_byte_buffer.h"
 #include "night_catalog.h"
 #include "report_night_summary.h"
@@ -323,6 +325,10 @@ struct ReportSignalStoreMetadata {
     ReportSignalStoreNightView view;
 };
 
+// Transient sample bounds in night metadata order. An empty range means
+// the track did not change. Only a proven continuous append supplies them.
+using ReportPlotChanges = std::vector<NightCatalogTimeRange, LargeAllocator<NightCatalogTimeRange>>;
+
 class ReportSignalStoreBundle {
 public:
     ReportSignalStoreBundle() = default;
@@ -341,6 +347,7 @@ public:
     std::shared_ptr<const LargeByteBuffer> histogram;
     StorageWritePayload session_statistics;
     uint8_t checkpoint_slot = 0;
+    std::shared_ptr<const ReportPlotChanges> plot_changes;
 
     size_t signal_count() const { return signal_count_; }
     const ReportSignalStoreFilePayload *signal(size_t index) const;

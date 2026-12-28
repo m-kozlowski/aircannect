@@ -1871,6 +1871,13 @@ void ReportHttpController::publish_completion() {
     const uint64_t ox = catalog ? catalog->oximetry_identity : observed_oximetry_identity_;
     if (serial == completion_serial_ && ox == observed_oximetry_identity_) return;
 
+    // Reserve before starting the message so a failed growth still leaves
+    // room for the ordinary completion without any cache reuse hint.
+    char bounds[44];  // Two signed 64-bit timestamps, brackets and separator.
+    const bool include_changes = night.plot_changes &&
+        completion_json_.reserve(REPORT_COMPLETION_JSON_RESERVE + 64 +
+                                 night.plot_changes->size() * sizeof(bounds));
+
     char revision[17];
     snprintf(revision, sizeof(revision), "%016llx", static_cast<unsigned long long>(ox));
     completion_json_ = "{";
@@ -1892,6 +1899,29 @@ void ReportHttpController::publish_completion() {
         json_add_uint64(completion_json_, "generation", night.store_generation);
         json_add_string(completion_json_, "source_revision", revision);
         json_add_string(completion_json_, "error", error);
+
+        if (include_changes) {
+            snprintf(revision, sizeof(revision), "%016llx",
+                     static_cast<unsigned long long>(night.request.append_base.value()));
+
+            json_add_string(completion_json_, "append_base", revision);
+            completion_json_ += ",\"plot_changes\":[";
+            for (size_t i = 0; i < night.plot_changes->size(); ++i) {
+                if (i) completion_json_ += ',';
+                const auto &range = (*night.plot_changes)[i];
+                if (!range.valid()) {
+                    completion_json_ += "null";
+                    continue;
+                }
+
+                snprintf(bounds, sizeof(bounds), "[%lld,%lld]",
+                         static_cast<long long>(range.start_ms),
+                         static_cast<long long>(range.end_ms));
+
+                completion_json_ += bounds;
+            }
+            completion_json_ += ']';
+        }
     }
     completion_json_ += '}';
 
