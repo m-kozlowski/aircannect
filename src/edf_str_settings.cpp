@@ -351,42 +351,14 @@ bool append_str_get_name(std::string &names, const char *tag) {
     return true;
 }
 
-bool summary_code_from_index(uint32_t index,
-                             const int16_t *codes,
-                             size_t code_count,
-                             int16_t &digital) {
-    if (index >= code_count) return false;
-    digital = codes[index];
-    return true;
-}
-
-bool summary_tube_connected_code(uint32_t index, int16_t &digital) {
-    static constexpr int16_t kCodes[] = {3, 4, 1, 5, 2};
-    return summary_code_from_index(index,
-                                   kCodes,
-                                   sizeof(kCodes) / sizeof(kCodes[0]),
-                                   digital);
-}
-
-bool summary_humidifier_connected_code(uint32_t index,
-                                       int16_t &digital) {
-    static constexpr int16_t kCodes[] = {1, 2, 3};
-    return summary_code_from_index(index,
-                                   kCodes,
-                                   sizeof(kCodes) / sizeof(kCodes[0]),
-                                   digital);
-}
-
-bool summary_digital_from_raw(ReportSummaryField field,
-                              uint32_t raw,
-                              int16_t &digital) {
-    if (field == ReportSummaryField::TubeConnected) {
-        return summary_tube_connected_code(raw, digital);
+bool valid_summary_code(ReportSummaryField field, uint32_t code) {
+    // Air11 applies its export tables before sending Summary fields 34/35.
+    // Only settings read through Get need the RPC option-to-code mapping.
+    switch (field) {
+        case ReportSummaryField::TubeConnected: return code >= 1 && code <= 5;
+        case ReportSummaryField::HumidifierConnected: return code >= 1 && code <= 3;
+        default: return false;
     }
-    if (field == ReportSummaryField::HumidifierConnected) {
-        return summary_humidifier_connected_code(raw, digital);
-    }
-    return false;
 }
 
 struct SummarySpoolApplyContext {
@@ -724,14 +696,10 @@ bool edf_str_apply_summary_record(const ReportSummaryRecord &record,
             continue;
         }
 
-        int16_t digital = 0;
         if (report_summary_field_encoding(field) ==
-            ReportSummaryValueEncoding::EnumIndex) {
-            if (!summary_digital_from_raw(field, raw, digital)) {
-                result.unmapped++;
-                continue;
-            }
-            if (session.set_signal_digital(i, digital)) {
+            ReportSummaryValueEncoding::EnumCode) {
+            if (valid_summary_code(field, raw) &&
+                session.set_signal_digital(i, static_cast<int16_t>(raw))) {
                 result.values++;
             } else {
                 result.unmapped++;

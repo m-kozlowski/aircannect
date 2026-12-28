@@ -1,5 +1,5 @@
-REPORT_SUMMARY_FIELD(TubeConnected, EnumIndex)
-REPORT_SUMMARY_FIELD(HumidifierConnected, EnumIndex)
+REPORT_SUMMARY_FIELD(TubeConnected, EnumCode)
+REPORT_SUMMARY_FIELD(HumidifierConnected, EnumCode)
 REPORT_SUMMARY_FIELD(BlowPressure95, Hundredths)
 REPORT_SUMMARY_FIELD(BlowPressure5, Hundredths)
 REPORT_SUMMARY_FIELD(Flow95, Hundredths)

@@ -378,7 +378,7 @@ bool report_summary_field_physical_value(const ReportSummaryRecord &record,
         case ReportSummaryValueEncoding::Integer:
             out = static_cast<float>(raw);
             return true;
-        case ReportSummaryValueEncoding::EnumIndex:
+        case ReportSummaryValueEncoding::EnumCode:
         default:
             return false;
     }
