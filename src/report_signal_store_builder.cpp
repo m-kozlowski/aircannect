@@ -4,6 +4,7 @@
 #include <cmath>
 #include <limits.h>
 #include <new>
+#include <numeric>
 #include <optional>
 #include <string.h>
 #include <tuple>
@@ -13,6 +14,7 @@
 #include "large_object.h"
 #include "large_allocator.h"
 #include "edf_bytes.h"
+#include "edf_series.h"
 #include "large_scratch_array.h"
 #include "memory_manager.h"
 #include "report_night_summary.h"
@@ -29,6 +31,12 @@ namespace aircannect {
 namespace {
 
 constexpr size_t INITIAL_EVENT_CAPACITY = 64;
+
+// Keep the cutoff stable even if PLD arrives after BRP for the same minute.
+constexpr uint32_t CAPTURE_SAMPLE_GRID_MS = std::lcm(
+    std::lcm(AC_EDF_BRP_SAMPLE_MS, AC_EDF_PLD_SAMPLE_MS),
+    std::lcm(AC_EDF_SA2_SAMPLE_MS, AC_EDF_TCV_SAMPLE_MS));
+
 size_t block_buffer_budget() {
     return Memory::buffer_budget(2 * 1024 * 1024, 72 * 1024);
 }
@@ -63,7 +71,7 @@ uint64_t expected_samples(const NightCatalogTimeRange &session,
 uint8_t lod_mask(uint32_t interval_ms) {
     uint8_t mask = 0;
     if (interval_ms < 1000) mask |= REPORT_SIGNAL_STORE_LOD_1S;
-    if (interval_ms < 10000) mask |= REPORT_SIGNAL_STORE_LOD_10S;
+    if (interval_ms < REPORT_SIGNAL_STORE_LOD_10S_MS) mask |= REPORT_SIGNAL_STORE_LOD_10S;
     return mask;
 }
 
@@ -116,6 +124,11 @@ struct TrackWork {
             if (!track.same_format(format)) continue;
 
             const auto &window = mapping.output_window;
+            if (execution.continuous_append() &&
+                window.start_ms > previous_full.last_valid_sample_ms) {
+                continue;
+            }
+
             const size_t first = (window.start_ms - track.first_block_start_ms) /
                 REPORT_SIGNAL_STORE_BLOCK_MS;
             const size_t last = (window.end_ms - 1 - track.first_block_start_ms) /
@@ -256,7 +269,6 @@ struct ReportSignalStoreBuilder::Runtime {
     size_t buffered_bytes = 0;
     bool flushing_partial = false;
     int64_t count_from_ms = 0;
-    bool append_only = false;
     int64_t append_from_ms = 0;
 
     void group_rewrites(size_t first, size_t slot, bool include_partial, bool final_flush) {
@@ -271,7 +283,7 @@ struct ReportSignalStoreBuilder::Runtime {
                 work.track.first_block_start_ms != tracks[first].track.first_block_start_ms ||
                 !work.ready_to_flush(slot, include_partial, final_flush)) continue;
 
-            const auto *changed = work.changes(slot, append_only);
+            const auto *changed = work.changes(slot, plan->continuous_append());
             if (!work.track.block_write_window(slot, changed).valid()) continue;
 
             auto &member = work.publication->rewrite;
@@ -336,7 +348,6 @@ struct ReportSignalStoreBuilder::Runtime {
         buffered_bytes = 0;
         flushing_partial = false;
         count_from_ms = 0;
-        append_only = false;
         append_from_ms = 0;
     }
 
@@ -466,7 +477,7 @@ struct ReportSignalStoreBuilder::Runtime {
         if (write_sample) {
             // Replay the whole run for envelopes and statistics. Only samples
             // past this source's published end can change the stored plot.
-            if (append_only && last_timestamp_ms >= append_from_ms) {
+            if (plan->continuous_append() && last_timestamp_ms >= append_from_ms) {
                 auto &changed = work.changed_samples;
                 const int64_t first = first_timestamp_ms >= append_from_ms
                     ? first_timestamp_ms
@@ -599,6 +610,14 @@ struct ReportSignalStoreBuilder::Runtime {
             return false;
         }
 
+        int64_t through = 0;
+        for (size_t i = 0; i < full.session_count(); ++i) {
+            through = std::max(through, full.session(i)->output_window.end_ms);
+        }
+
+        const bool capture = full.night().source_flags & NIGHT_CATALOG_SOURCE_ACTIVE_CAPTURE;
+        closed_before_ms = capture ? through : align_block_start(through);
+
         for (size_t op = 0; op < full.operation_count(); ++op) {
             const auto &operation = *full.operation(op);
             const bool edf = operation.kind == ReportReadOperationKind::Numeric;
@@ -606,9 +625,19 @@ struct ReportSignalStoreBuilder::Runtime {
                 continue;
             }
 
-            const int64_t origin = edf
-                ? full.source_file(operation)->record_start_ms
+            const auto &session = full.session(operation.session_index)->output_window;
+            const auto *file = edf ? full.source_file(operation) : nullptr;
+            const int64_t origin = file
+                ? file->record_start_ms
                 : full.fallback_section(operation)->coverage.start_ms;
+
+            // Count a clipped sample in the published report but leave it
+            // in the replaceable tail until its full duration is known.
+            if (capture && file && session.end_ms == through) {
+                const int64_t tail = (through - origin) % CAPTURE_SAMPLE_GRID_MS;
+                closed_before_ms = std::min(closed_before_ms, through - tail);
+            }
+
             size_t count = 0;
             const auto *mappings = full.mappings(operation, count);
             for (size_t m = 0; m < count; ++m) {
@@ -622,12 +651,14 @@ struct ReportSignalStoreBuilder::Runtime {
                 entry.format = ReportSignalStoreTrack::format_for(
                     mapping.series, edf ? &mapping.layout.scale : nullptr, origin);
                 entry.session = operation.session_index;
-                entry.expected = expected_samples(
-                    full.session(entry.session)->output_window, interval,
-                    entry.format.grid_phase_ms);
+                entry.expected = expected_samples(session, interval, entry.format.grid_phase_ms);
                 coverage.push_back(entry);
             }
         }
+
+        // Finalization can land in the same quarter as the last capture.
+        // Its checkpoint has already folded those samples into the totals.
+        closed_before_ms = std::max(closed_before_ms, previous_checkpoint.view.closed_before_ms);
 
         std::sort(coverage.begin(), coverage.end(),
                   [](const TrackCoverage &a, const TrackCoverage &b) {
@@ -732,15 +763,7 @@ bool ReportSignalStoreBuilder::begin_build(
     runtime_->previous_metadata = previous.metadata;
     runtime_->recovery = previous;
     runtime_->fixed_signal_headers = !previous.metadata || previous_night.night.fixed_signal_headers;
-    runtime_->append_only = checkpoint_bytes && execution_plan &&
-        previous_night.night.fixed_signal_headers && request.append_base.valid() &&
-        request.append_base == previous_night.night.source_revision;
 
-    for (size_t i = 0; i < plan.session_count(); ++i) {
-        runtime_->closed_before_ms = std::max(
-            runtime_->closed_before_ms,
-            align_block_start(plan.session(i)->output_window.end_ms));
-    }
     const size_t capacity = previous_night.night.track_count;
     if (capacity > 0) {
         if (capacity > SIZE_MAX / sizeof(TrackWork)) {
@@ -1350,7 +1373,7 @@ bool ReportSignalStoreBuilder::flush_blocks(bool include_partial,
                     work.track, slot, work.blocks[slot], true,
                     work.file_exists, runtime_->request.ticket.generation,
                     lane, include_partial, work.publication.get(),
-                    work.changes(slot, runtime_->append_only));
+                    work.changes(slot, runtime_->plan->continuous_append()));
             } else {
                 admitted = store_->start_blocks(
                     work.track, slot, work.blocks + slot, block_count,

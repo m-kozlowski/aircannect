@@ -216,7 +216,7 @@ bool report_signal_store_track_valid(
         return false;
     }
     if ((track.lod_mask & REPORT_SIGNAL_STORE_LOD_10S) != 0 &&
-        track.sample_interval_ms >= 10000) {
+        track.sample_interval_ms >= REPORT_SIGNAL_STORE_LOD_10S_MS) {
         return false;
     }
 

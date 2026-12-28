@@ -1174,7 +1174,7 @@ bool ReportEngine::start_execution(uint32_t now_ms) {
 
         ReportSourceProgressReader accepted;
         ReportPlanResult resumed = ReportPlanner::resume(
-            active_plan_, progress, &accepted, &previous);
+            active_plan_, progress, &accepted, &previous, active_request_.append_base);
 
         if (resumed.status == ReportPlanStatus::InvalidCatalog) {
             // Source layout or historical coverage changed, not a tail append.

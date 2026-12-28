@@ -109,11 +109,24 @@ bool same_progress_key(const ReportSourceProgressEntry &lhs,
 }
 
 bool compatible_source(const ReportSourceProgressEntry &old_entry,
-                       const ReportSourceProgressEntry &current) {
+                       const ReportSourceProgressEntry &current,
+                       bool previous_capture) {
     if (!same_progress_key(old_entry, current) ||
         current.full_end_ms < old_entry.full_end_ms) {
         return false;
     }
+
+    // Older captures could commit half a PLD sample at a UTC quarter.
+    // A later tail update moves the published end but leaves that short
+    // contribution in the closed histograms. It cannot be subtracted.
+    const auto cursor = old_entry.cursor_ms;
+    if (old_entry.storage == ReportSourceProgressStorage::Edf &&
+        cursor > old_entry.mapping_start_ms && cursor < current.full_end_ms &&
+        (cursor == old_entry.full_end_ms ||
+         (previous_capture && cursor % REPORT_SIGNAL_STORE_BLOCK_MS == 0))) {
+        return (cursor - old_entry.file_start_ms) % old_entry.series.sample_interval_ms == 0;
+    }
+
     return true;
 }
 
@@ -1703,14 +1716,15 @@ bool collect_current_progress_entries(
     return true;
 }
 
-// Keep the statistics cursor exact. Only the plot needs the prefix of
-// the quarter containing the first new cell, possibly from other sessions.
+// Statistics resume at their own cursor. A plot that needs a whole
+// quarter also needs the earlier sessions sharing that quarter.
 struct ResumeProgress {
     explicit ResumeProgress(const ReportSourceProgressReader &saved) : previous(saved) {}
 
     const ReportSourceProgressReader &previous;
     LargeScratchArray<uint32_t> indices;
     uint32_t signals = 0;
+    uint32_t reusable_plots = 0;
     int64_t first_quarter = 0;
     uint32_t starts[REPORT_SIGNAL_STORE_MAX_BLOCKS] = {};
 
@@ -1723,6 +1737,11 @@ struct ResumeProgress {
     void include(const ReportSourceProgressEntry &entry, const ReportSourceProgressEntry *old) {
         const auto bit = report_signal_bit(entry.series.signal);
         if (!(signals & bit) || entry.series.sample_interval_ms != 40) return;
+
+        // The first new envelope needs no prefix when the last published
+        // one was complete. Statistics may still need an earlier sample.
+        if (old && (reusable_plots & bit) &&
+            old->full_end_ms % REPORT_SIGNAL_STORE_LOD_10S_MS == 0) return;
 
         const int64_t start = old ? old->cursor_ms : entry.mapping_start_ms;
         if (start >= entry.full_end_ms) return;
@@ -2257,7 +2276,8 @@ ReportPlanResult ReportPlanner::resume(
     std::shared_ptr<const ReportReadPlan> full,
     std::shared_ptr<const LargeByteBuffer> progress,
     ReportSourceProgressReader *previous,
-    const ReportSignalStoreNightView *published) try {
+    const ReportSignalStoreNightView *published,
+    SourceRevision append_base) try {
     ReportPlanResult result;
     if (!full || full->reads_published_edf()) {
         result.status = ReportPlanStatus::InvalidRequest;
@@ -2285,6 +2305,9 @@ ReportPlanResult ReportPlanner::resume(
     ResumeProgress replay(reader);
     replay.first_quarter = full->night().day_start_ms / REPORT_SIGNAL_STORE_BLOCK_MS;
     replay.signals = full->direct_25hz_mask_;
+    const bool previous_capture = published &&
+        (published->night.source_flags & NIGHT_CATALOG_SOURCE_ACTIVE_CAPTURE);
+
     uint32_t requires_edf = 0;
     if (published) {
         for (size_t i = 0; i < published->night.track_count; ++i) {
@@ -2314,7 +2337,7 @@ ReportPlanResult ReportPlanner::resume(
                    compare_progress_base(old_entry, *candidate) == 0;
                  ++candidate) {
                 has_base_match = true;
-                if (!compatible_source(old_entry, *candidate)) {
+                if (!compatible_source(old_entry, *candidate, previous_capture)) {
                     result.status = ReportPlanStatus::InvalidCatalog;
                     return result;
                 }
@@ -2349,6 +2372,10 @@ ReportPlanResult ReportPlanner::resume(
         result.status = ReportPlanStatus::InvalidCatalog;
         return result;
     }
+
+    const bool continuous = published && published->night.fixed_signal_headers &&
+        append_base.valid() && append_base == published->night.source_revision;
+    if (continuous) replay.reusable_plots = requires_edf;
 
     // Resolve each source once, even when it spans several storage reads.
     // Reuse the saved index and reserve new entries only for new mappings.
@@ -2440,6 +2467,7 @@ ReportPlanResult ReportPlanner::resume(
     resumed_plan->catalog_ = full->catalog_;
     resumed_plan->night_ = full->night_;
     resumed_plan->key_ = full->key_;
+    resumed_plan->continuous_append_ = continuous;
     resumed_plan->requested_signal_mask_ = full->requested_signal_mask_;
     resumed_plan->direct_25hz_mask_ = replay.signals;
     resumed_plan->missing_required_signal_mask_ =

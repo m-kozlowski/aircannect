@@ -70,7 +70,7 @@ bool layout(const ReportSignalStoreTrack &track,
             break;
         case ReportSignalStoreLevel::TenSeconds:
             if (!(track.lod_mask & REPORT_SIGNAL_STORE_LOD_10S)) return false;
-            result.interval_ms = 10000;
+            result.interval_ms = REPORT_SIGNAL_STORE_LOD_10S_MS;
             break;
         default:
             return false;

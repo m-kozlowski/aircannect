@@ -20,6 +20,7 @@ static constexpr const char *REPORT_SIGNAL_STORE_ROOT =
     "/aircannect/report/v9/nights";
 static constexpr int64_t REPORT_SIGNAL_STORE_BLOCK_MS =
     15LL * 60LL * 1000LL;
+static constexpr uint32_t REPORT_SIGNAL_STORE_LOD_10S_MS = 10000;
 static constexpr size_t REPORT_SIGNAL_STORE_MAX_BLOCKS = 128;
 static constexpr size_t REPORT_SIGNAL_STORE_BLOCK_BITMAP_BYTES =
     REPORT_SIGNAL_STORE_MAX_BLOCKS / 8;

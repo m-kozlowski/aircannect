@@ -86,7 +86,8 @@ public:
         std::shared_ptr<const ReportReadPlan> full,
         std::shared_ptr<const LargeByteBuffer> progress,
         ReportSourceProgressReader *previous = nullptr,
-        const ReportSignalStoreNightView *published = nullptr);
+        const ReportSignalStoreNightView *published = nullptr,
+        SourceRevision append_base = {});
 
 private:
     struct PublishedWindow;

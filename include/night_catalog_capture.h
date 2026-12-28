@@ -21,7 +21,7 @@ public:
     bool prepare(const EdfSessionMetadata &metadata,
                  std::shared_ptr<const EdfStorageProgress> progress);
 
-    // Return the UTC-aligned quarter boundary safe for publication, or zero
+    // Return the UTC-aligned five-minute boundary safe for publication, or zero
     // when the current session has no usable primary numeric coverage.
     int64_t closed_end() const;
     bool publication_due(const std::shared_ptr<const NightCatalog> &previous,

@@ -16,7 +16,7 @@
 namespace aircannect {
 namespace {
 
-constexpr int64_t CAPTURE_QUARTER_MS = 15LL * 60LL * 1000LL;
+constexpr int64_t CAPTURE_INTERVAL_MS = 5LL * 60LL * 1000LL;
 
 struct CaptureFiles {
     NightCatalogSourceFileInput files[AC_EDF_REPORT_SESSION_FILE_MAX] = {};
@@ -409,7 +409,7 @@ bool capture_files(const EdfSessionMetadata &metadata,
 
 int64_t publication_boundary(int64_t primary_end_ms) {
     if (primary_end_ms <= 0) return 0;
-    return primary_end_ms - primary_end_ms % CAPTURE_QUARTER_MS;
+    return primary_end_ms - primary_end_ms % CAPTURE_INTERVAL_MS;
 }
 
 int64_t closed_end_for_capture(const EdfSessionMetadata &metadata,
@@ -895,7 +895,7 @@ std::shared_ptr<const NightCatalog> NightCatalogCapture::build(
     *files = runtime_->files;
 
     if (publication_end_ms <= 0 ||
-        publication_end_ms % CAPTURE_QUARTER_MS != 0 ||
+        publication_end_ms % CAPTURE_INTERVAL_MS != 0 ||
         publication_end_ms > closed_end_for_capture(metadata, *files) ||
         !clip_capture_files(*files, publication_end_ms) ||
         files->file_count == 0 ||

@@ -293,6 +293,13 @@ OperationAdmission ReportSignalStoreService::start_metadata(
 }
 
 bool ReportSignalStoreService::submit_read() {
+    // Recounting a clipped sample can touch a block without changing
+    // its plot. Leave both its envelopes and its presence page alone.
+    if (!write_window_.valid()) {
+        finish_blocks();
+        return true;
+    }
+
     char path[AC_STORAGE_PATH_MAX] = {};
     const uint16_t page = presence_bytes_ ? 0 : track_.presence_page(slot_);
     if (publication_ && publication_->direct_edf && !page) {
@@ -368,8 +375,25 @@ bool ReportSignalStoreService::merge_read() {
         }
 
         if (publication_->direct_edf) {
-            const auto &block = *blocks_[0];
-            const auto *bits = block.data() + ReportEdfQuarter::presence_offset(block);
+            auto &block = *blocks_[0];
+            auto *bits = block.data() + ReportEdfQuarter::presence_offset(block);
+
+            // Only a continuous append leaves earlier envelopes in place.
+            // Copy their committed bits, including any holes. Check the
+            // entire first changed envelope against the incoming samples.
+            if (track_.storage == ReportSampleStorage::Edf && write_window_.start_ms > 0) {
+                constexpr auto span = REPORT_SIGNAL_STORE_LOD_10S_MS;
+                const size_t cells = (write_window_.start_ms / span) *
+                    (span / track_.sample_interval_ms);
+
+                memcpy(bits, page.data, cells / 8);
+                if (cells % 8) {
+                    const uint8_t mask = (1u << (cells % 8)) - 1;
+                    auto &shared = bits[cells / 8];
+                    shared = (shared & ~mask) | (page.data[cells / 8] & mask);
+                }
+            }
+
             if (!preserves_page(page.data, bits)) {
                 fail("report_source_changed_incomplete");
                 return true;
@@ -453,11 +477,6 @@ uint16_t ReportTrackPublication::allocate_page(size_t slot) const {
 }
 
 void ReportSignalStoreService::prepare_planes() {
-    if (!write_window_.valid()) {
-        finish_blocks();
-        return;
-    }
-
     if (publication_ && presence_block_ < block_count_) {
         phase_ = Phase::EncodePresence;
         return;
