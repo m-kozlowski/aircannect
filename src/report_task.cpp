@@ -2338,11 +2338,14 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
     }
 
     bool materialize_due_reconcile(uint32_t now_ms) {
+        // A pending refresh puts the worker on its short I/O wait. Keep the
+        // idle deadline due until the export releases background work.
         if (rebuild_started || !reconcile_pending ||
             !deadline_due(now_ms, reconcile_due_ms) ||
             pending_refresh.valid() || refresh_generation != 0 ||
             (!reconcile_post_therapy &&
-             (pending_catalog_save_post_therapy || post_therapy_build.valid())) ||
+             (activity.export_work_claimed || pending_catalog_save_post_therapy ||
+              post_therapy_build.valid())) ||
             catalog_refresh.active() || catalog_load_pending) {
             return false;
         }

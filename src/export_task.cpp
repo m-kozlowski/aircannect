@@ -278,8 +278,9 @@ void ExportTask::cancel_maintenance(ExportEndpoint endpoint) {
 bool ExportTask::cancel_post_therapy() {
     if (!runtime_ || !lock_inputs(0)) return false;
 
-    if (runtime_->inputs.command.sequence != 0 &&
-        runtime_->inputs.command.request.reason == ExportReason::PostTherapy) {
+    // The next stop queues a fresh session and rearms its idle work.
+    const auto &request = runtime_->inputs.command.request;
+    if (request.reason == ExportReason::PostTherapy || request.shares_turn()) {
         runtime_->inputs.command = Command();
     }
     unlock_inputs();
@@ -365,7 +366,12 @@ bool ExportTask::apply_command(const Command &command) {
     if (command.sequence == 0) return true;
 
     for (const auto &backend : runtime_->backends) {
-        if (backend.status().busy()) return false;
+        const auto status = backend.status();
+        if (!status.busy()) continue;
+
+        const bool peer = command.request.shares_turn() && status.shares_turn &&
+                          backend.definition().id != command.request.endpoint;
+        if (!peer || status.durable_state_pending) return false;
     }
 
     const auto *backend = runtime_->backends.find(command.request.endpoint);
@@ -422,32 +428,58 @@ void ExportTask::finish_command(const Command &command, bool failed) {
 }
 
 ExportStep ExportTask::step_endpoint() {
-    // Local completion must drain before another endpoint can use storage.
     const auto &backends = runtime_->backends;
-    for (const auto &backend : backends) {
-        if (backend.status().durable_state_pending) return backend.step();
-    }
-    for (const auto &backend : backends) {
-        if (backend.status().executing()) return backend.step();
-    }
-
-    // A deadline wake must reach the due engine on this turn.
     const uint32_t now_ms = millis();
-    size_t selected = next_idle_endpoint_;
+    size_t running = backends.count;
+    bool can_yield = false;
+    size_t history = backends.count;
+    size_t priority = backends.count;
+
     for (size_t i = 0; i < backends.count; ++i) {
         const size_t index = (next_idle_endpoint_ + i) % backends.count;
-        if (millis_deadline_reached(now_ms, backends[index].status().retry_due_ms)) {
-            selected = index;
-            break;
+        const auto status = backends[index].status();
+        // A receipt still owns the atomic writer even after a transfer ends.
+        if (status.durable_state_pending) return backends[index].step();
+
+        if (status.state == ExportState::Working) {
+            running = index;
+            can_yield = status.shares_turn;
+            continue;
+        }
+
+        const bool due = millis_deadline_reached(now_ms, status.retry_due_ms);
+        const bool ready = !runtime_blocked_ && status.configured && status.network_available;
+        if (status.shares_turn) {
+            if (ready && (status.awaiting() || due) && history == backends.count) history = index;
+        } else if ((due || (ready && status.awaiting())) && priority == backends.count) {
+            priority = index;
         }
     }
 
+    // Ask for a handoff, never interrupt a transfer or a receipt write.
+    // The engine stays Working until it has released its connection.
+    if (running != backends.count) {
+        next_idle_endpoint_ = (running + 1) % backends.count;
+        const bool peer = history != backends.count || priority != backends.count;
+        const bool yield_turn = can_yield && peer && !runtime_blocked_ && network_ready_ &&
+            static_cast<uint32_t>(now_ms - turn_started_ms_) >= AC_EXPORT_HISTORY_TURN_MS;
+        return backends[running].step(yield_turn);
+    }
+
+    // Waiting for storage before starting a turn must not skip this peer.
+    // Advance the cursor above once the engine actually runs.
+    turn_started_ms_ = now_ms;
+    if (priority == backends.count && history != backends.count)
+        return backends[history].step();
+
+    const size_t selected = priority == backends.count ? next_idle_endpoint_ : priority;
     next_idle_endpoint_ = (selected + 1) % backends.count;
     return backends[selected].step();
 }
 
 uint32_t ExportTask::next_wait_ms(const PublishedInputs &inputs, ExportStep result) const {
-    if (result == ExportStep::Working) return AC_EXPORT_TASK_WORK_TICK_MS;
+    const uint32_t active_wait = result == ExportStep::Working
+        ? AC_EXPORT_TASK_WORK_TICK_MS : AC_EXPORT_TASK_BUSY_RECHECK_MS;
 
     bool busy = result == ExportStep::Waiting || inputs.command.sequence != 0 ||
                 (inputs.network.ipv4_ready && !network_ready_);
@@ -457,7 +489,10 @@ uint32_t ExportTask::next_wait_ms(const PublishedInputs &inputs, ExportStep resu
     uint32_t wait_ms = AC_EXPORT_TASK_IDLE_TICK_MS;
     for (const auto &backend : runtime_->backends) {
         const auto status = backend.status();
-        if (status.executing()) return AC_EXPORT_TASK_BUSY_RECHECK_MS;
+        // Rotation no longer wakes the worker by deferring its peers on
+        // every main loop. A pending SD operation can finish in one tick.
+        if (status.executing()) return status.shares_turn ? AC_EXPORT_HISTORY_TICK_MS : active_wait;
+
         busy = busy || status.busy();
 
         if (!status.retry_due_ms) continue;
@@ -469,6 +504,7 @@ uint32_t ExportTask::next_wait_ms(const PublishedInputs &inputs, ExportStep resu
         }
     }
 
+    if (result == ExportStep::Working) return AC_EXPORT_TASK_WORK_TICK_MS;
     return busy ? std::min(wait_ms, AC_EXPORT_TASK_BUSY_RECHECK_MS) : wait_ms;
 }
 
@@ -677,7 +713,9 @@ void ExportTask::run() {
                     released = backend.release_media() && released;
                 }
                 if (released) {
-                    finish_command(inputs.command, false);
+                    // Keep a history request queued just before USB took
+                    // ownership. Its destination has not seen it yet.
+                    if (!inputs.command.request.shares_turn()) finish_command(inputs.command, false);
                     if (publish_work_claim()) {
                         work_reservation_.fetch_and(static_cast<uint8_t>(~EndpointStep));
                         publish_status();

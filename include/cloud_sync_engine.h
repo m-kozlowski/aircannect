@@ -25,6 +25,7 @@ struct CloudSyncStatus {
     bool configured = false;
     bool network_available = false;
     bool pending = false;
+    bool shares_turn = false;
     bool durable_state_pending = false;
     uint32_t config_generation = 0;
     uint32_t completed_check_generation = 0;
@@ -74,7 +75,7 @@ public:
     bool request_sync(const ExportRequest &request);
     // An explicit selection follows recovery of the previous import.
     bool request_import(CloudBatch selection = {});
-    ExportStep step();
+    ExportStep step(bool yield_turn = false);
     bool release_media();
 
 protected:

@@ -196,6 +196,7 @@ private:
     bool network_ready_ = false;
     bool runtime_blocked_ = true;
     size_t next_idle_endpoint_ = 0;
+    uint32_t turn_started_ms_ = 0;
     uint32_t next_command_sequence_ = 1;
     std::atomic<uint8_t> work_reservation_{0};
     std::atomic<bool> storage_suspend_requested_{false};

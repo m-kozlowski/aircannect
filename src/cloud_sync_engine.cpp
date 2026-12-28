@@ -123,7 +123,8 @@ ExportStep CloudSyncEngine::test_connection(ExportConnectionTest &test) {
 }
 
 bool CloudSyncEngine::request_check() {
-    if (!status_.configured || status_.state == ExportState::Working) return false;
+    if (!status_.configured || status_.state == ExportState::Working ||
+        status_.state == ExportState::Paused) return false;
 
     // A manual check must not replace a pending import or shorten Retry-After.
     if (work_ != Work::Check && (status_.pending || status_.state == ExportState::Error)) {
@@ -131,6 +132,7 @@ bool CloudSyncEngine::request_check() {
     }
 
     work_ = Work::Check;
+    status_.shares_turn = false;
     if (status_.retry_due_ms && !strcmp(status_.last_error, "http_429") &&
         !millis_deadline_reached(millis(), status_.retry_due_ms)) return true;
 
@@ -148,6 +150,7 @@ bool CloudSyncEngine::request_import(CloudBatch selection) {
     if (status_.retry_due_ms) return selection.files.empty();
     selection_ = std::move(selection);
     work_ = Work::Read;
+    status_.shares_turn = sync_ && sync_->shares_turn();
     status_.pending = true;
     status_.state = ExportState::Pending;
     return true;
@@ -167,6 +170,7 @@ bool CloudSyncEngine::request_sync(const ExportRequest &request) {
             if (sync_ && sync_->reason == ExportReason::Oximetry) rearm_oximetry();
             cancel_automatic_.store(false);
             sync_ = request;
+            status_.shares_turn = false;
             if (work_ == Work::Check) resume_after_check_ = true;
             else work_ = Work::Read;
         }
@@ -214,6 +218,7 @@ ExportStep CloudSyncEngine::check_account() {
 
     if (resume_after_check_) {
         resume_after_check_ = false;
+        status_.shares_turn = sync_ && sync_->shares_turn();
         reset_import(JournalSlot::PostTherapy);
         return next(Work::Read);
     }
@@ -268,7 +273,8 @@ bool CloudSyncEngine::release_media() {
     }
 
     reset_run();
-    if (status_.state == ExportState::Working) status_.state = ExportState::Pending;
+    if (status_.state == ExportState::Working || status_.state == ExportState::Paused)
+        status_.state = ExportState::Pending;
     return true;
 }
 
@@ -280,6 +286,7 @@ ExportStep CloudSyncEngine::complete() {
     status_.updated_ms = millis();
     status_.checking = false;
     status_.pending = false;
+    status_.shares_turn = false;
     status_.state = ExportState::Idle;
     return ExportStep::Idle;
 }
@@ -375,7 +382,7 @@ ExportStep CloudSyncEngine::remote_failure() {
     return fail(error, delay);
 }
 
-ExportStep CloudSyncEngine::step() try {
+ExportStep CloudSyncEngine::step(bool yield_turn) try {
     if (status_.durable_state_pending) return persist();
 
     if (cancel_automatic_.exchange(false) && sync_ && sync_->reason != ExportReason::Manual) {
@@ -383,6 +390,7 @@ ExportStep CloudSyncEngine::step() try {
         // journal and any server cooldown. The next stop rearms backfill.
         if (sync_->reason == ExportReason::Oximetry) rearm_oximetry();
         sync_.reset();
+        status_.shares_turn = false;
         if (work_ == Work::Check) {
             resume_after_check_ = false;
         } else if (status_.retry_due_ms) {
@@ -400,12 +408,23 @@ ExportStep CloudSyncEngine::step() try {
 
     if (!status_.pending) return ExportStep::Idle;
     if (!status_.network_available || !current()) {
+        if (status_.state == ExportState::Paused) return ExportStep::Waiting;
         if (status_.state == ExportState::Working) release_media();
         status_.state = ExportState::Pending;
         return ExportStep::Waiting;
     }
 
-    if (status_.state == ExportState::Pending) {
+    if (status_.state == ExportState::Paused) {
+        // Poll immediately if due. Only this destination's turns count
+        // toward the processing timeout.
+        if (poll_started_) {
+            const uint32_t paused_ms = millis() - status_.updated_ms;
+            poll_started_ = nonzero_millis(poll_started_ + paused_ms);
+        }
+
+        status_.state = ExportState::Working;
+        Log::logf(CAT_EXPORT, LOG_INFO, "[%s] resumed history\n", tag_);
+    } else if (status_.state == ExportState::Pending) {
         status_.state = ExportState::Working;
         status_.checking = work_ == Work::Check;
         status_.started_ms = millis();
@@ -420,6 +439,19 @@ ExportStep CloudSyncEngine::step() try {
                       reason, *sync_->day ? sync_->day : "*",
                       unsigned(sync_->session_days ? sync_->session_days->size() : 0));
         }
+        return ExportStep::Working;
+    }
+
+    // Transfer phases run a complete HTTP request in one step. The durable
+    // write above must finish before releasing the connection or the cursor.
+    if (yield_turn && (work_ == Work::Select || work_ == Work::Plan ||
+                       work_ == Work::Create || work_ == Work::Upload ||
+                       work_ == Work::Process || work_ == Work::Status ||
+                       work_ == Work::VerifyMissing)) {
+        client().disconnect();
+        status_.state = ExportState::Paused;
+        status_.updated_ms = millis();
+        Log::logf(CAT_EXPORT, LOG_INFO, "[%s] paused history\n", tag_);
         return ExportStep::Working;
     }
 

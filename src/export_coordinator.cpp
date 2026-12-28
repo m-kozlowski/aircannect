@@ -193,7 +193,7 @@ void ExportCoordinator::poll(const ExportReportActivity &report,
 
     for (const auto active : status.order) {
         const auto &work = status.endpoint(active);
-        if (!work.executing()) continue;
+        if (!work.executing() || work.shares_turn) continue;
 
         for (const auto other : status.order) {
             if (other != active &&
@@ -454,16 +454,22 @@ void ExportCoordinator::poll_idle_backfill(
         return;
     }
 
+    bool history_running = false;
     for (const auto id : status.order) {
-        if (!status.endpoint(id).configured) schedule(id).backfill_queued_generation = 0;
+        const auto &current = status.endpoint(id);
+        if (!current.configured) schedule(id).backfill_queued_generation = 0;
         if (!check_settled(id, status)) {
             idle_backfill_due_ms_ = 0;
             return;
         }
+        if (current.state == ExportState::Working && current.shares_turn) history_running = true;
     }
 
-    const bool busy = !status.network_ready || task_->endpoint_work_claimed() ||
-        status.busy || report.foreground_active || report.background_active ||
+    // Let the other ready destinations queue their own pending work during
+    // the same idle interval. Only the worker grants access to the network.
+    const bool busy = !status.network_ready || status.command_pending ||
+        (!history_running && (task_->endpoint_work_claimed() || status.busy)) ||
+        report.foreground_active || report.background_active ||
         activity.therapy_active || activity.realtime_stream_active || activity.ota_install_active ||
         activity.edf_finalization_pending || post_therapy_pending();
     if (busy) {

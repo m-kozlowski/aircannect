@@ -82,6 +82,7 @@ struct SleepHqSyncRuntimeStatus {
     uint32_t oximetry_deadline = 0;
     SleepHqSyncState state = SleepHqSyncState::Disabled;
     bool pending = false;
+    bool shares_turn = false;
     bool configured = false;
     bool network_available = false;
     uint32_t retry_due_ms = 0;
@@ -112,7 +113,7 @@ public:
                StoragePathPort &path_port);
 
     // export task
-    ExportStep step();
+    ExportStep step(bool yield_turn = false);
     ExportStep test_connection(ExportConnectionTest &test);
     bool release_media();
 
@@ -123,7 +124,7 @@ public:
 
     // sync requests
     bool request_check(const char *reason = "manual");
-    bool request_sync(const char *reason = "manual");
+    bool request_sync(ExportReason reason = ExportReason::Manual);
     bool request_sync_day(const char *day, const char *reason = "manual_day");
     bool request_post_therapy_sync(std::shared_ptr<const StorageScanChildren> days);
     bool request_oximetry(const char *day = nullptr);
@@ -175,9 +176,18 @@ private:
     enum class RunKind : uint8_t {
         Check,
         Sync,
+        IdleBackfill,
         PostTherapySync,
         Oximetry,
     };
+
+    static bool full_sync(RunKind kind) {
+        return kind == RunKind::Sync || kind == RunKind::IdleBackfill;
+    }
+
+    static bool shares_turn(RunKind kind) {
+        return kind == RunKind::IdleBackfill || kind == RunKind::Oximetry;
+    }
 
     enum class InflightPhase : uint8_t {
         None,
@@ -442,6 +452,7 @@ private:
     std::atomic<uint8_t> runtime_state_{
         static_cast<uint8_t>(SleepHqSyncState::Disabled)};
     std::atomic<bool> runtime_pending_{false};
+    std::atomic<bool> runtime_shares_turn_{false};
     std::atomic<bool> runtime_configured_{false};
     std::atomic<uint32_t> runtime_config_generation_{0};
     std::atomic<uint32_t> runtime_team_id_{0};

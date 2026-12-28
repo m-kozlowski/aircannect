@@ -26,12 +26,13 @@ enum class ExportOperation : uint8_t { Check, Sync, Reconcile };
 enum class ExportReason : uint8_t {
     Manual, Startup, IdleBackfill, PostTherapy, Maintenance, Oximetry, ConnectionTest,
 };
-enum class ExportState : uint8_t { Disabled, Idle, Pending, Working, Error };
+enum class ExportState : uint8_t { Disabled, Idle, Pending, Working, Error, Paused };
 
 inline const char *export_state_name(ExportState state) {
     switch (state) {
         case ExportState::Disabled: return "disabled";
         case ExportState::Idle: return "idle";
+        case ExportState::Paused:
         case ExportState::Pending: return "pending";
         case ExportState::Working: return "working";
         case ExportState::Error: return "error";
@@ -86,6 +87,10 @@ struct ExportRequest {
     std::shared_ptr<const StorageScanChildren> session_days = {};
     std::shared_ptr<ExportConnectionTest> test = {};
 
+    bool shares_turn() const {
+        return reason == ExportReason::IdleBackfill || reason == ExportReason::Oximetry;
+    }
+
     bool supported(const ExportBackendDefinition &definition) const {
         if (endpoint != definition.id ||
             (reason == ExportReason::ConnectionTest) != bool(test)) return false;
@@ -104,6 +109,7 @@ struct ExportEndpointStatus {
     bool configured = false;
     bool network_available = false;
     bool pending = false;
+    bool shares_turn = false;
     bool durable_state_pending = false;
     uint32_t retry_due_ms = 0;
     uint32_t oximetry_generation = 0; // Zero while supplemental imports are off.

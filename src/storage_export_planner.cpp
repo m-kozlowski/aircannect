@@ -229,6 +229,26 @@ StorageExportPlannerResult StorageExportPlanner::next_full_card(
         release_datalog_day_inventory();
     }
 
+    // The first turn must publish the shared files even on a large card.
+    while (common_files_pending() && budget > 0) {
+        const size_t source_index = catalog_source_index_++;
+        budget--;
+
+        StorageExportInventoryEntryView entry;
+        if (!catalog_->entry(source_index, entry)) continue;
+        if (build_file_item(entry,
+                            nullptr,
+                            entry.local_state_stale,
+                            out,
+                            error_out,
+                            error_out_size)) {
+            return StorageExportPlannerResult::Item;
+        }
+        if (error_out && error_out[0]) {
+            return StorageExportPlannerResult::Error;
+        }
+    }
+
     while (budget > 0) {
         if (day_active_) {
             if (!datalog_day_inventory_loaded(day_name_)) {
@@ -292,27 +312,7 @@ StorageExportPlannerResult StorageExportPlanner::next_full_card(
             return StorageExportPlannerResult::Yield;
         }
 
-        while (catalog_source_index_ < catalog_->source_size() && budget > 0) {
-            const size_t source_index = catalog_source_index_++;
-            budget--;
-
-            StorageExportInventoryEntryView entry;
-            if (!catalog_->entry(source_index, entry)) continue;
-            if (build_file_item(entry,
-                                nullptr,
-                                entry.local_state_stale,
-                                out,
-                                error_out,
-                                error_out_size)) {
-                return StorageExportPlannerResult::Item;
-            }
-            if (error_out && error_out[0]) {
-                return StorageExportPlannerResult::Error;
-            }
-        }
-        return catalog_source_index_ >= catalog_->source_size()
-            ? StorageExportPlannerResult::Done
-            : StorageExportPlannerResult::Yield;
+        return StorageExportPlannerResult::Done;
     }
     return StorageExportPlannerResult::Yield;
 }

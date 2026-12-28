@@ -61,6 +61,9 @@ public:
         size_t error_out_size);
     void reset();
     bool started() const { return started_; }
+    bool common_files_pending() const {
+        return catalog_ && catalog_source_index_ < catalog_->source_size();
+    }
 
     StorageExportPlannerResult next(StorageExportPlannerItem &out,
                                     char *error_out,

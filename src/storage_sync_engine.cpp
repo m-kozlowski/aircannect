@@ -62,8 +62,8 @@ void StorageSyncEngine::publish_runtime_locked() {
     runtime_durable_state_pending_.store(metadata_save_pending_);
     runtime_enabled_.store(status_.enabled);
     runtime_configured_.store(status_.configured);
-    const RunKind visible_kind = status_.state == StorageSyncState::Working
-        ? current_run_kind_ : pending_run_kind_;
+    const RunKind visible_kind = run_kind_locked();
+    runtime_shares_turn_.store(visible_kind == RunKind::IdleBackfill);
     runtime_scheduled_reconcile_.store(
         run_kind_is_scheduled_reconcile(visible_kind) &&
         (status_.state == StorageSyncState::Working || status_.pending ||
@@ -93,9 +93,14 @@ const char *StorageSyncEngine::work_phase_name(WorkPhase phase) {
         case WorkPhase::ValidateLocal: return "validate_local";
         case WorkPhase::FlushState: return "flush_state";
         case WorkPhase::WriteDoneMarker: return "write_done_marker";
+        case WorkPhase::Pause: return "pause";
         case WorkPhase::Finish: return "finish";
     }
     return "unknown";
+}
+
+StorageSyncEngine::RunKind StorageSyncEngine::run_kind_locked() const {
+    return status_.state == StorageSyncState::Working ? current_run_kind_ : pending_run_kind_;
 }
 
 const char *StorageSyncEngine::run_kind_reason(RunKind kind) {
@@ -129,15 +134,24 @@ bool StorageSyncEngine::run_kind_is_scheduled_reconcile(RunKind kind) {
 bool StorageSyncEngine::release_media() {
     if (!lock(0)) return false;
 
-    reset_run_locked(false);
+    // USB invalidates the cursor. Keep the admitted request, including
+    // its optional oximetry scope, and plan again from the SD receipts.
+    const bool resume = status_.pending && run_kind_locked() == RunKind::IdleBackfill;
+    reset_run_locked(resume);
     session_days_.reset();
     metadata_loaded_ = false;
     metadata_save_pending_ = false;
     pending_metadata_bytes_.reset();
     retry_due_ms_ = 0;
-    status_.pending = false;
-    status_.state = status_.configured ? StorageSyncState::Idle
-                                      : StorageSyncState::Disabled;
+
+    if (resume) {
+        pending_run_kind_ = RunKind::IdleBackfill;
+        status_.state = StorageSyncState::Pending;
+    } else {
+        status_.state = status_.configured ? StorageSyncState::Idle
+                                          : StorageSyncState::Disabled;
+    }
+
     publish_runtime_locked();
     unlock();
     return true;
@@ -462,6 +476,7 @@ void StorageSyncEngine::configure(const ExportEndpointConfig &config) {
             request_operation_abort();
         } else {
             if (status_.manual_check) client_.abort_connection();
+            if (status_.state == StorageSyncState::Paused) reset_run_locked(false);
             apply_config_locked();
         }
     }
@@ -724,7 +739,13 @@ bool StorageSyncEngine::request_sync_with_kind(RunKind kind, const char *label,
         return covered;
     }
 
+    if (status_.state == StorageSyncState::Paused) {
+        unlock();
+        return false;
+    }
+
     if (status_.state != StorageSyncState::Working) {
+        cancel_post_therapy_requested_.store(false);
         copy_cstr(publication_source_, sizeof(publication_source_), source ? source : "");
         copy_cstr(publication_day_, sizeof(publication_day_), day ? day : "");
         status_.pending = true;
@@ -806,8 +827,11 @@ void StorageSyncEngine::cancel_post_therapy_sync() {
 
 bool StorageSyncEngine::queue_post_therapy_locked(uint32_t now_ms) {
     if (!status_.enabled || !status_.configured) return false;
-    if (status_.state == StorageSyncState::Working) return false;
+    if (status_.state == StorageSyncState::Working || status_.state == StorageSyncState::Paused)
+        return false;
 
+    // A therapy start can precede this stop without an intervening step.
+    cancel_post_therapy_requested_.store(false);
     status_.pending = true;
     status_.state = StorageSyncState::Pending;
     status_.manual_check = false;
@@ -1420,12 +1444,12 @@ bool StorageSyncEngine::cancel_scheduled_reconcile_locked() {
 bool StorageSyncEngine::cancel_post_therapy_locked() {
     if (!cancel_post_therapy_requested_.exchange(false)) return false;
 
-    const bool current = status_.state == StorageSyncState::Working &&
-                         current_run_kind_ == RunKind::PostTherapy;
-    const bool pending = pending_run_kind_ == RunKind::PostTherapy &&
-                         (status_.pending ||
-                          status_.state == StorageSyncState::Error);
-    if (!current && !pending) return false;
+    // The next stop rearms backfill. No paused cursor may outlive the
+    // recording it describes or hold up that stop's session export.
+    const auto kind = run_kind_locked();
+    const bool stop = kind == RunKind::PostTherapy &&
+        (status_.pending || status_.state == StorageSyncState::Error);
+    if (!stop && !(kind == RunKind::IdleBackfill && status_.pending)) return false;
 
     session_days_.reset();
     reset_run_locked(false);
@@ -1441,7 +1465,7 @@ bool StorageSyncEngine::cancel_post_therapy_locked() {
 
     Log::logf(CAT_EXPORT,
               LOG_INFO,
-              "[%s] stale post-therapy sync cancelled by new therapy\n", client_.tag);
+              "[%s] %s cancelled by new therapy\n", client_.tag, run_kind_reason(kind));
     return true;
 }
 
@@ -1494,9 +1518,7 @@ bool StorageSyncEngine::prepare_step_locked(uint32_t now_ms, ExportStep &result)
         return false;
     }
     status_.network_available = network_available_.load();
-    const RunKind run_kind = status_.state == StorageSyncState::Working
-        ? current_run_kind_ : pending_run_kind_;
-    if (run_kind != RunKind::StartupCheck) {
+    if (run_kind_locked() != RunKind::StartupCheck) {
         const StorageWorkloadSnapshot storage =
             StorageService::workload_snapshot();
         if (!storage.valid || storage.busy || storage.edf_queued > 0 ||
@@ -1510,8 +1532,12 @@ bool StorageSyncEngine::prepare_step_locked(uint32_t now_ms, ExportStep &result)
             return false;
         }
     }
-    if (status_.state != StorageSyncState::Working &&
-        !begin_run_locked()) {
+    if (status_.state == StorageSyncState::Paused) {
+        status_.state = StorageSyncState::Working;
+        abort_requested_.store(false);
+        publish_runtime_locked();
+        Log::logf(CAT_EXPORT, LOG_INFO, "[%s] resumed history\n", client_.tag);
+    } else if (status_.state != StorageSyncState::Working && !begin_run_locked()) {
         result = ExportStep::Idle;
         return false;
     }
@@ -1682,6 +1708,7 @@ bool StorageSyncEngine::phase_has_local_io(WorkPhase phase) {
         case WorkPhase::ValidateLocal:
         case WorkPhase::FlushState:
         case WorkPhase::WriteDoneMarker:
+        case WorkPhase::Pause:
         case WorkPhase::Finish:
             return false;
     }
@@ -1737,6 +1764,7 @@ void StorageSyncEngine::execute_local_io_phase(WorkPhase phase,
         case WorkPhase::ValidateLocal:
         case WorkPhase::FlushState:
         case WorkPhase::WriteDoneMarker:
+        case WorkPhase::Pause:
         case WorkPhase::Finish:
             copy_cstr(result.error,
                       sizeof(result.error),
@@ -1796,6 +1824,7 @@ ExportStep StorageSyncEngine::publish_local_io_phase_locked(
         case WorkPhase::ValidateLocal:
         case WorkPhase::FlushState:
         case WorkPhase::WriteDoneMarker:
+        case WorkPhase::Pause:
         case WorkPhase::Finish:
             fail_locked("invalid_local_io_phase");
             return ExportStep::Idle;
@@ -1986,6 +2015,18 @@ ExportStep StorageSyncEngine::step_finish_locked() {
         return ExportStep::Working;
     }
 
+    if (phase_ == WorkPhase::Pause) {
+        release_upload_buffer_locked();
+        client_prepared_ = false;
+        ensured_remote_dir_[0] = 0;
+        phase_ = WorkPhase::ResolveHost;
+        pending_run_kind_ = current_run_kind_;
+        status_.state = StorageSyncState::Paused;
+        publish_runtime_locked();
+        Log::logf(CAT_EXPORT, LOG_INFO, "[%s] paused history\n", client_.tag);
+        return ExportStep::Working;
+    }
+
     finish_run_locked();
     return ExportStep::Idle;
 }
@@ -2031,6 +2072,7 @@ ExportStep StorageSyncEngine::step_work_phase_locked() {
         case WorkPhase::CloseRemote:
             return step_close_remote_locked(error, sizeof(error));
 
+        case WorkPhase::Pause:
         case WorkPhase::Finish:
             return step_finish_locked();
 
@@ -2159,7 +2201,7 @@ ExportStep StorageSyncEngine::step_manual_check_locked() {
     return result;
 }
 
-ExportStep StorageSyncEngine::step() {
+ExportStep StorageSyncEngine::step(bool yield_turn) {
     if (!lock(20)) return ExportStep::Waiting;
     if (status_.manual_check && status_.state == StorageSyncState::Working) {
         const auto result = step_manual_check_locked();
@@ -2171,6 +2213,10 @@ ExportStep StorageSyncEngine::step() {
     if (!prepare_step_locked(nonzero_millis(millis()), result)) {
         unlock();
         return result;
+    }
+
+    if (yield_turn && phase_ == WorkPhase::NextFile && !export_planner_.common_files_pending()) {
+        phase_ = WorkPhase::Pause;
     }
 
     const WorkPhase phase = phase_;
@@ -2247,6 +2293,7 @@ StorageSyncRuntimeStatus StorageSyncEngine::runtime_status() const {
     out.configured = runtime_configured_.load();
     out.network_available = network_available_.load();
     out.scheduled_reconcile = runtime_scheduled_reconcile_.load();
+    out.shares_turn = runtime_shares_turn_.load();
     out.config_generation = runtime_config_generation_.load();
     out.completed_sequence = runtime_completed_sequence_.load();
     out.last_reconcile_epoch = runtime_last_reconcile_epoch_.load();

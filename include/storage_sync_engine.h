@@ -90,6 +90,7 @@ struct StorageSyncRuntimeStatus {
     bool configured = false;
     bool network_available = false;
     bool scheduled_reconcile = false;
+    bool shares_turn = false;
     uint32_t retry_due_ms = 0;
     uint32_t config_generation = 0;
     uint32_t completed_sequence = 0;
@@ -115,7 +116,7 @@ public:
                StoragePathPort &path_port);
 
     // export task
-    ExportStep step();
+    ExportStep step(bool yield_turn = false);
     ExportStep test_connection(ExportConnectionTest &test);
     bool release_media();
 
@@ -160,6 +161,7 @@ private:
         ValidateLocal,
         FlushState,
         WriteDoneMarker,
+        Pause,
         Finish,
     };
 
@@ -206,6 +208,7 @@ private:
     void apply_config_locked();
     void apply_pending_config_locked();
     static const char *work_phase_name(WorkPhase phase);
+    RunKind run_kind_locked() const;
     static const char *run_kind_reason(RunKind kind);
     static bool run_kind_is_verify(RunKind kind);
     static bool run_kind_is_reconcile(RunKind kind);
@@ -320,6 +323,7 @@ private:
     std::atomic<bool> runtime_enabled_{false};
     std::atomic<bool> runtime_configured_{false};
     std::atomic<bool> runtime_scheduled_reconcile_{false};
+    std::atomic<bool> runtime_shares_turn_{false};
     std::atomic<uint32_t> runtime_config_generation_{0};
     std::atomic<uint32_t> runtime_completed_sequence_{0};
     std::atomic<uint64_t> runtime_last_reconcile_epoch_{0};

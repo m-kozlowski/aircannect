@@ -202,6 +202,7 @@ void SleepHqSyncEngine::publish_runtime_locked() {
     const uint32_t generation = status_.config_generation;
     runtime_state_.store(static_cast<uint8_t>(status_.state));
     runtime_pending_.store(status_.pending);
+    runtime_shares_turn_.store(shares_turn(pending_run_kind_));
     runtime_configured_.store(status_.configured);
     runtime_config_generation_.store(generation);
     runtime_team_id_.store(status_.team_id);
@@ -384,6 +385,7 @@ void SleepHqSyncEngine::configure(const SleepHqExportConfig &config) {
             pending_config_valid_ = true;
             request_operation_abort();
         } else {
+            if (status_.state == SleepHqSyncState::Paused) reset_run_locked(false);
             apply_config_locked(config);
         }
     }
@@ -414,7 +416,8 @@ bool SleepHqSyncEngine::request_locked(RunKind kind,
     if (datalog_day && !storage_export_is_datalog_day_name(datalog_day)) {
         return false;
     }
-    if (status_.state == SleepHqSyncState::Working) return false;
+    if (status_.state == SleepHqSyncState::Working || status_.state == SleepHqSyncState::Paused)
+        return false;
 
     if (retry_due_ms_ && pending_run_kind_ == RunKind::Oximetry &&
         kind != RunKind::Oximetry) {
@@ -422,6 +425,8 @@ bool SleepHqSyncEngine::request_locked(RunKind kind,
         ++oximetry_generation_;
     }
 
+    // A therapy start only cancels work admitted before it.
+    cancel_post_therapy_requested_.store(false);
     session_days_.reset();
     pending_run_kind_ = kind;
     pending_datalog_day_[0] = '\0';
@@ -479,14 +484,15 @@ bool SleepHqSyncEngine::request_oximetry(const char *day) {
     return accepted;
 }
 
-bool SleepHqSyncEngine::request_sync(const char *reason) {
+bool SleepHqSyncEngine::request_sync(ExportReason reason) {
     if (!lock(0)) return false;
-    const bool queued = request_locked(RunKind::Sync, reason);
+    const bool backfill = reason == ExportReason::IdleBackfill;
+    const char *label = backfill ? "idle_backfill" : "manual";
+    const bool queued = request_locked(backfill ? RunKind::IdleBackfill : RunKind::Sync, label);
     publish_runtime_locked();
     unlock();
     if (queued) {
-        Log::logf(CAT_EXPORT, LOG_INFO, "[SLEEPHQ] sync queued reason=%s\n",
-                  reason && *reason ? reason : "manual");
+        Log::logf(CAT_EXPORT, LOG_INFO, "[SLEEPHQ] sync queued reason=%s\n", label);
     }
     return queued;
 }
@@ -579,7 +585,7 @@ bool SleepHqSyncEngine::begin_run_locked(uint32_t now_ms) {
 
     reset_run_locked(false);
     current_run_kind_ = kind;
-    if (kind == RunKind::Sync && !*datalog_day) rejected_days_.clear();
+    if (full_sync(kind) && !*datalog_day) rejected_days_.clear();
     if (kind == RunKind::Oximetry && !*datalog_day) rejected_recordings_.clear();
 
     copy_cstr(current_datalog_day_filter_,
@@ -912,6 +918,15 @@ bool SleepHqSyncEngine::release_media() {
     if (!lock(0)) return false;
     session_days_.reset();
 
+    // A queued turn owns no media yet. A suspended import must drop its
+    // inventory and recover from the journal, just as on network loss.
+    if (shares_turn(pending_run_kind_) &&
+        (status_.pending || status_.state == SleepHqSyncState::Working)) {
+        if (status_.state != SleepHqSyncState::Pending) fail_locked("preempted");
+        unlock();
+        return true;
+    }
+
     reset_run_locked(false);
     retry_due_ms_ = 0;
     status_.pending = false;
@@ -1210,14 +1225,14 @@ void SleepHqSyncEngine::queue_retry_locked(uint32_t now_ms) {
 bool SleepHqSyncEngine::cancel_post_therapy_locked() {
     if (!cancel_post_therapy_requested_.exchange(false)) return false;
 
-    const bool current = status_.state == SleepHqSyncState::Working &&
-                         current_run_kind_ == RunKind::PostTherapySync;
-    const bool pending = pending_run_kind_ == RunKind::PostTherapySync &&
-                         (status_.pending ||
-                          (status_.state == SleepHqSyncState::Error &&
-                           retry_due_ms_ != 0));
-    if (!current && !pending) return false;
+    const bool running = status_.state == SleepHqSyncState::Working;
+    const auto kind = running ? current_run_kind_ : pending_run_kind_;
+    const bool stop_retry = kind == RunKind::PostTherapySync &&
+        status_.state == SleepHqSyncState::Error && retry_due_ms_ != 0;
+    if (!running && !status_.pending && !stop_retry) return false;
+    if (kind != RunKind::PostTherapySync && !shares_turn(kind)) return false;
 
+    if (kind == RunKind::Oximetry) ++oximetry_generation_;
     session_days_.reset();
     reset_run_locked(false);
     status_.state = status_.configured ? SleepHqSyncState::Idle
@@ -1232,7 +1247,7 @@ bool SleepHqSyncEngine::cancel_post_therapy_locked() {
 
     Log::logf(CAT_EXPORT,
               LOG_INFO,
-              "[SLEEPHQ] stale post-therapy sync cancelled by new therapy\n");
+              "[SLEEPHQ] automatic sync cancelled by new therapy\n");
     return true;
 }
 
@@ -1356,7 +1371,7 @@ bool SleepHqSyncEngine::remember_rejected_day_locked() try {
 
         replan_after_import_ = true;
     } else {
-        if (current_run_kind_ != RunKind::Sync && current_run_kind_ != RunKind::PostTherapySync)
+        if (!full_sync(current_run_kind_) && current_run_kind_ != RunKind::PostTherapySync)
             return false;
 
         const uint32_t date = strtoul(submission_day_, nullptr, 10);
@@ -1399,7 +1414,7 @@ void SleepHqSyncEngine::exchange_import_locked() {
 }
 
 void SleepHqSyncEngine::overlap_next_day_locked() {
-    if (current_run_kind_ != RunKind::Sync || *current_datalog_day_filter_ ||
+    if (!full_sync(current_run_kind_) || *current_datalog_day_filter_ ||
         !*submission_key_ || waiting_import_ || process_reply_lost_ ||
         damaged_journal_[0] || damaged_journal_[1]) return;
 
@@ -4450,7 +4465,7 @@ ExportStep SleepHqSyncEngine::step_work_phase_locked() {
     return ExportStep::Idle;
 }
 
-ExportStep SleepHqSyncEngine::step() {
+ExportStep SleepHqSyncEngine::step(bool yield_turn) {
     if (!lock(20)) return ExportStep::Waiting;
     client_.clear_last_request();
     const uint32_t now = nonzero_millis(millis());
@@ -4460,6 +4475,29 @@ ExportStep SleepHqSyncEngine::step() {
         return ExportStep::Idle;
     }
     queue_retry_locked(now);
+    if (status_.state == SleepHqSyncState::Paused) {
+        if (runtime_blocked_.load() || !network_available_.load()) {
+            unlock();
+            return ExportStep::Waiting;
+        }
+
+        // A processing import can overlap this upload. Poll it when due,
+        // without charging another destination's turn to its timeout.
+        const uint32_t paused_ms = now - status_.updated_ms;
+        if (import_process_started_ms_) {
+            import_process_started_ms_ = nonzero_millis(import_process_started_ms_ + paused_ms);
+        }
+        if (waiting_import_ && waiting_import_->started_ms) {
+            waiting_import_->started_ms = nonzero_millis(waiting_import_->started_ms + paused_ms);
+        }
+
+        abort_requested_.store(false);
+        status_.state = SleepHqSyncState::Working;
+        status_.pending = false;
+        publish_runtime_locked();
+        Log::logf(CAT_EXPORT, LOG_INFO, "[SLEEPHQ] resumed history\n");
+    }
+
     if (abort_requested_.load() &&
         status_.state == SleepHqSyncState::Working) {
         fail_locked("preempted");
@@ -4484,6 +4522,18 @@ ExportStep SleepHqSyncEngine::step() {
     }
 
     const WorkPhase phase = phase_;
+    if (yield_turn && (phase == WorkPhase::NextFile || phase == WorkPhase::ProcessImport ||
+                       phase == WorkPhase::WaitImport || phase == WorkPhase::FetchImport)) {
+        client_.disconnect();
+        status_.state = SleepHqSyncState::Paused;
+        status_.pending = true;
+        status_.updated_ms = now;
+        publish_runtime_locked();
+        unlock();
+        Log::logf(CAT_EXPORT, LOG_INFO, "[SLEEPHQ] paused history\n");
+        return ExportStep::Working;
+    }
+
     if (!phase_has_blocking_io(phase)) {
         const ExportStep result = step_work_phase_locked();
         unlock();
@@ -4555,6 +4605,7 @@ SleepHqSyncRuntimeStatus SleepHqSyncEngine::runtime_status() const {
     out.state = static_cast<SleepHqSyncState>(runtime_state_.load());
     if (out.state == SleepHqSyncState::Error) out.retry_due_ms = retry_due_ms_.load();
     out.pending = runtime_pending_.load();
+    out.shares_turn = runtime_shares_turn_.load();
     out.configured = runtime_configured_.load();
     out.network_available = network_available_.load();
     out.config_generation = runtime_config_generation_.load();

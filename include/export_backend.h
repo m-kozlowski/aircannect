@@ -10,7 +10,7 @@ class ExportBackend {
 public:
     struct Operations {
         bool (*request)(void *, const ExportRequest &);
-        ExportStep (*step)(void *);
+        ExportStep (*step)(void *, bool yield_turn);
         ExportEndpointStatus (*status)(void *);
         bool (*release_media)(void *);
         void (*cancel)(void *, ExportReason);
@@ -30,7 +30,7 @@ public:
     bool request(const ExportRequest &request) const {
         return ops_->request(engine_, request);
     }
-    ExportStep step() const { return ops_->step(engine_); }
+    ExportStep step(bool yield_turn = false) const { return ops_->step(engine_, yield_turn); }
     ExportStep test_connection(ExportConnectionTest &test) const {
         return ops_->test_connection(engine_, test);
     }

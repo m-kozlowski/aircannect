@@ -72,8 +72,7 @@ bool request_engine(SleepHqSyncEngine &engine, const ExportRequest &request) {
     }
     if (request.day[0]) return engine.request_sync_day(request.day, "manual_day");
 
-    return engine.request_sync(request.reason == ExportReason::IdleBackfill
-                                   ? "idle_backfill" : "manual");
+    return engine.request_sync(request.reason);
 }
 
 bool request_engine(CloudSyncEngine &engine, const ExportRequest &request) {
@@ -101,6 +100,7 @@ ExportEndpointStatus common_status(const Status &source) {
     out.configured = source.configured;
     out.network_available = source.network_available;
     out.pending = source.pending;
+    out.shares_turn = source.shares_turn;
     out.retry_due_ms = source.retry_due_ms;
     out.config_generation = source.config_generation;
     return out;
@@ -151,7 +151,7 @@ const ExportBackend::Operations &operations() {
         [](void *e, const ExportRequest &r) {
             return request_engine(*static_cast<Engine *>(e), r);
         },
-        [](void *e) { return static_cast<Engine *>(e)->step(); },
+        [](void *e, bool yield_turn) { return static_cast<Engine *>(e)->step(yield_turn); },
         [](void *e) { return engine_status(*static_cast<Engine *>(e)); },
         [](void *e) { return static_cast<Engine *>(e)->release_media(); },
         [](void *e, ExportReason r) {
