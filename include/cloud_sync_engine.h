@@ -95,6 +95,7 @@ protected:
         OximetryDay, OximetrySource, OximetryFile, Catalog, Day, Inspect,
         Create, Upload, Process, Status, VerifyMissing, Receipts, Remove
     };
+    enum class JournalSlot { PostTherapy, Main };
 
     bool current() const;
     BackgroundOperationControl operation(bool draft = false);
@@ -108,6 +109,8 @@ protected:
     void note_saved_refusal(const StorageExportInventory::RejectedFile &file);
     void reset_run();
 
+    void reset_import(JournalSlot slot);
+    ExportStep advance_journal();
     ExportStep load();
     ExportStep decode();
     ExportStep checkpoint(Work next);
@@ -169,6 +172,7 @@ protected:
     std::optional<OximetryExportPlan> oximetry_;
 
     CloudBatch selection_;
+    JournalSlot journal_slot_ = JournalSlot::PostTherapy;
     CloudImport journal_;
     bool saved_ = false;
     bool selected_ = false;

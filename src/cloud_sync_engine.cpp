@@ -160,6 +160,17 @@ bool CloudSyncEngine::request_sync(const ExportRequest &request) {
     // A stop can arrive before startup checks or during a backoff. Do not
     // hold the shared command slot waiting for this account to become ready.
     if (status_.state == ExportState::Error) {
+        if (request.reason == ExportReason::PostTherapy && status_.retry_due_ms &&
+            (!sync_ || sync_->reason != ExportReason::Manual)) {
+            // Keep the server's deadline. The coordinator will rearm idle
+            // backfill for the interrupted work after this stop.
+            if (sync_ && sync_->reason == ExportReason::Oximetry) rearm_oximetry();
+            cancel_automatic_.store(false);
+            sync_ = request;
+            if (work_ == Work::Check) resume_after_check_ = true;
+            else work_ = Work::Read;
+        }
+
         if (request.reason == ExportReason::Oximetry) rearm_oximetry();
         Log::logf(CAT_EXPORT, LOG_INFO, "[%s] sync deferred error=%s\n", tag_, status_.last_error);
         return true;
@@ -194,7 +205,6 @@ ExportStep CloudSyncEngine::check_account() {
     char hex[65];
     hex_encode(account.fingerprint.data(), account.fingerprint.size(), hex, sizeof(hex), HexCase::Lower);
     storage_append_child_path(root_, hex, account_dir_, sizeof(account_dir_));
-    storage_append_child_path(account_dir_, "inflight.state", journal_path_, sizeof(journal_path_));
 
     status_.completed_check_generation = status_.config_generation;
     status_.last_check_epoch = storage_export_current_epoch_seconds_or_zero();
@@ -204,6 +214,7 @@ ExportStep CloudSyncEngine::check_account() {
 
     if (resume_after_check_) {
         resume_after_check_ = false;
+        reset_import(JournalSlot::PostTherapy);
         return next(Work::Read);
     }
     return complete();
@@ -224,6 +235,16 @@ void CloudSyncEngine::reset_run() {
     client().disconnect();
     planner_.reset();
     oximetry_.reset();
+    selected_ = false;
+    reset_import(JournalSlot::PostTherapy);
+    if (work_ != Work::Check) work_ = Work::Read;
+}
+
+void CloudSyncEngine::reset_import(JournalSlot slot) {
+    journal_slot_ = slot;
+    const char *name = slot == JournalSlot::PostTherapy ? "post.state" : "inflight.state";
+    storage_append_child_path(account_dir_, name, journal_path_, sizeof(journal_path_));
+
     inventory_.reset();
     other_day_.reset();
     prepared_.reset();
@@ -236,9 +257,8 @@ void CloudSyncEngine::reset_run() {
 
     journal_ = {};
     cursor_ = 0;
-    saved_ = selected_ = preparing_ = changed_ = refreshed_str_ = deferred_ = false;
+    saved_ = preparing_ = changed_ = refreshed_str_ = deferred_ = false;
     poll_due_ = poll_started_ = 0;
-    if (work_ != Work::Check) work_ = Work::Read;
 }
 
 bool CloudSyncEngine::release_media() {
@@ -431,6 +451,17 @@ ExportStep CloudSyncEngine::step() try {
     return fail("allocation_failed");
 }
 
+ExportStep CloudSyncEngine::advance_journal() {
+    // Recover the interrupted stop before opening the main journal. Once
+    // planning starts, all batches in this run already have their slot.
+    if (journal_slot_ == JournalSlot::PostTherapy && !planner_.started()) {
+        reset_import(JournalSlot::Main);
+        return next(Work::Read);
+    }
+
+    return next(Work::Select);
+}
+
 ExportStep CloudSyncEngine::load() {
     if (!io_.active()) {
         const auto admission = io_.request_read(journal_path_, AC_STORAGE_PREPARED_READ_MAX_BYTES,
@@ -448,7 +479,7 @@ ExportStep CloudSyncEngine::load() {
     }
 
     prepared_ = io_.take_file();
-    if (!prepared_.exists()) return next(Work::Select);
+    if (!prepared_.exists()) return advance_journal();
     if (!prepared_.size()) return next(Work::Quarantine);
 
     reading_ = LargeByteBuffer::allocate(prepared_.size());
@@ -476,22 +507,36 @@ ExportStep CloudSyncEngine::decode() {
     if (decoded == CloudImport::Decode::OutOfMemory) return fail("journal_decode_alloc");
     if (decoded == CloudImport::Decode::Damaged || !select_files(true)) return next(Work::Quarantine);
 
-    saved_ = true;
     if (sync_ && sync_->reason == ExportReason::PostTherapy) {
         const auto &days = sync_->session_days;
         const auto &batch = journal_.batch;
-        const auto in_session = [&](const char *day) {
-            return !*day || (days && std::find(days->begin(), days->end(), day) != days->end());
-        };
+        bool overlaps = !*batch.day && (!days || days->empty());
+        bool newer = false;
 
-        if (batch.oximetry() || !in_session(batch.day) || !in_session(batch.previous_day)) {
+        // Either half of a Breathing Room noon pair needs the same import.
+        if (days) {
+            for (const auto &day : *days) {
+                if (!batch.oximetry() && (day == batch.day || day == batch.previous_day)) {
+                    overlaps = true;
+                    break;
+                }
+                if (batch.oximetry() || day > batch.day) newer = true;
+            }
+        }
+
+        // A third stop must finish the previous stop before reusing its
+        // slot. The main journal stays on the card for idle backfill.
+        if (!overlaps && (!newer || journal_slot_ == JournalSlot::Main)) {
             Log::logf(CAT_EXPORT, LOG_INFO, "[%s] import day=%s left for idle backfill\n", tag_,
                       batch.day);
 
-            return complete();
+            if (!newer) return complete();
+            reset_import(JournalSlot::PostTherapy);
+            return next(Work::Select);
         }
     }
 
+    saved_ = true;
     if (scope_ == StorageExportPlannerScope::BreathingRoom) {
         Log::logf(CAT_EXPORT, LOG_INFO, "[%s] resume day=%s phase=%s sessions=%u\n", tag_,
                   journal_.batch.day, journal_.phase_name(), unsigned(journal_.sessions.size()));
@@ -525,7 +570,8 @@ ExportStep CloudSyncEngine::persist() {
                 : io_.request_replace(journal_path_, writing_, generation);
         } else if (work_ == Work::Quarantine) {
             char name[64], diagnostic[AC_STORAGE_PATH_MAX];
-            snprintf(name, sizeof(name), "inflight.bad-%llu-%lu",
+            snprintf(name, sizeof(name), "%s.bad-%llu-%lu",
+                     journal_slot_ == JournalSlot::PostTherapy ? "post" : "inflight",
                      static_cast<unsigned long long>(storage_export_current_epoch_seconds_or_zero()),
                      static_cast<unsigned long>(millis()));
             if (!storage_append_child_path(account_dir_, name, diagnostic, sizeof(diagnostic))) {
@@ -570,7 +616,7 @@ ExportStep CloudSyncEngine::persist() {
         if (!sync_ && selection_.files.empty()) selection_ = std::move(journal_.batch);
         return fail("import_deferred");
     }
-    return next(Work::Select);
+    return advance_journal();
 }
 
 ExportStep CloudSyncEngine::select() {
