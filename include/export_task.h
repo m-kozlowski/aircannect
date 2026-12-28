@@ -129,6 +129,7 @@ private:
         EndpointStep = 2,
         UpdateCheck = 4,
         EndpointActive = 8,
+        ParkedHistory = 16,
     };
 
     struct Command {
@@ -195,6 +196,7 @@ private:
     uint32_t network_ready_since_ms_ = 0;
     bool network_ready_ = false;
     bool runtime_blocked_ = true;
+    bool hold_history_ = false;
     size_t next_idle_endpoint_ = 0;
     uint32_t turn_started_ms_ = 0;
     uint32_t next_command_sequence_ = 1;

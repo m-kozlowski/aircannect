@@ -37,6 +37,7 @@ public:
                paged_work_pending() || month_result_ == MonthResult::Busy;
     }
     bool tracks_pending() const { return prepare_pending_; }
+    bool track_build_due(uint32_t now_ms) const;
     bool poll(uint32_t now_ms, const NightCatalog *nights = nullptr);
     template<class MonthSource>
     bool poll_indexed(uint32_t now_ms, const MonthSource &source) {
@@ -102,6 +103,9 @@ private:
     };
 
     void release();
+    bool signals_ready(uint32_t now_ms) const;
+    bool reading_manifest() const { return active_track_ ? active_manifest_ : manifest_only_; }
+
     bool poll_nights(uint32_t now_ms, const NightLookup &nights);
     bool ring_offset(int64_t start_ms, const NightLookup &nights, int32_t &offset);
     bool consume_file(const StorageScanEntryView &entry, std::string_view source,

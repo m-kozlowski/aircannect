@@ -30,7 +30,7 @@ class CrashDiagnostics;
 class FlashPartitionUpdate;
 class EdfRecorderManager;
 class EventBroker;
-class ExportCoordinator;
+class BackgroundWorkCoordinator;
 class FirmwareInstaller;
 class FirmwareUrlSource;
 class LiveChartService;
@@ -330,7 +330,7 @@ private:
 
 class ExportConsoleCommands final : public ConsoleCommandGroup {
 public:
-    explicit ExportConsoleCommands(ExportCoordinator &exports);
+    explicit ExportConsoleCommands(BackgroundWorkCoordinator &exports);
 
     bool execute(const String &command,
                  const String &rest,
@@ -338,7 +338,7 @@ public:
                  ConsoleCommandSession &session) override;
 
 private:
-    ExportCoordinator &exports_;
+    BackgroundWorkCoordinator &exports_;
 };
 
 enum class NetworkPendingCommand : uint8_t { None, Ping };

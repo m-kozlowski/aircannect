@@ -248,7 +248,8 @@ bool ExportTask::request(const ExportRequest &request) {
     command.sequence = next_command_sequence_++;
     if (next_command_sequence_ == 0) next_command_sequence_++;
 
-    work_reservation_.fetch_or(ExportDemand);
+    const bool parked = request.shares_turn() && runtime_->inputs.activity.hold_export_history();
+    work_reservation_.fetch_or(parked ? ParkedHistory : ExportDemand);
     unlock_inputs();
     if (request.test) {
         wake();
@@ -350,6 +351,7 @@ void ExportTask::apply_inputs(const PublishedInputs &inputs,
 
     if (inputs.activity_generation != applied_activity_generation_) {
         runtime_blocked_ = runtime_blocked(inputs.activity);
+        hold_history_ = inputs.activity.hold_export_history() && !runtime_blocked_;
         applied_activity_generation_ = inputs.activity_generation;
     }
 
@@ -447,11 +449,15 @@ ExportStep ExportTask::step_endpoint() {
             continue;
         }
 
+        if (status.shares_turn) {
+            if (!runtime_blocked_ && status.history_ready(now_ms) && history == backends.count)
+                history = index;
+            continue;
+        }
+
         const bool due = millis_deadline_reached(now_ms, status.retry_due_ms);
         const bool ready = !runtime_blocked_ && status.configured && status.network_available;
-        if (status.shares_turn) {
-            if (ready && (status.awaiting() || due) && history == backends.count) history = index;
-        } else if ((due || (ready && status.awaiting())) && priority == backends.count) {
+        if ((due || (ready && status.awaiting())) && priority == backends.count) {
             priority = index;
         }
     }
@@ -461,10 +467,14 @@ ExportStep ExportTask::step_endpoint() {
     if (running != backends.count) {
         next_idle_endpoint_ = (running + 1) % backends.count;
         const bool peer = history != backends.count || priority != backends.count;
-        const bool yield_turn = can_yield && peer && !runtime_blocked_ && network_ready_ &&
-            static_cast<uint32_t>(now_ms - turn_started_ms_) >= AC_EXPORT_HISTORY_TURN_MS;
+        const bool rotate = peer && now_ms - turn_started_ms_ >= AC_BACKGROUND_TURN_MS;
+        const bool yield_turn = can_yield && !runtime_blocked_ && network_ready_ &&
+                                (hold_history_ || rotate);
         return backends[running].step(yield_turn);
     }
+
+    // The fallback step can also resume a paused destination.
+    if (hold_history_ && priority == backends.count) return ExportStep::Idle;
 
     // Waiting for storage before starting a turn must not skip this peer.
     // Advance the cursor above once the engine actually runs.
@@ -492,6 +502,7 @@ uint32_t ExportTask::next_wait_ms(const PublishedInputs &inputs, ExportStep resu
         // Rotation no longer wakes the worker by deferring its peers on
         // every main loop. A pending SD operation can finish in one tick.
         if (status.executing()) return status.shares_turn ? AC_EXPORT_HISTORY_TICK_MS : active_wait;
+        if (hold_history_ && status.shares_turn) continue;
 
         busy = busy || status.busy();
 
@@ -512,20 +523,29 @@ bool ExportTask::publish_work_claim() {
     if (!runtime_ || !lock_inputs(0)) return false;
 
     bool active = runtime_->inputs.command.request.test != nullptr;
-    bool pending = runtime_->inputs.command.sequence != 0;
+    const auto &command = runtime_->inputs.command;
+    bool pending = command.sequence && !command.request.shares_turn();
+    bool history = command.sequence && command.request.shares_turn();
     for (const auto &backend : runtime_->backends) {
         const auto status = backend.status();
         active = active || status.executing();
-        pending = pending || status.awaiting();
+        if (status.shares_turn) history = history || status.awaiting();
+        else pending = pending || status.awaiting();
     }
-    const bool ready_pending = pending && network_ready_ && !runtime_blocked_;
+
+    // Parked work still reserves the next network turn ahead of a scheduled
+    // update check. Only release the card once all active I/O has drained.
+    uint8_t claim = active ? ExportDemand | EndpointActive : 0;
+    if (network_ready_ && !runtime_blocked_) {
+        if (pending) claim |= ExportDemand;
+        if (history) claim |= hold_history_ ? ParkedHistory : ExportDemand;
+    }
 
     uint8_t current = work_reservation_.load();
     uint8_t next;
     do {
-        next = static_cast<uint8_t>(current & ~(ExportDemand | EndpointActive));
-        if (active || ready_pending) next |= ExportDemand;
-        if (active) next |= EndpointActive;
+        next = static_cast<uint8_t>(current & ~(ExportDemand | EndpointActive | ParkedHistory));
+        next |= claim;
     } while (!work_reservation_.compare_exchange_weak(current, next));
     unlock_inputs();
     return true;
@@ -587,7 +607,7 @@ bool ExportTask::endpoint_work_claimed() const {
 bool ExportTask::try_begin_update_check(bool manual) {
     uint8_t current = work_reservation_.load();
     const uint8_t blocked = EndpointStep | EndpointActive | UpdateCheck |
-                            (manual ? 0 : ExportDemand);
+                            (manual ? 0 : ExportDemand | ParkedHistory);
     while ((current & blocked) == 0) {
         if (work_reservation_.compare_exchange_weak(
                 current, static_cast<uint8_t>(current | UpdateCheck))) {

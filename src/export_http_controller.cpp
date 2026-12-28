@@ -5,7 +5,7 @@
 #include <algorithm>
 
 #include "export_backends.h"
-#include "export_coordinator.h"
+#include "background_work_coordinator.h"
 #include "report_task.h"
 #include "ble_sensor_source.h"
 #include "oximetry_archive.h"
@@ -137,7 +137,7 @@ bool send_status_json(AsyncWebServerRequest *request, LargeTextBuffer &json) {
 
 }  // namespace
 
-bool ExportHttpController::begin(ExportCoordinator &coordinator, ReportTask &reports, BleSensorSource &sensors) {
+bool ExportHttpController::begin(BackgroundWorkCoordinator &coordinator, ReportTask &reports, BleSensorSource &sensors) {
     reports_ = &reports;
     sensors_ = &sensors;
     coordinator_ = &coordinator;

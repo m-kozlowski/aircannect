@@ -6,6 +6,19 @@
 
 namespace aircannect {
 
+struct ReportWorkSnapshot {
+    bool initialized = false;
+    bool foreground_active = false;
+    bool background_requested = false;
+    bool background_active = false;
+    bool background_released = false;
+    bool post_therapy_settle_pending = false;
+};
+
+// Only automatic history work participates. A handoff closes admission to
+// both workers until the outgoing report has reached a safe stopping point.
+enum class BackgroundTurn : uint8_t { Idle, Reports, DrainingReports, Exports };
+
 struct ActivitySnapshot {
     bool therapy_active = false;
     bool edf_finalization_pending = false;
@@ -14,10 +27,21 @@ struct ActivitySnapshot {
     bool ota_install_active = false;
     bool manual_update_check_active = false;
     bool export_work_claimed = false;
+    BackgroundTurn background_turn = BackgroundTurn::Idle;
     bool storage_low_space = false;
     bool as11_rpc_available = true;
     bool supports_as11_spools = true;
     uint32_t generation = 0;
+
+    bool hold_export_history() const {
+        return background_turn == BackgroundTurn::Reports ||
+               background_turn == BackgroundTurn::DrainingReports;
+    }
+
+    bool hold_report_history() const {
+        return background_turn == BackgroundTurn::Exports ||
+               background_turn == BackgroundTurn::DrainingReports;
+    }
 };
 
 struct NetworkSnapshot {

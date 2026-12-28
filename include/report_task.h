@@ -93,16 +93,12 @@ struct ReportTaskOperationalSnapshot {
     char warning[AC_STORAGE_ERROR_MAX] = {};
 };
 
-struct ReportTaskControlSnapshot {
-    bool initialized = false;
+struct ReportTaskControlSnapshot : ReportWorkSnapshot {
     bool task_started = false;
     ReportTaskState state = ReportTaskState::Stopped;
     uint32_t catalog_generation = 0;
     uint32_t durable_catalog_generation = 0;
     uint32_t last_successful_night_ticket = 0;
-    bool foreground_active = false;
-    bool background_active = false;
-    bool post_therapy_settle_pending = false;
     bool builds_deferred = false;
     NightCatalogRefreshState catalog_refresh_state =
         NightCatalogRefreshState::Idle;
@@ -330,7 +326,7 @@ public:
         int32_t offset_minutes);
     OperationAdmission publish_source_change(
         const ReportSourceChange &change);
-    void publish_activity(const ActivitySnapshot &activity);
+    bool publish_activity(const ActivitySnapshot &activity);
     void publish_capture_session(const EdfSessionMetadata &metadata);
     // Null on admission, otherwise a stable diagnostic reason.
     const char *publish_summary_observation(SummaryObservation observation);

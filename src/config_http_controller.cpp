@@ -14,7 +14,7 @@
 #include "button_binding_config.h"
 #include "config_service.h"
 #include "debug_log.h"
-#include "export_coordinator.h"
+#include "background_work_coordinator.h"
 #include "http_request_utils.h"
 #include "http_response_utils.h"
 #include "json_util.h"
@@ -449,7 +449,7 @@ void build_schema_json(LargeTextBuffer &json) {
 
 }  // namespace
 
-bool ConfigHttpController::begin(ConfigService &config, ExportCoordinator &exports) {
+bool ConfigHttpController::begin(ConfigService &config, BackgroundWorkCoordinator &exports) {
     config_ = &config;
     exports_ = &exports;
     if (!commands_.begin()) return false;

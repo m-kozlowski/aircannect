@@ -600,10 +600,19 @@ void ReportOximetryArchive::pause_signals() {
     if (signals_ && active_track_ && !active_manifest_) signals_->pause();
 }
 
+bool ReportOximetryArchive::signals_ready(uint32_t now_ms) const {
+    return signals_ && prepare_pending_ && published_ &&
+        (preparing_ || !signal_retry_at_ || int32_t(now_ms - signal_retry_at_) >= 0);
+}
+
+bool ReportOximetryArchive::track_build_due(uint32_t now_ms) const {
+    // A selected night can read its existing manifests during an export.
+    return !reading_manifest() && signals_ready(now_ms);
+}
+
 bool ReportOximetryArchive::poll_signals(uint32_t now_ms, bool background_allowed) try {
-    if (!signals_ || !prepare_pending_ || !published_ ||
-        (!preparing_ && signal_retry_at_ && int32_t(now_ms - signal_retry_at_) < 0)) return false;
-    if (!(active_track_ ? active_manifest_ : manifest_only_) && !background_allowed) {
+    if (!signals_ready(now_ms)) return false;
+    if (!background_allowed && !reading_manifest()) {
         pause_signals();
         return false;
     }

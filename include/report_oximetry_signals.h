@@ -29,6 +29,7 @@ public:
                StorageAtomicWritePort &writes);
     void reset();
     void pause();
+    bool io_pending() const;
     bool step(ReportOximetryRecording &recording, Mode mode = Mode::Build);
     bool finished() const;
     bool retryable() const;

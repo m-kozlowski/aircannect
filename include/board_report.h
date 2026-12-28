@@ -34,7 +34,7 @@ static constexpr uint32_t AC_EXPORT_TASK_WORK_TICK_MS = 20;
 static constexpr uint32_t AC_EXPORT_HISTORY_TICK_MS = 1;
 static constexpr uint32_t AC_EXPORT_TASK_IDLE_TICK_MS = 10000;
 static constexpr uint32_t AC_EXPORT_ACTIVITY_GRACE_MS = 3000;
-static constexpr uint32_t AC_EXPORT_HISTORY_TURN_MS = 5 * 60 * 1000;
+static constexpr uint32_t AC_BACKGROUND_TURN_MS = 5 * 60 * 1000;
 static constexpr uint32_t AC_EXPORT_FULL_RECONCILE_IDLE_GRACE_MS =
     5UL * 60UL * 1000UL;
 static constexpr uint64_t AC_EXPORT_FULL_RECONCILE_INTERVAL_SECONDS =

@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <array>
 
+#include "runtime_clock.h"
 #include "storage_scan_port.h"
 
 namespace aircannect {
@@ -149,6 +150,11 @@ struct ExportEndpointStatus {
     }
 
     bool awaiting() const { return pending || state == ExportState::Pending; }
+    bool history_ready(uint32_t now_ms) const {
+        return shares_turn && configured && network_available &&
+               (executing() || awaiting() || millis_deadline_reached(now_ms, retry_due_ms));
+    }
+
     bool active() const { return executing() || (awaiting() && network_available); }
     bool busy() const { return executing() || pending; }
     bool ready() const { return state == ExportState::Idle && !pending; }

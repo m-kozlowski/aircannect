@@ -11,25 +11,21 @@
 
 namespace aircannect {
 
-struct ExportReportActivity {
-    std::shared_ptr<const StorageScanChildren> session_days = {};
-    bool foreground_active = false;
-    bool background_active = false;
-    bool post_therapy_settle_pending = false;
-};
-
-// Owns policy that spans export endpoints. The endpoint engines own their
-// protocols and durable state; this coordinator owns when they may run and in
-// what order.
-class ExportCoordinator {
+// Coordinates report and export work. The workers own their safe stopping
+// points. ExportTask also selects the destination within the export turn.
+class BackgroundWorkCoordinator {
 public:
+    using SessionDays = std::shared_ptr<const StorageScanChildren>;
+
     // lifecycle
     void begin(ExportTask &task);
 
     // scheduling policy
-    void poll(const ExportReportActivity &report,
+    void poll(const ReportWorkSnapshot &report,
               const ActivitySnapshot &activity,
-              uint32_t now_ms);
+              uint32_t now_ms,
+              const SessionDays &session_days = {});
+    BackgroundTurn turn() const { return turn_; }
     bool endpoint_work_claimed() const;
     bool post_therapy_pending() const;
     ExportTaskControlSnapshot status_snapshot() const {
@@ -81,18 +77,25 @@ private:
     void record_request(const ExportRequest &request,
                         const ExportEndpointStatus &status);
 
+    // shared background time
+    void poll_turn(const ReportWorkSnapshot &report,
+                   const ActivitySnapshot &activity,
+                   const ExportTaskControlSnapshot &status,
+                   uint32_t now_ms);
+
     // post-therapy sequence
-    void poll_post_therapy(const ExportReportActivity &report,
+    void poll_post_therapy(const ReportWorkSnapshot &report,
+                           const SessionDays &session_days,
                            bool stream_activity_active,
                            bool therapy_active,
                            const ExportTaskControlSnapshot &status,
                            uint32_t now_ms);
     void reset_post_therapy_after_running();
     void arm_post_therapy_after_stop(uint32_t now_ms);
-    void maybe_finish_report_settle(const ExportReportActivity &report,
+    void maybe_finish_report_settle(const ReportWorkSnapshot &report,
                                     bool stream_activity_active,
                                     uint32_t now_ms);
-    void queue_post_therapy(const ExportReportActivity &report, bool stream_activity_active,
+    void queue_post_therapy(const SessionDays &session_days, bool stream_activity_active,
                             const ExportTaskControlSnapshot &status,
                             uint32_t now_ms);
     void defer_idle_work(const ExportTaskControlSnapshot &status,
@@ -105,7 +108,7 @@ private:
     void queue_startup_checks(const ExportTaskControlSnapshot &status);
     void distribute_publications(const ExportTaskControlSnapshot &status);
     void poll_idle_backfill(
-        const ExportReportActivity &report,
+        const ReportWorkSnapshot &report,
         const ActivitySnapshot &activity,
         const ExportTaskControlSnapshot &task_status,
         uint32_t now_ms);
@@ -116,7 +119,7 @@ private:
     void poll_manual_sync(const ExportTaskControlSnapshot &task_status);
 
     // preemptible endpoint maintenance
-    void poll_maintenance(const ExportReportActivity &report,
+    void poll_maintenance(const ReportWorkSnapshot &report,
                           const ActivitySnapshot &activity,
                           const ExportTaskControlSnapshot &status,
                           uint32_t now_ms);
@@ -124,7 +127,11 @@ private:
     // export task command/status port
     ExportTask *task_ = nullptr;
 
-    // coordinator state
+    // One budget across all destinations, including changes of destination.
+    BackgroundTurn turn_ = BackgroundTurn::Idle;
+    uint32_t turn_deadline_ms_ = 0;
+
+    // export schedules
     PostTherapyState post_therapy_;
     std::array<EndpointSchedule, AC_EXPORT_ENDPOINT_CAPACITY> endpoints_;
     bool startup_idle_grace_complete_ = false;

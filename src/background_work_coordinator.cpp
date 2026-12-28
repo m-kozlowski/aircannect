@@ -1,53 +1,52 @@
-#include "export_coordinator.h"
+#include "background_work_coordinator.h"
 
 #include "board_report.h"
 #include "debug_log.h"
+#include "runtime_clock.h"
 #include "storage_export_plan.h"
 #include "string_util.h"
 
 namespace aircannect {
 
-uint32_t ExportCoordinator::due_after(uint32_t now_ms, uint32_t delay_ms) {
-    uint32_t due = now_ms + delay_ms;
-    if (due == 0) due = 1;
-    return due;
+uint32_t BackgroundWorkCoordinator::due_after(uint32_t now_ms, uint32_t delay_ms) {
+    return nonzero_millis(now_ms + delay_ms);
 }
 
-void ExportCoordinator::begin(ExportTask &task) {
+void BackgroundWorkCoordinator::begin(ExportTask &task) {
     task_ = &task;
 }
 
-ExportTaskControlSnapshot ExportCoordinator::control_snapshot() const {
+ExportTaskControlSnapshot BackgroundWorkCoordinator::control_snapshot() const {
     return task_ ? task_->control_snapshot() : ExportTaskControlSnapshot();
 }
 
-bool ExportCoordinator::endpoint_status_snapshot(ExportStatusSnapshot &out) const {
+bool BackgroundWorkCoordinator::endpoint_status_snapshot(ExportStatusSnapshot &out) const {
     return task_ && task_->status_snapshot(out);
 }
 
-StorageSyncStatus ExportCoordinator::file_status(ExportEndpoint endpoint) const {
+StorageSyncStatus BackgroundWorkCoordinator::file_status(ExportEndpoint endpoint) const {
     return task_ ? task_->file_status(endpoint) : StorageSyncStatus();
 }
 
-ExportSleepHqStatusSnapshot ExportCoordinator::sleephq_snapshot() const {
+ExportSleepHqStatusSnapshot BackgroundWorkCoordinator::sleephq_snapshot() const {
     return task_ ? task_->sleephq_status()
                  : ExportSleepHqStatusSnapshot();
 }
 
-CloudSyncStatus ExportCoordinator::cloud_status(ExportEndpoint endpoint) const {
+CloudSyncStatus BackgroundWorkCoordinator::cloud_status(ExportEndpoint endpoint) const {
     return task_ ? task_->cloud_status(endpoint) : CloudSyncStatus();
 }
 
-ExportCoordinator::EndpointSchedule &ExportCoordinator::schedule(ExportEndpoint id) {
+BackgroundWorkCoordinator::EndpointSchedule &BackgroundWorkCoordinator::schedule(ExportEndpoint id) {
     return endpoints_[static_cast<size_t>(id)];
 }
 
-const ExportCoordinator::EndpointSchedule &ExportCoordinator::schedule(
+const BackgroundWorkCoordinator::EndpointSchedule &BackgroundWorkCoordinator::schedule(
     ExportEndpoint id) const {
     return endpoints_[static_cast<size_t>(id)];
 }
 
-bool ExportCoordinator::check_settled(
+bool BackgroundWorkCoordinator::check_settled(
     ExportEndpoint id, const ExportTaskControlSnapshot &status) const {
     const auto &current = status.endpoint(id);
     if (!current.configured || !current.definition->requires_check()) return true;
@@ -60,7 +59,7 @@ bool ExportCoordinator::check_settled(
            current.state == ExportState::Error;
 }
 
-bool ExportCoordinator::endpoint_work_claimed() const {
+bool BackgroundWorkCoordinator::endpoint_work_claimed() const {
     if (!task_) return false;
     if (task_->endpoint_work_claimed()) return true;
 
@@ -72,7 +71,7 @@ bool ExportCoordinator::endpoint_work_claimed() const {
     return false;
 }
 
-void ExportCoordinator::record_request(
+void BackgroundWorkCoordinator::record_request(
     const ExportRequest &work, const ExportEndpointStatus &status) {
     auto &state = schedule(work.endpoint);
     if (work.reason == ExportReason::PostTherapy) {
@@ -91,11 +90,11 @@ void ExportCoordinator::record_request(
     if (full_sync) state.backfill_queued_generation = status.config_generation;
 }
 
-const char *ExportCoordinator::reconcile_block_reason() {
+const char *BackgroundWorkCoordinator::reconcile_block_reason() {
     return storage_export_current_epoch_seconds_or_zero() ? nullptr : "clock_not_synchronized";
 }
 
-bool ExportCoordinator::request(const ExportRequest &work, const char **error) {
+bool BackgroundWorkCoordinator::request(const ExportRequest &work, const char **error) {
     if (error) *error = nullptr;
     if (work.operation == ExportOperation::Reconcile) {
         if (const char *reason = reconcile_block_reason()) {
@@ -132,7 +131,7 @@ bool ExportCoordinator::request(const ExportRequest &work, const char **error) {
     return true;
 }
 
-bool ExportCoordinator::request_sync() {
+bool BackgroundWorkCoordinator::request_sync() {
     if (!task_) return false;
     for (const auto &state : endpoints_) {
         if (state.manual_pending) return false;
@@ -157,14 +156,14 @@ bool ExportCoordinator::request_sync() {
     return queued;
 }
 
-void ExportCoordinator::defer_idle_work(
+void BackgroundWorkCoordinator::defer_idle_work(
     const ExportTaskControlSnapshot &status, uint32_t until_ms) {
     for (const auto id : status.order) task_->defer_idle_until(id, until_ms);
 }
 
-void ExportCoordinator::poll(const ExportReportActivity &report,
-                             const ActivitySnapshot &activity,
-                             uint32_t now_ms) {
+void BackgroundWorkCoordinator::poll(
+    const ReportWorkSnapshot &report, const ActivitySnapshot &activity,
+    uint32_t now_ms, const SessionDays &session_days) {
     if (!task_) return;
 
     const auto status = task_->control_snapshot();
@@ -185,10 +184,11 @@ void ExportCoordinator::poll(const ExportReportActivity &report,
     }
 
     distribute_publications(status);
-    poll_post_therapy(report, activity.realtime_stream_active ||
-                              activity.edf_finalization_pending,
+    poll_post_therapy(report, session_days,
+                      activity.realtime_stream_active || activity.edf_finalization_pending,
                       activity.therapy_active, status, now_ms);
     poll_manual_sync(status);
+    poll_turn(report, activity, status, now_ms);
     poll_maintenance(report, activity, status, now_ms);
 
     for (const auto active : status.order) {
@@ -213,7 +213,60 @@ void ExportCoordinator::poll(const ExportReportActivity &report,
     poll_idle_backfill(report, activity, status, now_ms);
 }
 
-void ExportCoordinator::poll_manual_sync(const ExportTaskControlSnapshot &status) {
+void BackgroundWorkCoordinator::poll_turn(
+    const ReportWorkSnapshot &report, const ActivitySnapshot &activity,
+    const ExportTaskControlSnapshot &status, uint32_t now_ms) {
+    if (activity.therapy_active || activity.edf_finalization_pending ||
+        activity.ota_install_active || post_therapy_pending()) {
+        turn_ = BackgroundTurn::Idle;
+        turn_deadline_ms_ = 0;
+        return;
+    }
+
+    // A foreground request may interrupt either worker. Keep the existing
+    // deadline so repeated requests cannot renew the same background turn.
+    if (!report.initialized || report.foreground_active || activity.realtime_stream_active ||
+        activity.manual_update_check_active) return;
+
+    bool exports = false;
+    for (const auto id : status.order) {
+        if (status.endpoint(id).history_ready(now_ms)) {
+            exports = true;
+            break;
+        }
+    }
+
+    const bool reports = report.background_requested || report.background_active;
+    const bool expired = millis_deadline_reached(now_ms, turn_deadline_ms_);
+    BackgroundTurn next = turn_;
+    if (!reports) {
+        next = exports ? BackgroundTurn::Exports : BackgroundTurn::Idle;
+    } else if (!exports) {
+        next = BackgroundTurn::Reports;
+    } else if (turn_ == BackgroundTurn::DrainingReports) {
+        if (report.background_released) next = BackgroundTurn::Exports;
+    } else if (turn_ == BackgroundTurn::Reports) {
+        if (expired) next = BackgroundTurn::DrainingReports;
+    } else if (turn_ == BackgroundTurn::Idle) {
+        next = task_->endpoint_work_claimed() ? BackgroundTurn::Exports : BackgroundTurn::Reports;
+    } else if (expired) {
+        next = BackgroundTurn::Reports;
+    }
+
+    if (next != turn_) {
+        turn_ = next;
+        turn_deadline_ms_ = 0;
+    }
+
+    // A file transfer can outlast the deadline. The report's budget starts
+    // only after the worker has released its connection and durable writes.
+    if (!turn_deadline_ms_ && (turn_ == BackgroundTurn::Exports ||
+        (turn_ == BackgroundTurn::Reports && !task_->endpoint_work_claimed()))) {
+        turn_deadline_ms_ = due_after(now_ms, AC_BACKGROUND_TURN_MS);
+    }
+}
+
+void BackgroundWorkCoordinator::poll_manual_sync(const ExportTaskControlSnapshot &status) {
     if (status.command_pending || status.busy) return;
 
     for (const auto id : status.order) {
@@ -231,9 +284,9 @@ void ExportCoordinator::poll_manual_sync(const ExportTaskControlSnapshot &status
     }
 }
 
-void ExportCoordinator::poll_post_therapy(
-    const ExportReportActivity &report, bool stream_activity_active,
-    bool therapy_active, const ExportTaskControlSnapshot &status, uint32_t now_ms) {
+void BackgroundWorkCoordinator::poll_post_therapy(
+    const ReportWorkSnapshot &report, const SessionDays &session_days,
+    bool stream_activity_active, bool therapy_active, const ExportTaskControlSnapshot &status, uint32_t now_ms) {
     if (!post_therapy_.state_initialized) {
         post_therapy_.last_therapy_active = therapy_active;
         post_therapy_.state_initialized = true;
@@ -255,11 +308,11 @@ void ExportCoordinator::poll_post_therapy(
     if (post_therapy_.last_therapy_active) arm_post_therapy_after_stop(now_ms);
 
     maybe_finish_report_settle(report, stream_activity_active, now_ms);
-    queue_post_therapy(report, stream_activity_active, status, now_ms);
+    queue_post_therapy(session_days, stream_activity_active, status, now_ms);
     post_therapy_.last_therapy_active = false;
 }
 
-void ExportCoordinator::reset_post_therapy_after_running() {
+void BackgroundWorkCoordinator::reset_post_therapy_after_running() {
     post_therapy_.report_settle_due_ms = 0;
     post_therapy_.report_settle_deadline_ms = 0;
     for (auto &state : endpoints_) {
@@ -268,7 +321,7 @@ void ExportCoordinator::reset_post_therapy_after_running() {
     }
 }
 
-void ExportCoordinator::arm_post_therapy_after_stop(uint32_t now_ms) {
+void BackgroundWorkCoordinator::arm_post_therapy_after_stop(uint32_t now_ms) {
     const auto status = control_snapshot();
     bool pending = false;
     for (const auto id : status.order) {
@@ -288,8 +341,8 @@ void ExportCoordinator::arm_post_therapy_after_stop(uint32_t now_ms) {
     if (pending) defer_idle_work(status, post_therapy_.report_settle_due_ms);
 }
 
-void ExportCoordinator::maybe_finish_report_settle(
-    const ExportReportActivity &report, bool stream_activity_active, uint32_t now_ms) {
+void BackgroundWorkCoordinator::maybe_finish_report_settle(
+    const ReportWorkSnapshot &report, bool stream_activity_active, uint32_t now_ms) {
     if (post_therapy_.report_settle_due_ms == 0 ||
         static_cast<int32_t>(now_ms - post_therapy_.report_settle_due_ms) < 0) {
         return;
@@ -312,8 +365,8 @@ void ExportCoordinator::maybe_finish_report_settle(
     post_therapy_.report_settle_deadline_ms = 0;
 }
 
-void ExportCoordinator::queue_post_therapy(
-    const ExportReportActivity &report, bool stream_activity_active,
+void BackgroundWorkCoordinator::queue_post_therapy(
+    const SessionDays &session_days, bool stream_activity_active,
     const ExportTaskControlSnapshot &status, uint32_t now_ms) {
     if (post_therapy_.report_settle_due_ms != 0) return;
 
@@ -331,7 +384,7 @@ void ExportCoordinator::queue_post_therapy(
                 const auto current = control_snapshot();
                 ExportRequest work{id, ExportOperation::Sync, ExportReason::PostTherapy};
                 const auto &endpoint = current.endpoint(id);
-                work.session_days = report.session_days;
+                work.session_days = session_days;
 
                 if (task_->request(work)) {
                     record_request(work, endpoint);
@@ -348,7 +401,7 @@ void ExportCoordinator::queue_post_therapy(
     }
 }
 
-bool ExportCoordinator::post_therapy_pending() const {
+bool BackgroundWorkCoordinator::post_therapy_pending() const {
     if (post_therapy_.report_settle_due_ms != 0) return true;
     for (const auto &state : endpoints_) {
         if (state.post_therapy_pending) return true;
@@ -356,7 +409,7 @@ bool ExportCoordinator::post_therapy_pending() const {
     return false;
 }
 
-bool ExportCoordinator::startup_idle_work_allowed(uint32_t now_ms) {
+bool BackgroundWorkCoordinator::startup_idle_work_allowed(uint32_t now_ms) {
     if (startup_idle_grace_complete_) return true;
     if (static_cast<int32_t>(now_ms - AC_RUNTIME_STARTUP_IDLE_GRACE_MS) < 0) return false;
 
@@ -364,7 +417,7 @@ bool ExportCoordinator::startup_idle_work_allowed(uint32_t now_ms) {
     return true;
 }
 
-void ExportCoordinator::queue_startup_checks(const ExportTaskControlSnapshot &status) {
+void BackgroundWorkCoordinator::queue_startup_checks(const ExportTaskControlSnapshot &status) {
     if (!status.network_ready) return;
 
     for (const auto id : status.order) {
@@ -389,13 +442,16 @@ void ExportCoordinator::queue_startup_checks(const ExportTaskControlSnapshot &st
     }
 }
 
-void ExportCoordinator::storage_returned() {
+void BackgroundWorkCoordinator::storage_returned() {
+    turn_ = BackgroundTurn::Idle;
+    turn_deadline_ms_ = 0;
+
     // release_media() discarded any unfinished check. A successful one is
     // still recorded by the endpoint itself.
     for (auto &state : endpoints_) state.check_requested_generation = 0;
 }
 
-void ExportCoordinator::oximetry_published(
+void BackgroundWorkCoordinator::oximetry_published(
     const ReportOximetryChange &change, const OximetryPublicationDays &days) {
     std::lock_guard<std::mutex> lock(oximetry_mutex_);
     oximetry_inbox_.merge(change);
@@ -403,7 +459,7 @@ void ExportCoordinator::oximetry_published(
     oximetry_changed_.store(true);
 }
 
-void ExportCoordinator::distribute_publications(const ExportTaskControlSnapshot &status) {
+void BackgroundWorkCoordinator::distribute_publications(const ExportTaskControlSnapshot &status) {
     if (!oximetry_changed_.exchange(false)) return;
 
     ReportOximetryChange change;
@@ -445,8 +501,8 @@ void ExportCoordinator::distribute_publications(const ExportTaskControlSnapshot 
     }
 }
 
-void ExportCoordinator::poll_idle_backfill(
-    const ExportReportActivity &report, const ActivitySnapshot &activity,
+void BackgroundWorkCoordinator::poll_idle_backfill(
+    const ReportWorkSnapshot &report, const ActivitySnapshot &activity,
     const ExportTaskControlSnapshot &status, uint32_t now_ms) {
     const uint64_t now_epoch = storage_export_current_epoch_seconds_or_zero();
     if (!now_epoch) {
@@ -467,9 +523,11 @@ void ExportCoordinator::poll_idle_backfill(
 
     // Let the other ready destinations queue their own pending work during
     // the same idle interval. Only the worker grants access to the network.
+    const bool report_turn = turn_ == BackgroundTurn::Reports &&
+        !millis_deadline_reached(now_ms, turn_deadline_ms_);
     const bool busy = !status.network_ready || status.command_pending ||
         (!history_running && (task_->endpoint_work_claimed() || status.busy)) ||
-        report.foreground_active || report.background_active ||
+        report.foreground_active || report_turn || activity.manual_update_check_active ||
         activity.therapy_active || activity.realtime_stream_active || activity.ota_install_active ||
         activity.edf_finalization_pending || post_therapy_pending();
     if (busy) {
@@ -528,7 +586,7 @@ void ExportCoordinator::poll_idle_backfill(
     idle_backfill_due_ms_ = 0;
 }
 
-bool ExportCoordinator::idle_backfill_pending(const ExportTaskControlSnapshot &status) const {
+bool BackgroundWorkCoordinator::idle_backfill_pending(const ExportTaskControlSnapshot &status) const {
     for (const auto id : status.order) {
         const auto &current = status.endpoint(id);
         if (current.configured && current.state != ExportState::Error && current.backfill_ready() &&
@@ -539,11 +597,12 @@ bool ExportCoordinator::idle_backfill_pending(const ExportTaskControlSnapshot &s
     return false;
 }
 
-void ExportCoordinator::poll_maintenance(
-    const ExportReportActivity &report, const ActivitySnapshot &activity,
+void BackgroundWorkCoordinator::poll_maintenance(
+    const ReportWorkSnapshot &report, const ActivitySnapshot &activity,
     const ExportTaskControlSnapshot &status, uint32_t now_ms) {
     bool priority_work = !status.network_ready || report.foreground_active ||
-        report.background_active || activity.therapy_active || activity.realtime_stream_active ||
+        report.background_active || report.background_requested ||
+        activity.therapy_active || activity.realtime_stream_active ||
         activity.ota_install_active || post_therapy_pending() || idle_backfill_pending(status);
 
     for (const auto id : status.order) {

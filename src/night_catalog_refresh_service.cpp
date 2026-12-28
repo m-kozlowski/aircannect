@@ -1096,13 +1096,16 @@ bool NightCatalogRefreshService::active() const {
            runtime_->phase != NightCatalogRefreshRuntime::Phase::Error;
 }
 
+bool NightCatalogRefreshService::io_pending() const {
+    return active() && (runtime_->previous_source_loader.active() ||
+        runtime_->scan_ticket.valid() || runtime_->source_read.ticket.valid() ||
+        runtime_->source_read.prepared.valid());
+}
+
 bool NightCatalogRefreshService::drain_io() {
-    if (!active()) return false;
-    if (runtime_->previous_source_loader.active())
-        return runtime_->previous_source_loader.poll();
-    if (runtime_->scan_ticket.valid() || runtime_->source_read.ticket.valid() ||
-        runtime_->source_read.prepared.valid()) return poll();
-    return false;
+    if (!io_pending()) return false;
+    return runtime_->previous_source_loader.active()
+        ? runtime_->previous_source_loader.poll() : poll();
 }
 
 bool NightCatalogRefreshService::park_history() {

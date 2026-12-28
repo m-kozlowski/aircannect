@@ -628,13 +628,14 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         return target.valid() && layout_blocked(target.sleep_day);
     }
 
-    void publish_activity(const ActivitySnapshot &next) {
-        if (!lock()) return;
+    bool publish_activity(const ActivitySnapshot &next) {
+        if (!lock()) return false;
 
         pending_activity = next;
         activity_pending = true;
         unlock();
         wake(Activity);
+        return true;
     }
 
     void publish_capture_session(const EdfSessionMetadata &metadata) {
@@ -899,7 +900,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
                     ? NightCatalogRefreshTarget{} : target;
         }
         last_sessions_ended = sessions_ended;
-        control.background_active = true;
+        control.background_requested = true;
         control.post_therapy_settle_pending = true;
         unlock();
         wake(RefreshInputs);
@@ -923,7 +924,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         }
 
         pending_timezone_change = true;
-        control.background_active = true;
+        control.background_requested = true;
         unlock();
         wake(RefreshInputs);
         return OperationAdmission::Accepted;
@@ -951,7 +952,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
             merge_report_source_change(pending_source_changes, pending_source_change_count, stamped);
         }
 
-        if (change.valid() || change.removals.owners) control.background_active = true;
+        if (change.valid() || change.removals.owners) control.background_requested = true;
         unlock();
         wake(Sources);
         return OperationAdmission::Accepted;
@@ -1760,13 +1761,13 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
     }
 
     bool local_background_work_blocked() const {
-        return device_work_blocks_reports() || foreground_report_active();
+        return activity.hold_report_history() || device_work_blocks_reports() || foreground_report_active();
     }
 
     // Only park a completed pass. A false poll from an owner waiting on I/O
     // or admission is not proof of quiescence.
     bool completed_pass() {
-        if (!catalog || next_idle_day().valid() || reading_month.valid() || idle_pass_failed ||
+        if (!catalog || reading_month.valid() || idle_pass_failed ||
             catalog_load_pending || store_catalog_load_pending || layout_retry_at_ms ||
             catalog_store.cleanup_pending() || capture_sources_pending || capture_build.valid() ||
             status_pending || presentation_pending ||
@@ -1778,7 +1779,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
 
         if (!lock(0)) return false;
         const bool ready = published_operational.condition == ReportTaskCondition::Complete &&
-            !control.background_active && !queued_inputs() && !requested_month.valid();
+            !control.background_requested && !queued_inputs() && !requested_month.valid();
         unlock();
         return ready;
     }
@@ -2337,15 +2338,18 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         return true;
     }
 
+    bool reconcile_due(uint32_t now_ms) const {
+        return reconcile_pending && !rebuild_started && deadline_due(now_ms, reconcile_due_ms);
+    }
+
     bool materialize_due_reconcile(uint32_t now_ms) {
         // A pending refresh puts the worker on its short I/O wait. Keep the
         // idle deadline due until the export releases background work.
-        if (rebuild_started || !reconcile_pending ||
-            !deadline_due(now_ms, reconcile_due_ms) ||
+        if (!reconcile_due(now_ms) ||
             pending_refresh.valid() || refresh_generation != 0 ||
             (!reconcile_post_therapy &&
-             (activity.export_work_claimed || pending_catalog_save_post_therapy ||
-              post_therapy_build.valid())) ||
+             (activity.export_work_claimed || activity.hold_report_history() ||
+              pending_catalog_save_post_therapy || post_therapy_build.valid())) ||
             catalog_refresh.active() || catalog_load_pending) {
             return false;
         }
@@ -2389,17 +2393,14 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         return true;
     }
 
-    bool start_store_catalog_load(uint32_t now_ms) {
-        if (!store_catalog_load_pending || !catalog ||
-            post_therapy_build.valid() ||
-            store_catalog_loader.status().active() ||
-            !deadline_due(now_ms, store_catalog_load_retry_at_ms)) {
-            return false;
-        }
+    bool store_catalog_load_due(uint32_t now_ms) const {
+        return store_catalog_load_pending && catalog && !post_therapy_build.valid() &&
+            !store_catalog_loader.status().active() && engine.idle() &&
+            deadline_due(now_ms, store_catalog_load_retry_at_ms);
+    }
 
-        if (!engine.idle()) {
-            return false;
-        }
+    bool start_store_catalog_load(uint32_t now_ms) {
+        if (activity.hold_report_history() || !store_catalog_load_due(now_ms)) return false;
 
         const OperationAdmission admitted = store_catalog_loader.start(
             catalog, store_catalog_load_generation, store_catalog, !catalog_pages.present_days());
@@ -2448,17 +2449,14 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         return true;
     }
 
-    bool start_spool_probe(uint32_t now_ms) {
-        if (!spool_availability_needed || !activity.supports_as11_spools ||
-            !activity.as11_rpc_available ||
-            spool_availability_probe.status().active() ||
-            !deadline_due(now_ms, spool_availability_retry_at_ms)) {
-            return false;
-        }
+    bool spool_probe_due(uint32_t now_ms) const {
+        return spool_availability_needed && activity.supports_as11_spools &&
+            activity.as11_rpc_available && !spool_availability_probe.status().active() &&
+            deadline_due(now_ms, spool_availability_retry_at_ms);
+    }
 
-        if (!engine.idle()) {
-            return false;
-        }
+    bool start_spool_probe(uint32_t now_ms) {
+        if (!spool_probe_due(now_ms) || !engine.idle()) return false;
 
         spool_availability_generation = increment_generation(
             spool_availability_generation);
@@ -3503,6 +3501,26 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         return out;
     }
 
+    // Deadlines can pass without an I/O completion or a new command. Advertise
+    // the transition once, leaving the work with its existing owner.
+    bool background_due(uint32_t now_ms) const {
+        // A scope change selects its month one pass before the loader starts.
+        if (store_catalog_load_due(now_ms)) return true;
+        if (startup_idle_grace_complete && !activity.storage_low_space &&
+            oximetry_archive.track_build_due(now_ms)) return true;
+
+        if (pending_refresh.valid()) {
+            return deadline_due(now_ms, pending_refresh.due_ms) &&
+                   deadline_due(now_ms, catalog_refresh_retry_at_ms);
+        }
+        if (pending_catalog_save) return deadline_due(now_ms, catalog_store_retry_at_ms);
+
+        return reconcile_due(now_ms) || source_change_count ||
+            (startup_idle_grace_complete && (spool_probe_due(now_ms) ||
+             (idle_pass_failed && deadline_due(now_ms, idle_retry_at_ms)) ||
+             (layout_retry_at_ms && deadline_due(now_ms, layout_retry_at_ms))));
+    }
+
     void publish_status() {
         status_pending = true;
         log_date_repair();
@@ -3529,21 +3547,23 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         const ReportEngineStatus engine_status = engine.status();
         next.foreground_active = engine_status.foreground_active || period_running;
 
-        const bool refresh_work_ready = (pending_refresh.valid() || source_change_count != 0) &&
-            (!pending_refresh.valid() || deadline_due(last_step_ms, catalog_refresh_retry_at_ms));
-
+        // Discovery can retain its cursor across turns. Drain accepted storage
+        // requests before yielding. Finish an admitted night or writer normally.
+        const bool discovery_parked = full_discovery() && local_background_work_blocked();
         next.background_active =
-            date_repair.active() || period_running || rebuild_started || engine_status.queued > 0 ||
-            catalog_store.active() ||
-            engine_status.state != ReportEngineState::Idle ||
-            store_catalog_loader.status().active() ||
-            catalog_refresh.active() || summary_acquisition.active() ||
-            spool_availability_probe.status().active() ||
-            pending_catalog_save != nullptr || refresh_work_ready ||
-            post_therapy_build.valid() ||
-            rollover_session.raw_segment_start_ms != 0 ||
-            pending_source_changes ||
-            pending_catalog_save_source_change;
+            date_repair.active() || period_running || !engine.idle() ||
+            catalog_store.active() || store_catalog_loader.status().active() ||
+            (discovery_parked ? catalog_refresh.io_pending() : catalog_refresh.active()) ||
+            summary_acquisition.active() || spool_availability_probe.status().active() ||
+            (oximetry_signals.io_pending() && oximetry_archive.track_build_due(last_step_ms));
+        next.background_released = activity.hold_report_history() && !next.background_active;
+
+        const bool due = background_due(last_step_ms);
+        next.background_requested = next.background_active || due || discovery_parked ||
+            rebuild_started || queued_commands || pending_source_changes ||
+            post_therapy_build.valid() || rollover_session.raw_segment_start_ms ||
+            (catalog && !pending_refresh.valid() && !pending_catalog_save &&
+             !store_catalog_load_pending && next_idle_day().valid());
 
         if (!initialized) {
             next.state = ReportTaskState::Stopped;
@@ -3586,7 +3606,8 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         }
         const bool pending_inputs = pending_session_ended.pending &&
             !pending_session_ended.full_reconcile;
-        next.background_active = next.background_active || pending_inputs;
+        next.background_requested = next.background_requested || pending_inputs ||
+            pending_timezone_change || pending_source_change_count || pending_removals.owners;
         if (pending_inputs && next.state == ReportTaskState::Idle) {
             next.state = ReportTaskState::RefreshingCatalog;
         }
@@ -3616,6 +3637,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         }
 
         control = next;
+        published_background_due = due;
         published_operational = next_operational;
         published_diagnostic = next_diagnostic;
         published_date_preview = date_repair.preview();
@@ -3863,6 +3885,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
     bool presentation_pending = false;
     bool settled = false;
     bool status_pending = true;
+    bool published_background_due = false;
     bool catalog_page_completed = false;
     uint32_t pending_inputs = 0;
     uint32_t last_full_ms = 0;
@@ -4285,10 +4308,8 @@ OperationAdmission ReportTask::publish_source_change(
     return runtime_->publish_source_change(change);
 }
 
-void ReportTask::publish_activity(const ActivitySnapshot &activity) {
-    if (runtime_ && runtime_->initialized) {
-        runtime_->publish_activity(activity);
-    }
+bool ReportTask::publish_activity(const ActivitySnapshot &activity) {
+    return !runtime_ || !runtime_->initialized || runtime_->publish_activity(activity);
 }
 
 void ReportTask::publish_capture_session(const EdfSessionMetadata &metadata) {
@@ -4713,8 +4734,7 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
     const bool window_worked = runtime.edf_window.busy() &&
         runtime.edf_window.poll(*runtime.catalog_reads, now_ms);
 
-    if (!wake_inputs_.load() && !runtime.pending_inputs &&
-        !(runtime.reconcile_pending && !runtime.rebuild_started && deadline_due(now_ms, runtime.reconcile_due_ms))) {
+    if (!wake_inputs_.load() && !runtime.pending_inputs && !runtime.reconcile_due(now_ms)) {
         const auto owner = runtime.continuation;
         if (owner == Runtime::Continuation::None && runtime.settled) {
             const auto space = runtime.storage_status->space_snapshot();
@@ -5875,6 +5895,7 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
         }
     }
     if (worked || runtime.status_pending || input_changed ||
+        runtime.background_due(now_ms) != runtime.published_background_due ||
         runtime.published_operational.retry_in_ms) runtime.publish_status();
 
     if (runtime.presentation_pending) {

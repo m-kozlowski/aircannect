@@ -39,7 +39,7 @@
 #include "edf_recorder_manager.h"
 #include "edf_time.h"
 #include "event_broker.h"
-#include "export_coordinator.h"
+#include "background_work_coordinator.h"
 #include "export_endpoint_config.h"
 #include "export_http_controller.h"
 #include "export_task.h"
@@ -227,7 +227,7 @@ static HttpRouteModule *web_route_modules[] = {
     &live_http_controller,
 };
 static ExportTask export_task;
-static ExportCoordinator export_coordinator;
+static BackgroundWorkCoordinator background_work;
 static bool connect_cpap(void *context, uint32_t now_ms);
 static bool disconnect_cpap(void *context, uint32_t now_ms);
 
@@ -255,7 +255,7 @@ static OximetryConsoleCommands oximetry_console_commands(
     oximetry_hub, oximetry_udp_source, oximetry_sensor_source,
     plx_peripheral, config_service);
 static ReportConsoleCommands report_console_commands(report_task);
-static ExportConsoleCommands export_console_commands(export_coordinator);
+static ExportConsoleCommands export_console_commands(background_work);
 static ConfigConsoleCommands config_console_commands(config_service,
                                                      wifi_manager);
 static OtaConsoleCommands ota_console_commands(firmware_installer,
@@ -431,7 +431,7 @@ static bool flash_expansion_allowed(uint32_t now_ms, bool rpc_available,
 
     if (edf_recorder_manager.finalization_pending() || reports.foreground_active ||
         reports.background_active || reports.post_therapy_settle_pending ||
-        export_coordinator.post_therapy_pending() || export_coordinator.endpoint_work_claimed() ||
+        background_work.post_therapy_pending() || background_work.endpoint_work_claimed() ||
         update_checker.active() || resmed_firmware_preparer.active() ||
         as11_settings_manager.write_active() || settings_backup_service.busy()) return false;
 
@@ -442,7 +442,7 @@ static bool flash_expansion_allowed(uint32_t now_ms, bool rpc_available,
 }
 
 static const char *trigger_export_sync(void *, ActionInvocation) {
-    return export_coordinator.request_sync() ? nullptr : "sync_unavailable";
+    return background_work.request_sync() ? nullptr : "sync_unavailable";
 }
 
 static bool disconnect_cpap(void *, uint32_t) {
@@ -629,7 +629,7 @@ static OperationAdmission route_storage_source_change(
     void *context, const ReportSourceChange &change, const OximetryPublicationDays &days) {
     const auto admission = route_report_source_change(context, change);
     if (admission == OperationAdmission::Accepted && days.pending())
-        export_coordinator.oximetry_published(change.oximetry, days);
+        background_work.oximetry_published(change.oximetry, days);
 
     return admission;
 }
@@ -790,6 +790,7 @@ static void publish_runtime_activity(bool foreground_report_demand,
         storage_activity.foreground_report_demand != foreground_report_demand ||
         storage_activity.realtime_stream_active != realtime_stream_active ||
         storage_activity.export_work_claimed != export_work_claimed ||
+        storage_activity.background_turn != background_work.turn() ||
         storage_activity.ota_install_active != ota_install_active ||
         storage_activity.manual_update_check_active != manual_update_check_active ||
         ota_storage_upload_active_published != ota_storage_upload_active ||
@@ -803,6 +804,7 @@ static void publish_runtime_activity(bool foreground_report_demand,
     storage_activity.foreground_report_demand = foreground_report_demand;
     storage_activity.realtime_stream_active = realtime_stream_active;
     storage_activity.export_work_claimed = export_work_claimed;
+    storage_activity.background_turn = background_work.turn();
     storage_activity.ota_install_active = ota_install_active;
     storage_activity.manual_update_check_active = manual_update_check_active;
     storage_activity.therapy_active = therapy_active;
@@ -817,8 +819,9 @@ static void publish_runtime_activity(bool foreground_report_demand,
 
     StorageService::publish_activity(storage_activity,
                                      ota_storage_upload_active);
-    report_task.publish_activity(storage_activity);
-    runtime_activity_published = export_task.publish_activity(storage_activity);
+    const bool reports_accepted = report_task.publish_activity(storage_activity);
+    const bool exports_accepted = export_task.publish_activity(storage_activity);
+    runtime_activity_published = reports_accepted && exports_accepted;
     resmed_firmware_preparer.publish_activity(storage_activity);
     resmed_firmware_repository.publish_activity(storage_activity);
 }
@@ -1329,7 +1332,7 @@ static void refresh_status_presentations(uint32_t now_ms) {
             snapshot,
             session_manager.status(),
             therapy_telemetry_broker.snapshot(snapshot.now_ms),
-            export_coordinator.status_snapshot(),
+            background_work.status_snapshot(),
             therapy_mode,
             report_task.request_latest_summary());
         display_manager.publish(display_snapshot, now_ms);
@@ -1548,8 +1551,8 @@ void setup() {
                   "[INIT] export task failed to start\n");
     }
 
-    export_coordinator.begin(export_task);
-    export_http_controller.begin(export_coordinator, report_task, oximetry_sensor_source);
+    background_work.begin(export_task);
+    export_http_controller.begin(background_work, report_task, oximetry_sensor_source);
 
     const bool storage_http_started = storage_http_controller.begin(
         StorageService::read_port(),
@@ -1773,7 +1776,7 @@ void setup() {
         Log::logf(CAT_GENERAL, LOG_ERROR, "[INIT] backup HTTP controller failed to start\n");
     }
 
-    if (!config_http_controller.begin(config_service, export_coordinator)) {
+    if (!config_http_controller.begin(config_service, background_work)) {
         Log::logf(CAT_GENERAL, LOG_ERROR,
                   "[INIT] config HTTP controller failed to start\n");
     }
@@ -1885,7 +1888,7 @@ static void poll_usb_storage() {
 
     if (state == StorageUsbState::Restoring) {
         StorageUsb::resume_local();
-        export_coordinator.storage_returned();
+        background_work.storage_returned();
     }
 
     const bool requested = StorageUsb::suspended();
@@ -2138,7 +2141,7 @@ void loop() {
                         report_status.foreground_active ? "waiting_report" :
                         "runtime_busy",
                         session_manager.idle_for(now_ms, 60 * 1000) &&
-                            !export_coordinator.post_therapy_pending());
+                            !background_work.post_therapy_pending());
     const bool expand = install_status.expansion_pending &&
                         flash_expansion_allowed(now_ms, as11_rpc_available, report_status);
     firmware_installer.poll(esp_reboot_allowed, therapy_active, expand);
@@ -2149,18 +2152,14 @@ void loop() {
     drain_can_rx();
 
     // Storage and exports
-    ExportReportActivity report_activity;
-    if (export_coordinator.post_therapy_pending()) {
-        report_activity.session_days = StorageService::edf_session_directories(session_manager.status().session_id);
+    BackgroundWorkCoordinator::SessionDays session_days;
+    if (background_work.post_therapy_pending()) {
+        session_days = StorageService::edf_session_directories(session_manager.status().session_id);
     }
-    report_activity.foreground_active = report_status.foreground_active;
-    report_activity.background_active = report_status.background_active;
-    report_activity.post_therapy_settle_pending =
-        report_status.post_therapy_settle_pending;
 
     const bool foreground_report_active = report_status.foreground_active;
     const bool export_work_claimed =
-        export_coordinator.endpoint_work_claimed();
+        background_work.endpoint_work_claimed();
     const bool esp_ota_install_active = firmware_installer.active();
     const bool storage_ota_active =
         esp_ota_install_active || resmed_ota_manager.transport_active();
@@ -2178,7 +2177,7 @@ void loop() {
 
     publish_export_config();
 
-    export_coordinator.poll(report_activity, storage_activity, now_ms);
+    background_work.poll(report_status, storage_activity, now_ms, session_days);
     drain_can_rx();
 
     poll_storage_upload_publication();

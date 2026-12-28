@@ -3,7 +3,7 @@
 #include <stdio.h>
 
 #include "export_backends.h"
-#include "export_coordinator.h"
+#include "background_work_coordinator.h"
 #include "management_console_utils.h"
 #include "storage_export_plan.h"
 #include "string_util.h"
@@ -51,7 +51,7 @@ void print_transfer(Print &out, const Status &status) {
     out.println();
 }
 
-void print_file_status(Print &out, ExportCoordinator &exports, ExportEndpoint endpoint) {
+void print_file_status(Print &out, BackgroundWorkCoordinator &exports, ExportEndpoint endpoint) {
     const auto status = exports.file_status(endpoint);
     print_state(out, status);
 
@@ -95,7 +95,7 @@ void print_file_status(Print &out, ExportCoordinator &exports, ExportEndpoint en
     print_transfer(out, status);
 }
 
-void print_sleephq_status(Print &out, ExportCoordinator &exports) {
+void print_sleephq_status(Print &out, BackgroundWorkCoordinator &exports) {
     const auto status = exports.sleephq_snapshot().sync;
     print_state(out, status);
 
@@ -173,7 +173,7 @@ constexpr SyncCommand destinations[] = {
 };
 
 void handle_destination(Print &out, const SyncCommand &target, const String &action,
-                        ExportCoordinator &exports) {
+                        BackgroundWorkCoordinator &exports) {
     out.print("[");
     out.print(target.tag);
     out.print("] ");
@@ -228,7 +228,7 @@ void handle_destination(Print &out, const SyncCommand &target, const String &act
     out.println(queued ? "queued" : error ? error : "rejected");
 }
 
-void handle_sync(Print &out, String rest, ExportCoordinator &exports) {
+void handle_sync(Print &out, String rest, BackgroundWorkCoordinator &exports) {
     trim_inplace(rest);
     to_lower_inplace(rest);
 
@@ -254,7 +254,7 @@ void handle_sync(Print &out, String rest, ExportCoordinator &exports) {
 
 }  // namespace
 
-ExportConsoleCommands::ExportConsoleCommands(ExportCoordinator &exports)
+ExportConsoleCommands::ExportConsoleCommands(BackgroundWorkCoordinator &exports)
     : exports_(exports) {}
 
 bool ExportConsoleCommands::execute(const String &command,

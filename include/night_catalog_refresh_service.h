@@ -99,6 +99,7 @@ public:
         const NightCatalogPageStorage *committed = nullptr);
     bool poll();
     // Collect only I/O already submitted; keep the private discovery cursor.
+    bool io_pending() const;
     bool drain_io();
     bool park_history();
     const NightCatalogMonthGroups *completed_month_groups() const;

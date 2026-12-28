@@ -363,6 +363,11 @@ bool ReportOximetrySignalBuilder::complete_write(Work &w) {
     return true;
 }
 
+bool ReportOximetrySignalBuilder::io_pending() const {
+    return work_ && (work_->read_ticket.valid() || work_->prepared.valid() ||
+                     work_->write_ticket.valid());
+}
+
 void ReportOximetrySignalBuilder::pause() {
     if (!work_) return;
     auto &w = *work_;

@@ -10,14 +10,14 @@ class AsyncWebServerRequest;
 
 namespace aircannect {
 
-class ExportCoordinator;
+class BackgroundWorkCoordinator;
 class ReportTask;
 class BleSensorSource;
 class LargeTextBuffer;
 
 class ExportHttpController final : public HttpRouteModule {
 public:
-    bool begin(ExportCoordinator &coordinator, ReportTask &reports, BleSensorSource &sensors);
+    bool begin(BackgroundWorkCoordinator &coordinator, ReportTask &reports, BleSensorSource &sensors);
     void register_routes(HttpRouteRegistry &server) override;
 
     bool build_status_snapshot(LargeTextBuffer &json);
@@ -33,7 +33,7 @@ private:
     std::unique_ptr<ExportStatusSnapshot, decltype(&LargeObject::destroy<ExportStatusSnapshot>)>
         snapshot_{nullptr, &LargeObject::destroy<ExportStatusSnapshot>};
 
-    ExportCoordinator *coordinator_ = nullptr;
+    BackgroundWorkCoordinator *coordinator_ = nullptr;
     ReportTask *reports_ = nullptr;
     BleSensorSource *sensors_ = nullptr;
 };
