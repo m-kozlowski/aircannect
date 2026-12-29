@@ -1364,8 +1364,8 @@ bool ReportOximetryArchive::poll_media(uint32_t now, const NightLookup &nights) 
     };
 
     if (m.phase == Paged::Roots) {
-        if (!m.writes.recovery_complete()) return false;
         if (!scan_ticket_.valid()) {
+            if (!m.writes.recovery_complete()) return false;
             if (!++generation_) ++generation_;
             const StorageScanRoot root{OximetryArchiveRoot, false};
             const auto sent = scan_->request_scan({&root, 1, true, 1});
@@ -1555,7 +1555,8 @@ bool ReportOximetryArchive::poll_media(uint32_t now, const NightLookup &nights) 
         return true;
     }
 
-    if (m.visible && !covers(m.wanted) && !read_ticket_.valid() && !prepared_.valid() &&
+    // A pending scan must be collected before starting a view read.
+    if (!scan_in_flight() && m.visible && !covers(m.wanted) && !read_ticket_.valid() && !prepared_.valid() &&
         m.phase != Paged::Install) {
         if (!m.reading) {
             m.reading = std::allocate_shared<Rows>(LargeAllocator<Rows>());

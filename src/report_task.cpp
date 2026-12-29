@@ -4797,10 +4797,15 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
     }
 
     const bool summary_media_available = runtime.storage_status && runtime.storage_status->mounted();
-    if ((oximetry_consumer_ || runtime.oximetry_requested.load()) && summary_media_available &&
+    const bool index_oximetry = (oximetry_consumer_ || runtime.oximetry_requested.load()) &&
         !runtime.activity.ota_install_active && !runtime.activity.realtime_stream_active &&
-        !runtime.activity.therapy_active && !runtime.post_therapy_settle_pending()) {
-        if (runtime.lock()) {
+        !runtime.activity.therapy_active && !runtime.post_therapy_settle_pending();
+
+    // A completed scan still owns the only scanner. Collect it even when
+    // the ended night must settle before archive discovery can resume.
+    const bool collect_scan = runtime.oximetry_archive.scan_in_flight();
+    if (summary_media_available && (index_oximetry || collect_scan)) {
+        if (index_oximetry && runtime.lock()) {
             const auto wanted = runtime.requested_oximetry_days;
             runtime.requested_oximetry_days = {1, 0, false};
             const auto request = runtime.oximetry_export_request;
@@ -4808,8 +4813,8 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
             runtime.oximetry_archive.request_days(wanted);
             if (request) runtime.oximetry_archive.request_export(*request);
         }
-        if (runtime.oximetry_archive.scan_pending() && runtime.oximetry_clock_catalog_ready &&
-            !runtime.catalog_load_pending) {
+        if (collect_scan || (runtime.oximetry_archive.scan_pending() &&
+                             runtime.oximetry_clock_catalog_ready && !runtime.catalog_load_pending)) {
             const auto before = runtime.oximetry_archive.catalog();
             const auto days = runtime.oximetry_archive.visible_days();
             const auto view = runtime.oximetry_archive.loaded_days();
