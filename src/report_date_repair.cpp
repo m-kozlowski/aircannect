@@ -584,8 +584,7 @@ struct ReportDateRepairService::Runtime {
                     for (size_t t = 0; t < fixed.view.night.track_count; ++t) {
                         ReportSignalStoreTrack track;
                         fixed.view.track(t, track);
-                        for (auto level : {ReportSignalStoreLevel::Raw,
-                             ReportSignalStoreLevel::OneSecond, ReportSignalStoreLevel::TenSeconds}) {
+                        for (auto level : {ReportSignalStoreLevel::Raw, ReportSignalStoreLevel::TenSeconds}) {
                             char signal[AC_STORAGE_PATH_MAX];
                             if (!report_signal_store_signal_path(track, level, signal, sizeof(signal)) ||
                                 job.target != signal) continue;

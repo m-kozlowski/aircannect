@@ -211,11 +211,6 @@ bool parse_level(AsyncWebServerRequest *request,
 
     const String value = request->arg("level");
     if (value == "raw") return true;
-    if (value == "1s") {
-        level = ReportSignalStoreLevel::OneSecond;
-        name = "1s";
-        return true;
-    }
     if (value == "10s") {
         level = ReportSignalStoreLevel::TenSeconds;
         name = "10s";

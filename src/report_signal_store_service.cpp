@@ -178,7 +178,7 @@ OperationAdmission ReportSignalStoreService::start_blocks(
     const int64_t block_start = track.first_block_start_ms +
         static_cast<int64_t>(first_slot) * REPORT_SIGNAL_STORE_BLOCK_MS;
     const auto first_level = track.has_level(ReportSignalStoreLevel::Raw)
-        ? ReportSignalStoreLevel::Raw : ReportSignalStoreLevel::OneSecond;
+        ? ReportSignalStoreLevel::Raw : ReportSignalStoreLevel::TenSeconds;
     ReportSignalStorePlaneRange range;
     if (!ReportSignalStoreFileCodec::plane_range(
             track, block_start, block_count, first_level, range) ||
@@ -583,36 +583,30 @@ bool ReportSignalStoreService::encode_current() {
 
     const bool direct = publication_ && publication_->direct_edf;
     if (!encoded_lod_ && level_ != ReportSignalStoreLevel::Raw) {
-        if (direct && level_ == ReportSignalStoreLevel::OneSecond) {
-            constexpr size_t bytes = ReportEdfQuarter::SecondsBytes;
+        if (direct) {
+            constexpr size_t bytes = ReportEdfQuarter::EnvelopeBytes;
             if (block_count_ == 1) {
                 const auto &block = blocks_[0];
                 encoded_lod_ = LargeByteBuffer::slice(
-                    block, ReportEdfQuarter::seconds_offset(*block), bytes);
+                    block, ReportEdfQuarter::envelope_offset(*block), bytes);
             } else {
-                auto seconds = LargeByteBuffer::allocate(bytes * block_count_);
-                if (seconds) {
+                auto envelopes = LargeByteBuffer::allocate(bytes * block_count_);
+                if (envelopes) {
                     for (size_t i = 0; i < block_count_; ++i) {
                         const auto &block = *blocks_[i];
-                        memcpy(seconds->data() + i * bytes,
-                               block.data() + ReportEdfQuarter::seconds_offset(block), bytes);
+                        memcpy(envelopes->data() + i * bytes,
+                               block.data() + ReportEdfQuarter::envelope_offset(block), bytes);
                     }
-                    encoded_lod_ = LargeByteBuffer::freeze(std::move(seconds));
+                    encoded_lod_ = LargeByteBuffer::freeze(std::move(envelopes));
                 }
             }
         } else {
             encoded_lod_ = ReportSignalStoreFileCodec::encode_blocks(
-                track_, level_, slot_, raw_blocks_, block_count_, false,
-                one_second_lod_.get());
+                track_, level_, slot_, raw_blocks_, block_count_);
         }
         if (!encoded_lod_) {
             fail("report_signal_store_lod_encode_failed");
             return true;
-        }
-        if (level_ == ReportSignalStoreLevel::OneSecond) {
-            one_second_lod_ = encoded_lod_;
-        } else {
-            one_second_lod_.reset();
         }
     }
 
@@ -628,8 +622,7 @@ bool ReportSignalStoreService::encode_current() {
         share_bytes = true;
 #endif
         if (write_window_.start_ms || write_window_.end_ms < REPORT_SIGNAL_STORE_BLOCK_MS) {
-            // These are actual sample times on the track grid. Keep the
-            // complete one-second plane for computing ten-second envelopes.
+            // Write whole cells intersecting the changed sample times.
             const size_t first = write_window_.start_ms / range_.interval_ms;
             const size_t last = (write_window_.end_ms - 1) / range_.interval_ms;
             const size_t cell_bytes = range_.envelope ? 4 : 2;
@@ -1046,10 +1039,7 @@ void ReportSignalStoreService::advance_level() {
     encoded_lod_.reset();
 
     if (level_ == ReportSignalStoreLevel::Raw &&
-        (track_.lod_mask & REPORT_SIGNAL_STORE_LOD_1S)) {
-        level_ = ReportSignalStoreLevel::OneSecond;
-    } else if (level_ != ReportSignalStoreLevel::TenSeconds &&
-               (track_.lod_mask & REPORT_SIGNAL_STORE_LOD_10S)) {
+        track_.has_level(ReportSignalStoreLevel::TenSeconds)) {
         level_ = ReportSignalStoreLevel::TenSeconds;
     } else {
         finish_blocks();
@@ -1060,7 +1050,6 @@ void ReportSignalStoreService::advance_level() {
 }
 
 void ReportSignalStoreService::finish_blocks() {
-    one_second_lod_.reset();
     raw_ = nullptr;
     for (size_t i = 0; i < MaxWriteBatchBlocks; ++i) {
         raw_blocks_[i] = nullptr;
@@ -1325,7 +1314,6 @@ void ReportSignalStoreService::release_io() {
     block_bytes_.reset();
     block_buffers_.reset();
     encoded_lod_.reset();
-    one_second_lod_.reset();
     write_size_ = 0;
     raw_ = nullptr;
     for (size_t i = 0; i < MaxWriteBatchBlocks; ++i) {

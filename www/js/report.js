@@ -4405,26 +4405,20 @@
         chartHost ? chartHost.clientWidth : window.innerWidth || 800);
     }
 
-    function signalStoreLevel(track, spanMs, from, to) {
+    function signalStoreLevel(track, spanMs, from, to, edfWindow) {
       if (track.interval >= 1000) {
         return {name: "raw", interval: track.interval, encoding: "delta8-rle"};
       }
 
-      const width = signalStoreChartWidth();
+      // Short overviews must also work without the original EDF.
+      const hasRaw = !track.edfOnly || edfWindow?.tracks.has(track);
       const alignedRawBytes = (to - from) / track.interval * 2;
-      if (spanMs <= SIGNAL_STORE_RAW_CURVE_MAX_SPAN_MS &&
-          alignedRawBytes <= SIGNAL_STORE_RAW_CURVE_MAX_BYTES) {
+      if (!(track.lodMask & 2) ||
+          (hasRaw && spanMs <= SIGNAL_STORE_RAW_CURVE_MAX_SPAN_MS &&
+            alignedRawBytes <= SIGNAL_STORE_RAW_CURVE_MAX_BYTES)) {
         return {name: "raw", interval: track.interval};
       }
-
-      const targetCells = width * 2;
-      const candidates = [{name: "raw", interval: track.interval}];
-      if (track.lodMask & 1) candidates.push({name: "1s", interval: 1000});
-      if (track.lodMask & 2) candidates.push({name: "10s", interval: 10000});
-      candidates.sort((a, b) => a.interval - b.interval);
-      return candidates.find((candidate) =>
-        spanMs / candidate.interval <= targetCells) ||
-        candidates[candidates.length - 1];
+      return {name: "10s", interval: 10000};
     }
 
     function signalStoreRawDisplayInterval(track, spanMs) {
@@ -4873,11 +4867,7 @@
         Math.ceil(hi / SIGNAL_STORE_BLOCK_MS) * SIGNAL_STORE_BLOCK_MS);
       if (to <= from) return null;
 
-      // Even a short night's overview must survive removal of its EDF.
-      let level = signalStoreLevel(track, hi - lo, from, to);
-      if (track.edfOnly && level.name === "raw" && !context.edfWindow?.tracks.has(track)) {
-        level = {name: "1s", interval: 1000};
-      }
+      const level = signalStoreLevel(track, hi - lo, from, to, context.edfWindow);
       return {from, to, trackEnd, level};
     }
 

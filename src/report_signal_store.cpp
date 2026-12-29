@@ -203,16 +203,11 @@ bool report_signal_store_track_valid(
         track.block_slot_count > REPORT_SIGNAL_STORE_MAX_BLOCKS ||
         track.present_block_count == 0 ||
         track.present_block_count > track.block_slot_count ||
-        (track.lod_mask & ~(REPORT_SIGNAL_STORE_LOD_1S |
-                            REPORT_SIGNAL_STORE_LOD_10S)) != 0 ||
+        (track.lod_mask & ~REPORT_SIGNAL_STORE_LOD_10S) != 0 ||
         track.first_valid_sample_ms < track.first_block_start_ms ||
         track.last_valid_sample_ms < track.first_valid_sample_ms ||
         track.valid_sample_count == 0 ||
         track.expected_sample_count < track.valid_sample_count) {
-        return false;
-    }
-    if ((track.lod_mask & REPORT_SIGNAL_STORE_LOD_1S) != 0 &&
-        track.sample_interval_ms >= 1000) {
         return false;
     }
     if ((track.lod_mask & REPORT_SIGNAL_STORE_LOD_10S) != 0 &&
@@ -373,9 +368,6 @@ bool report_signal_store_signal_path(const ReportSignalStoreTrack &track,
     switch (level) {
         case ReportSignalStoreLevel::Raw:
             plane = "raw";
-            break;
-        case ReportSignalStoreLevel::OneSecond:
-            plane = track.lod_bank ? "1s.alt.minmax" : "1s.minmax";
             break;
         case ReportSignalStoreLevel::TenSeconds:
             plane = track.lod_bank ? "10s.alt.minmax" : "10s.minmax";

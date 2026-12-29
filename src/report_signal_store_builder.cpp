@@ -68,13 +68,6 @@ uint64_t expected_samples(const NightCatalogTimeRange &session,
         (session.end_ms - 1 - first) / interval_ms);
 }
 
-uint8_t lod_mask(uint32_t interval_ms) {
-    uint8_t mask = 0;
-    if (interval_ms < 1000) mask |= REPORT_SIGNAL_STORE_LOD_1S;
-    if (interval_ms < REPORT_SIGNAL_STORE_LOD_10S_MS) mask |= REPORT_SIGNAL_STORE_LOD_10S;
-    return mask;
-}
-
 struct TrackWork {
     ReportSignalStoreTrack track;
     std::unique_ptr<ReportTrackPublication, void (*)(ReportTrackPublication *)> publication{
@@ -1032,7 +1025,9 @@ bool ReportSignalStoreBuilder::accept_prepared_sample(
             runtime_->plan->night().source_revision;
         work->track.signal = series.signal;
         work->track.unit = report_signal_store_unit(series.signal);
-        work->track.lod_mask = lod_mask(series.sample_interval_ms);
+        if (series.sample_interval_ms < REPORT_SIGNAL_STORE_LOD_10S_MS) {
+            work->track.lod_mask = REPORT_SIGNAL_STORE_LOD_10S;
+        }
         work->track.block_slot_count = runtime_->block_slot_count;
         work->track.generation = runtime_->store_generation;
         work->track.fixed_header = runtime_->fixed_signal_headers;
@@ -1398,13 +1393,9 @@ bool ReportSignalStoreBuilder::flush_blocks(bool include_partial,
             const bool existing_block =
                 (work.written_blocks[slot / 8] & (1u << (slot % 8))) != 0;
 
-            // While encoding 10 s envelopes the writer still holds the packed
-            // 1 s plane and the builder retains every quarter and its bitmap.
-            constexpr size_t edf_batch_block_bytes = ReportEdfQuarter::Bytes +
-                ReportEdfQuarter::SecondsBytes + ReportEdfQuarter::SecondsBytes / 10;
-
+            // The writer packs the envelopes while the builder owns the quarters.
             const size_t bytes_per_block = work.track.storage == ReportSampleStorage::Edf
-                ? Memory::buffer_budget(edf_batch_block_bytes, ReportEdfQuarter::SecondsBytes)
+                ? ReportEdfQuarter::Bytes + ReportEdfQuarter::EnvelopeBytes
                 : (REPORT_SIGNAL_STORE_BLOCK_MS / work.track.sample_interval_ms) * sizeof(int16_t);
             const size_t batch_bytes = Memory::buffer_budget(
                 AC_STORAGE_RANGE_WRITE_MAX_BYTES, 64 * 1024);

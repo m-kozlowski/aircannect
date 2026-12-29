@@ -48,12 +48,12 @@ enum class ReportSignalStoreUnit : uint8_t {
 
 enum class ReportSignalStoreLevel : uint8_t {
     Raw = 0,
-    OneSecond,
-    TenSeconds,
+    TenSeconds = 2,
 };
 
 enum ReportSignalStoreLodFlag : uint8_t {
-    REPORT_SIGNAL_STORE_LOD_1S = 1u << 0,
+    // Ignore this bit in both old night metadata and fixed signal headers.
+    REPORT_SIGNAL_STORE_LEGACY_LOD_1S = 1u << 0,
     REPORT_SIGNAL_STORE_LOD_10S = 1u << 1,
 };
 
@@ -85,14 +85,14 @@ struct ReportSamplePresence {
 // append to an older RAW generation also needs the leading digital words.
 struct ReportEdfQuarter {
     static constexpr size_t RawBytes = ReportSamplePresence::Cells * 2;
-    static constexpr size_t SecondsBytes = REPORT_SIGNAL_STORE_BLOCK_MS / 1000 * 4;
-    static constexpr size_t Bytes = SecondsBytes + ReportSamplePresence::PageBytes;
+    static constexpr size_t EnvelopeBytes = REPORT_SIGNAL_STORE_BLOCK_MS / REPORT_SIGNAL_STORE_LOD_10S_MS * 4;
+    static constexpr size_t Bytes = EnvelopeBytes + ReportSamplePresence::PageBytes;
 
     static size_t working_bytes(ReportSampleStorage storage) {
         return storage == ReportSampleStorage::Edf ? Bytes : RawBytes + Bytes;
     }
 
-    static size_t seconds_offset(const LargeByteBuffer &block) {
+    static size_t envelope_offset(const LargeByteBuffer &block) {
         return block.size() - Bytes;
     }
 
@@ -159,7 +159,6 @@ struct ReportSignalStoreTrack {
     bool has_level(ReportSignalStoreLevel level) const {
         switch (level) {
             case ReportSignalStoreLevel::Raw: return storage != ReportSampleStorage::Edf;
-            case ReportSignalStoreLevel::OneSecond: return (lod_mask & REPORT_SIGNAL_STORE_LOD_1S) != 0;
             case ReportSignalStoreLevel::TenSeconds: return (lod_mask & REPORT_SIGNAL_STORE_LOD_10S) != 0;
         }
         return false;
@@ -211,16 +210,13 @@ public:
         size_t slot,
         const int16_t *raw);
 
-    // Optional OneSecond output for the same track/slots, with or without its
-    // combined header. Used only when encoding TenSeconds.
     static std::shared_ptr<const LargeByteBuffer> encode_blocks(
         const ReportSignalStoreTrack &track,
         ReportSignalStoreLevel level,
         size_t first_slot,
         const int16_t *const *raw_blocks,
         size_t block_count,
-        bool include_header = false,
-        const LargeByteBuffer *one_second = nullptr);
+        bool include_header = false);
 
     // Only v2 files carry their own published range.
     static bool inspect(const uint8_t *bytes,

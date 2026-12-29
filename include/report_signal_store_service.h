@@ -74,7 +74,7 @@ public:
     void release_write_handles();
 
     // Blocks are shared through storage completion, including cancellation.
-    // Direct EDF blocks include their one-second envelopes and sample map.
+    // Direct EDF blocks include their ten-second envelopes and sample map.
     // The caller must not modify them while this operation is active.
     // Track contains the accumulated bitmap, including this slot.
     // An existing block checks the replayed EDF map or merges missing cells
@@ -97,7 +97,7 @@ public:
         const NightCatalogTimeRange *changed_samples = nullptr);
 
     // Each batch writes the stored levels for this track. EDF detail
-    // starts at one second and other tracks start with RAW.
+    // uses only the ten-second overview and other tracks start with RAW.
     // Blocks must be new, present, and contiguous; existing blocks use
     // start_block() so their read/merge path stays single-block.
     OperationAdmission start_blocks(
@@ -223,7 +223,6 @@ private:
     std::shared_ptr<const StorageWriteBuffers> block_buffers_;
     size_t write_size_ = 0;
     std::shared_ptr<const LargeByteBuffer> encoded_lod_;
-    std::shared_ptr<const LargeByteBuffer> one_second_lod_;
     OperationTicket read_ticket_;
     StoragePreparedRead prepared_;
     size_t read_offset_ = 0;

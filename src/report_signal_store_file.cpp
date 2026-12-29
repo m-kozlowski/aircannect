@@ -64,10 +64,6 @@ bool layout(const ReportSignalStoreTrack &track,
         case ReportSignalStoreLevel::Raw:
             result.interval_ms = track.sample_interval_ms;
             break;
-        case ReportSignalStoreLevel::OneSecond:
-            if (!(track.lod_mask & REPORT_SIGNAL_STORE_LOD_1S)) return false;
-            result.interval_ms = 1000;
-            break;
         case ReportSignalStoreLevel::TenSeconds:
             if (!(track.lod_mask & REPORT_SIGNAL_STORE_LOD_10S)) return false;
             result.interval_ms = REPORT_SIGNAL_STORE_LOD_10S_MS;
@@ -109,8 +105,7 @@ void build_envelopes(const ReportSignalStoreTrack &track,
                      int64_t block_start_ms,
                      const int16_t *raw,
                      const SignalFileLayout &file_layout,
-                     uint8_t *out,
-                     const uint8_t *one_second) {
+                     uint8_t *out) {
     const int64_t phase = first_sample_in_block(track, block_start_ms) -
         block_start_ms;
     uint32_t cursor = 0;
@@ -119,23 +114,17 @@ void build_envelopes(const ReportSignalStoreTrack &track,
         int16_t maximum = track.missing_value;
         const int64_t end_ms =
             static_cast<int64_t>(cell + 1) * file_layout.interval_ms;
-        const uint32_t end = one_second ? (cell + 1) * 10
-            : static_cast<uint32_t>(std::min<int64_t>(
-                file_layout.samples_per_block,
-                std::max<int64_t>(0, (end_ms - phase +
-                    track.sample_interval_ms - 1) / track.sample_interval_ms)));
+        const uint32_t end = static_cast<uint32_t>(std::min<int64_t>(
+            file_layout.samples_per_block,
+            std::max<int64_t>(0, (end_ms - phase +
+                track.sample_interval_ms - 1) / track.sample_interval_ms)));
 
         for (; cursor < end; ++cursor) {
-            const int16_t low = one_second
-                ? get_i16(one_second + static_cast<size_t>(cursor) * 4)
-                : raw[cursor];
-            const int16_t high = one_second
-                ? get_i16(one_second + static_cast<size_t>(cursor) * 4 + 2)
-                : low;
-            if (low == track.missing_value || high == track.missing_value) continue;
+            const int16_t value = raw[cursor];
+            if (value == track.missing_value) continue;
 
-            minimum = minimum == track.missing_value ? low : std::min(minimum, low);
-            maximum = maximum == track.missing_value ? high : std::max(maximum, high);
+            minimum = minimum == track.missing_value ? value : std::min(minimum, value);
+            maximum = maximum == track.missing_value ? value : std::max(maximum, value);
         }
 
         put_i16(out + static_cast<size_t>(cell) * 4, minimum);
@@ -162,21 +151,22 @@ bool slot_for_block(const ReportSignalStoreTrack &track,
 }  // namespace
 
 void ReportEdfQuarter::clear(LargeByteBuffer &block, int16_t missing) {
-    uint8_t *seconds = block.data() + seconds_offset(block);
-    for (size_t i = 0; i < SecondsBytes; i += 2) put_i16(seconds + i, missing);
+    uint8_t *envelopes = block.data() + envelope_offset(block);
+    for (size_t i = 0; i < EnvelopeBytes; i += 2) put_i16(envelopes + i, missing);
     memset(block.data() + presence_offset(block), 0, ReportSamplePresence::PageBytes);
 }
 
 void ReportEdfQuarter::accept(LargeByteBuffer &block, int16_t missing,
                               size_t first, const uint8_t *words, size_t count) {
-    // The builder supplies a contiguous run of valid EDF words. Each UTC
-    // second has exactly 25 slots for every possible 40 ms grid phase.
-    uint8_t *seconds = block.data() + seconds_offset(block);
+    // Every 40 ms grid phase places 250 slots in each UTC ten-second cell.
+    constexpr size_t samples_per_cell = REPORT_SIGNAL_STORE_LOD_10S_MS / 40;
+    uint8_t *envelopes = block.data() + envelope_offset(block);
     uint8_t *presence = block.data() + presence_offset(block);
     const size_t end = first + count;
     for (size_t i = first; i < end;) {
-        uint8_t *cell = seconds + (i / 25) * 4;
-        const size_t limit = std::min(end, (i / 25 + 1) * 25);
+        const size_t index = i / samples_per_cell;
+        uint8_t *cell = envelopes + index * 4;
+        const size_t limit = std::min(end, (index + 1) * samples_per_cell);
         int16_t low = get_i16(cell);
         int16_t high = get_i16(cell + 2);
 
@@ -273,10 +263,9 @@ ReportSignalStoreFileCodec::encode_blocks(
     size_t first_slot,
     const int16_t *const *raw_blocks,
     size_t block_count,
-    bool include_header,
-    const LargeByteBuffer *one_second) {
+    bool include_header) {
     SignalFileLayout file_layout;
-    if ((!raw_blocks && !one_second) || !layout(track, level, file_layout) ||
+    if (!raw_blocks || !layout(track, level, file_layout) ||
         block_count == 0 || first_slot >= track.block_slot_count ||
         block_count > track.block_slot_count - first_slot ||
         (include_header && count_bits(track.present_blocks, first_slot) != 0)) {
@@ -291,23 +280,8 @@ ReportSignalStoreFileCodec::encode_blocks(
     const size_t prefix_bytes = include_header ? HeaderBytes : 0;
     if (!CheckedSize::add_array(total_bytes, prefix_bytes, 1)) return {};
 
-    const uint8_t *one_second_body = nullptr;
-    SignalFileLayout one_second_layout;
-    if (one_second) {
-        size_t body_bytes = 0;
-        if (level != ReportSignalStoreLevel::TenSeconds ||
-            !layout(track, ReportSignalStoreLevel::OneSecond, one_second_layout) ||
-            !CheckedSize::multiply(block_count, one_second_layout.block_bytes,
-                                   body_bytes)) return {};
-
-        const size_t size = one_second->size();
-        if (size != body_bytes &&
-            (size < HeaderBytes || size - HeaderBytes != body_bytes)) return {};
-        one_second_body = one_second->data() + (size - body_bytes);
-    }
-
     for (size_t i = 0; i < block_count; ++i) {
-        if ((!one_second && !raw_blocks[i]) || !bit(track.present_blocks, first_slot + i)) {
+        if (!raw_blocks[i] || !bit(track.present_blocks, first_slot + i)) {
             return {};
         }
     }
@@ -338,10 +312,7 @@ ReportSignalStoreFileCodec::encode_blocks(
             const int64_t block_start = track.first_block_start_ms +
                 static_cast<int64_t>(first_slot + block) *
                     REPORT_SIGNAL_STORE_BLOCK_MS;
-            build_envelopes(track, block_start, one_second_body ? nullptr : raw_blocks[block],
-                            file_layout, block_output,
-                            one_second_body ? one_second_body +
-                                block * one_second_layout.block_bytes : nullptr);
+            build_envelopes(track, block_start, raw_blocks[block], file_layout, block_output);
         }
     }
 
@@ -372,7 +343,7 @@ bool ReportSignalStoreFileCodec::inspect(
     track.signal = static_cast<ReportSignalId>(bytes[32]);
     track.encoding = static_cast<ReportSignalStoreEncoding>(bytes[33]);
     track.unit = static_cast<ReportSignalStoreUnit>(bytes[34]);
-    track.lod_mask = bytes[35];
+    track.lod_mask = bytes[35] & ~REPORT_SIGNAL_STORE_LEGACY_LOD_1S;
     track.track_index = get_le16(bytes + 36);
     track.block_slot_count = get_le16(bytes + 38);
     track.sample_interval_ms = get_le32(bytes + 40);

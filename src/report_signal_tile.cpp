@@ -45,8 +45,7 @@ bool ReportSignalTile::describe(const ReportSignalStoreTrack &track,
     if (slot >= track.block_slot_count || !track.sample_interval_ms) return false;
 
     const uint32_t interval = level == ReportSignalStoreLevel::Raw
-        ? track.sample_interval_ms
-        : level == ReportSignalStoreLevel::OneSecond ? 1000 : 10000;
+        ? track.sample_interval_ms : REPORT_SIGNAL_STORE_LOD_10S_MS;
     tile.start_ms = track.first_block_start_ms;
     tile.end_ms = track.first_block_start_ms +
         track.block_slot_count * REPORT_SIGNAL_STORE_BLOCK_MS;

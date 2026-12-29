@@ -557,9 +557,7 @@ bool ReportGenerationCleanup::poll_reclaim(uint32_t now_ms) {
                 finish_reclaim("track_unavailable");
                 return true;
             }
-            for (auto level : {ReportSignalStoreLevel::Raw,
-                               ReportSignalStoreLevel::OneSecond,
-                               ReportSignalStoreLevel::TenSeconds}) {
+            for (auto level : {ReportSignalStoreLevel::Raw, ReportSignalStoreLevel::TenSeconds}) {
                 if (!track.has_level(level)) continue;
 
                 char path[AC_STORAGE_PATH_MAX] = {};

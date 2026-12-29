@@ -127,7 +127,7 @@ bool presence_valid(const ReportSignalStoreTrack &track, const ReportSignalStore
     if (track.storage == ReportSampleStorage::Edf) {
         if (!(night.source_flags & NIGHT_CATALOG_SOURCE_EDF) || !night.checkpoint_slot ||
             !report_edf_detail_signal(track.signal) ||
-            track.lod_mask != (REPORT_SIGNAL_STORE_LOD_1S | REPORT_SIGNAL_STORE_LOD_10S)) return false;
+            !track.has_level(ReportSignalStoreLevel::TenSeconds)) return false;
     } else if (track.storage != ReportSampleStorage::RawWithPresence) {
         return false;
     }
@@ -221,7 +221,7 @@ bool decode_track(const uint8_t *in,
     track.signal = static_cast<ReportSignalId>(in[0]);
     track.encoding = static_cast<ReportSignalStoreEncoding>(in[1]);
     track.unit = static_cast<ReportSignalStoreUnit>(in[2]);
-    track.lod_mask = in[3];
+    track.lod_mask = in[3] & ~REPORT_SIGNAL_STORE_LEGACY_LOD_1S;
     track.track_index = get_le16(in + 4);
     track.block_slot_count = get_le16(in + 6);
     track.present_block_count = get_le16(in + 8);
