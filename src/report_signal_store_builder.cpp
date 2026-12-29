@@ -106,8 +106,10 @@ struct TrackWork {
     }
 
     const NightCatalogTimeRange *changes(size_t slot, bool append_only) const {
-        // A second flush also merges output from this build.
-        return append_only && static_cast<int>(slot) > flushed_through ? &changed_samples : nullptr;
+        // A direct EDF block is written once. A later, unpublished block
+        // may reach disk first while this one waits for another channel.
+        if (!append_only || (!direct_edf() && static_cast<int>(slot) <= flushed_through)) return nullptr;
+        return &changed_samples;
     }
 
     // An entirely missing quarter yields no valid runs for the store to
@@ -262,6 +264,9 @@ struct ReportSignalStoreBuilder::Runtime {
     std::shared_ptr<ReportSignalStoreBundle> completed;
     EdfSignalScale scales[static_cast<size_t>(ReportSignalId::Count)];
     bool configured[static_cast<size_t>(ReportSignalId::Count)] = {};
+    size_t merge_track = 0;
+    size_t merge_slot = 0;
+    bool merge_pending = false;
     size_t writing_track = SIZE_MAX;
     size_t writing_slot = 0;
     size_t writing_count = 0;
@@ -270,6 +275,23 @@ struct ReportSignalStoreBuilder::Runtime {
     bool flushing_partial = false;
     int64_t count_from_ms = 0;
     int64_t append_from_ms = 0;
+
+    bool awaiting_replay(bool final_flush) const {
+        for (size_t i = 0; i < track_count; ++i) {
+            const auto &work = tracks[i];
+            if (!work.direct_edf()) continue;
+
+            // A channel with no valid samples in the next quarter still
+            // has an open block, even if its peers have moved on.
+            if (!final_flush && work.newest_slot >= 0 &&
+                work.publication->published.block_present(work.newest_slot)) return true;
+
+            for (const auto pending : work.publication->pending_replay) {
+                if (pending) return true;
+            }
+        }
+        return false;
+    }
 
     void group_rewrites(size_t first, size_t slot, bool include_partial, bool final_flush) {
         // Only blocks already waiting for this flush can share its marker.
@@ -341,6 +363,9 @@ struct ReportSignalStoreBuilder::Runtime {
         store_generation = 0;
         active = false;
         memset(configured, 0, sizeof(configured));
+        merge_track = 0;
+        merge_slot = 0;
+        merge_pending = false;
         writing_track = SIZE_MAX;
         writing_slot = 0;
         writing_count = 0;
@@ -1283,10 +1308,10 @@ bool ReportSignalStoreBuilder::flush_blocks(bool include_partial,
         return false;
     }
 
-    if (!include_partial && !runtime_->completed_blocks_pending &&
-        runtime_->writing_track == SIZE_MAX) return true;
+    const bool in_progress = runtime_->merge_pending || runtime_->writing_track != SIZE_MAX;
+    if (!include_partial && !runtime_->completed_blocks_pending && !in_progress) return true;
 
-    if (runtime_->writing_track != SIZE_MAX) {
+    if (in_progress) {
         if (store_->poll() && progressed) *progressed = true;
         if (!store_->status().terminal()) return false;
         if (store_->status().state != ReportSignalStoreState::Ready) {
@@ -1295,8 +1320,12 @@ bool ReportSignalStoreBuilder::flush_blocks(bool include_partial,
             return false;
         }
 
-        TrackWork &work = runtime_->tracks[runtime_->writing_track];
         store_->reset();
+        runtime_->merge_pending = false;
+    }
+
+    if (runtime_->writing_track != SIZE_MAX) {
+        TrackWork &work = runtime_->tracks[runtime_->writing_track];
 
         for (size_t i = 0; i < runtime_->writing_count; ++i) {
             const size_t slot = runtime_->writing_slot + i;
@@ -1316,6 +1345,51 @@ bool ReportSignalStoreBuilder::flush_blocks(bool include_partial,
         runtime_->writing_count = 0;
     }
 
+    using Update = ReportSignalStoreService::BlockUpdate;
+    const auto lane = runtime_->request.priority == ReportRequestPriority::Foreground
+        ? StorageAtomicWriteLane::Foreground : StorageAtomicWriteLane::Maintenance;
+
+    // New blocks can drain while a published quarter waits for its last
+    // channel. At the end, a missing replay means we lost a whole quarter.
+    const bool waiting = runtime_->awaiting_replay(final_flush);
+    if (waiting && final_flush) {
+        failure_reason_ = "report_source_changed_incomplete";
+        return false;
+    }
+
+    // The executor cannot add samples until this flush finishes. Merge all
+    // published blocks in place before marking or overwriting any of them.
+    while (!waiting && runtime_->merge_track < runtime_->track_count) {
+        auto &work = runtime_->tracks[runtime_->merge_track];
+        while (work.publication && runtime_->merge_slot < work.publication->published.block_slot_count) {
+            const size_t slot = runtime_->merge_slot;
+            if (!work.ready_to_flush(slot, include_partial, final_flush) ||
+                !work.publication->published.block_present(slot)) {
+                ++runtime_->merge_slot;
+                continue;
+            }
+
+            const auto admitted = store_->start_block(
+                work.track, slot, work.blocks[slot], Update::MergeOnly,
+                work.file_exists, runtime_->request.ticket.generation,
+                lane, include_partial, work.publication.get(),
+                work.changes(slot, runtime_->plan->continuous_append()));
+
+            if (admitted == OperationAdmission::Busy) return false;
+            if (admitted != OperationAdmission::Accepted) {
+                failure_reason_ = "report_signal_store_block_merge_rejected";
+                return false;
+            }
+
+            runtime_->merge_pending = true;
+            ++runtime_->merge_slot;
+            if (progressed) *progressed = true;
+            return false;
+        }
+        ++runtime_->merge_track;
+        runtime_->merge_slot = 0;
+    }
+
     for (size_t i = 0; i < runtime_->track_count; ++i) {
         TrackWork &work = runtime_->tracks[i];
         for (size_t slot = 0; slot < runtime_->block_slot_count; ++slot) {
@@ -1323,10 +1397,6 @@ bool ReportSignalStoreBuilder::flush_blocks(bool include_partial,
 
             const bool existing_block =
                 (work.written_blocks[slot / 8] & (1u << (slot % 8))) != 0;
-            const auto lane =
-                runtime_->request.priority == ReportRequestPriority::Foreground
-                ? StorageAtomicWriteLane::Foreground
-                : StorageAtomicWriteLane::Maintenance;
 
             // While encoding 10 s envelopes the writer still holds the packed
             // 1 s plane and the builder retains every quarter and its bitmap.
@@ -1365,12 +1435,15 @@ bool ReportSignalStoreBuilder::flush_blocks(bool include_partial,
 
             OperationAdmission admitted = OperationAdmission::Rejected;
             if (existing_block) {
-                if (work.publication && work.publication->published.block_present(slot)) {
+                const bool merged = work.publication && work.publication->published.block_present(slot);
+                if (merged) {
+                    if (waiting) continue;
                     runtime_->group_rewrites(i, slot, include_partial, final_flush);
                 }
 
                 admitted = store_->start_block(
-                    work.track, slot, work.blocks[slot], true,
+                    work.track, slot, work.blocks[slot],
+                    merged ? Update::WriteMerged : Update::MergeAndWrite,
                     work.file_exists, runtime_->request.ticket.generation,
                     lane, include_partial, work.publication.get(),
                     work.changes(slot, runtime_->plan->continuous_append()));
@@ -1395,6 +1468,7 @@ bool ReportSignalStoreBuilder::flush_blocks(bool include_partial,
         }
     }
 
+    runtime_->merge_track = 0;
     runtime_->completed_blocks_pending = false;
     return true;
 }
@@ -1531,18 +1605,6 @@ bool ReportSignalStoreBuilder::finish_build(bool *progressed) {
     }
 
     if (progressed) *progressed = false;
-
-    for (size_t i = 0; i < runtime_->track_count; ++i) {
-        const auto &work = runtime_->tracks[i];
-        if (!work.direct_edf()) continue;
-
-        for (const auto pending : work.publication->pending_replay) {
-            if (pending) {
-                failure_reason_ = "report_source_changed_incomplete";
-                return false;
-            }
-        }
-    }
 
     if (!flush_blocks(true, progressed, true)) return false;
 

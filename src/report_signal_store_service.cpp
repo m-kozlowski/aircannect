@@ -102,7 +102,7 @@ OperationAdmission ReportSignalStoreService::start_block(
     const ReportSignalStoreTrack &track,
     size_t slot,
     std::shared_ptr<LargeByteBuffer> block,
-    bool existing_block,
+    BlockUpdate update,
     bool existing_file,
     uint32_t operation_generation,
     StorageAtomicWriteLane lane,
@@ -111,7 +111,7 @@ OperationAdmission ReportSignalStoreService::start_block(
     const NightCatalogTimeRange *changed_samples) {
     if (phase_ != Phase::Idle) return OperationAdmission::Busy;
 
-    if (existing_block && (!read_port_ || !existing_file)) {
+    if (!read_port_ || !existing_file) {
         copy_cstr(status_.error, sizeof(status_.error),
                   "report_signal_store_block_invalid");
         return OperationAdmission::Rejected;
@@ -126,9 +126,12 @@ OperationAdmission ReportSignalStoreService::start_block(
     if (track.has_level(ReportSignalStoreLevel::Raw)) {
         raw_ = reinterpret_cast<int16_t *>(block->data());
     }
-    if (existing_block) {
-        write_window_ = track.block_write_window(slot, changed_samples);
+    write_window_ = track.block_write_window(slot, changed_samples);
+    merge_only_ = update == BlockUpdate::MergeOnly;
+    if (update != BlockUpdate::WriteMerged) {
         phase_ = Phase::SubmitRead;
+    } else if (!write_window_.valid()) {
+        finish_blocks();
     }
     return OperationAdmission::Accepted;
 }
@@ -477,13 +480,17 @@ uint16_t ReportTrackPublication::allocate_page(size_t slot) const {
 }
 
 void ReportSignalStoreService::prepare_planes() {
+    if (merge_only_) {
+        finish_blocks();
+        return;
+    }
+
     if (publication_ && presence_block_ < block_count_) {
         phase_ = Phase::EncodePresence;
         return;
     }
 
-    // The first writer protects the group. Each track still checks its own
-    // coverage and stages its own presence page before updating its planes.
+    // Coverage is known for the whole group before its first writer runs.
     if (publication_ && publication_->published.block_present(slot_)) {
         const auto &saved = *publication_->recovery;
         auto marked = ReportSignalStoreNightCodec::mark_rewrite(
@@ -1345,6 +1352,7 @@ void ReportSignalStoreService::clear_operation() {
     }
     block_count_ = 0;
     existing_file_ = false;
+    merge_only_ = false;
     write_header_ = true;
     write_window_ = {0, REPORT_SIGNAL_STORE_BLOCK_MS};
     read_offset_ = 0;

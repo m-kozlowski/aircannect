@@ -50,6 +50,10 @@ class ReportSignalStoreService {
 public:
     static constexpr size_t MaxWriteBatchBlocks = REPORT_SIGNAL_STORE_MAX_BLOCKS;
 
+    // Indexed tracks sharing a marker merge into their buffered quarters
+    // first. Only after every merge succeeds may the builder write them.
+    enum class BlockUpdate : uint8_t { MergeAndWrite, MergeOnly, WriteMerged };
+
     ReportSignalStoreService() = default;
     ~ReportSignalStoreService();
 
@@ -78,13 +82,13 @@ public:
     // left by an abandoned attempt at the same path.
     // Only v2 files need their headers finalized on the last block.
     // For a verified append, changed_samples bounds the new sample times.
-    // An empty interval skips writes after checking the whole block.
+    // An empty interval skips plot and sample map I/O.
     // A null pointer requests the ordinary full-block write.
     OperationAdmission start_block(
         const ReportSignalStoreTrack &track,
         size_t slot,
         std::shared_ptr<LargeByteBuffer> block,
-        bool existing_block,
+        BlockUpdate update,
         bool existing_file,
         uint32_t operation_generation,
         StorageAtomicWriteLane lane,
@@ -212,6 +216,7 @@ private:
     const int16_t *raw_blocks_[MaxWriteBatchBlocks] = {};
     std::shared_ptr<LargeByteBuffer> blocks_[MaxWriteBatchBlocks];
     size_t block_count_ = 0;
+    bool merge_only_ = false;
     bool existing_file_ = false;
     bool write_header_ = true;
     std::shared_ptr<const LargeByteBuffer> block_bytes_;
