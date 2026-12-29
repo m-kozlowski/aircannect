@@ -240,6 +240,7 @@ ExportStep CloudSyncEngine::next(Work work) {
 void CloudSyncEngine::reset_run() {
     client().disconnect();
     planner_.reset();
+    recovered_through_[0] = 0;
     oximetry_.reset();
     selected_ = false;
     reset_import(JournalSlot::PostTherapy);
@@ -661,6 +662,23 @@ ExportStep CloudSyncEngine::persist() {
         if (!sync_ && selection_.files.empty()) selection_ = std::move(journal_.batch);
         return fail("import_deferred");
     }
+
+    // Both the receipts and journal removal are durable. A fresh plan
+    // covers the whole night, but more files may have arrived since a
+    // recovered journal was written.
+    const auto &batch = journal_.batch;
+    if (retry_attempt_ && work_ == Work::Remove && journal_.phase == Phase::Done &&
+        *batch.day && !batch.oximetry() && !changed_ &&
+        std::all_of(batch.files.begin(), batch.files.end(),
+                    [](const File &file) { return file.outcome == Outcome::Confirmed; })) {
+        if (planner_.started()) {
+            retry_attempt_ = 0;
+        } else {
+            copy_cstr(recovered_through_, sizeof(recovered_through_),
+                      *batch.previous_day ? batch.previous_day : batch.day);
+        }
+    }
+
     return advance_journal();
 }
 
@@ -789,6 +807,14 @@ ExportStep CloudSyncEngine::plan() {
     // batch actually needs them.
     if (!select_files(false)) return fail("invalid_import_selection");
     if (batch.files.empty()) return next(Work::Select);
+
+    // The planner walks newest first. Moving past both sides of a noon
+    // pair proves that there was no second batch for the recovered night.
+    if (*recovered_through_ && *batch.day) {
+        if (strcmp(batch.day, recovered_through_) < 0) retry_attempt_ = 0;
+        recovered_through_[0] = 0;
+    }
+
     return prepare_batch();
 }
 

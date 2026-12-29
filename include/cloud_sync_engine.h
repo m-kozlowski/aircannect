@@ -148,6 +148,7 @@ protected:
     Work work_ = Work::Check;
     bool resume_after_check_ = false;
     uint8_t retry_attempt_ = 0;
+    char recovered_through_[9]{};
     uint32_t poll_due_ = 0;
     uint32_t poll_started_ = 0;
 
