@@ -1854,7 +1854,7 @@
       document.getElementById("reportPanRight").disabled = !reportZoom;
     }
 
-    function setReportZoomRange(start, end, preview = false) {
+    function setReportZoomRange(start, end, {preview = false, direction = 0} = {}) {
       const bounds = reportRange();
       if (!validReportRange(bounds)) return false;
       let width = Math.max(REPORT_MIN_ZOOM_MS, end - start);
@@ -1878,7 +1878,7 @@
       lo = Math.max(bounds.start, lo);
       hi = Math.min(bounds.end, hi);
       if (hi - lo < REPORT_MIN_ZOOM_MS) return false;
-      reportZoom = {start: lo, end: hi};
+      reportZoom = {start: lo, end: hi, direction};
       if (!updateRenderedReportRange(!preview)) renderReportCharts();
       return true;
     }
@@ -1897,8 +1897,8 @@
     function panReportZoom(direction) {
       if (!reportZoom || !direction) return;
       const width = reportZoom.end - reportZoom.start;
-      const shift = width * 0.25 * direction;
-      setReportZoomRange(reportZoom.start + shift, reportZoom.end + shift);
+      const shift = width * REPORT_PAN_FRACTION * direction;
+      setReportZoomRange(reportZoom.start + shift, reportZoom.end + shift, {direction});
     }
 
     function resetReportZoom() {
@@ -1976,7 +1976,7 @@
             const anchor = range.start + (original[0] + original[1]) / 2 *
               (range.end - range.start);
             const start = anchor - (points[0] + points[1]) / 2 * width;
-            setReportZoomRange(start, start + width, true);
+            setReportZoomRange(start, start + width, {preview: true});
           } else {
             drag.t1 = dx >= REPORT_RANGE_DRAG_PX ? t : drag.t0;
           }
@@ -3785,7 +3785,9 @@
         const tracks = signalStoreExpandedChartKeys().flatMap(key =>
           signalStoreChartParts(reportChartDefinition(key)).flatMap(name => reportSignalTracks(name)));
         for (const flight of reportPendingBlocks.values()) {
-          if (flight.owners.has(previous.signal) && flight.needed(tracks, range.from, range.to))
+          if (!flight.owners.has(previous.signal)) continue;
+          if (flight.needed(tracks, range.from, range.to) ||
+              (flight.edfWindow && range.prefetch.some(([lo, hi]) => flight.needed(tracks, lo, hi))))
             watchReportBlock(flight, reportRangeAbortController.signal);
         }
       }
@@ -4913,8 +4915,11 @@
 
     function copySignalWindow(target, saved) {
       const {track, first, buffer} = target;
-      const samples = new Int16Array(buffer);
+      const samples = buffer && new Int16Array(buffer);
       for (const [from, to] of saved.ranges) {
+        target.gaps = subtractWindow(target.gaps, from, to);
+        if (!samples) continue;
+
         const start = Math.max(first, signalStoreFirstSample(track, from));
         const offset = (start - first) / track.interval;
         const count = Math.min(samples.length - offset, Math.ceil((to - start) / track.interval));
@@ -4922,7 +4927,6 @@
 
         const source = (start - saved.first) / track.interval;
         samples.set(new Int16Array(saved.buffer, source * 2, count), offset);
-        target.gaps = subtractWindow(target.gaps, from, to);
       }
     }
 
@@ -4983,8 +4987,7 @@
       }
     }
 
-    function planSignalWindows(entries, active) {
-      const sessions = reportSessionRanges();
+    function planSignalWindows(entries, active, sessions) {
       const pending = new Map();
       for (const entry of entries.values()) {
         const {track, gaps} = entry;
@@ -5011,7 +5014,7 @@
       const url = "/api/report/plot?night=" + encodeURIComponent(context.nightId) +
         "&part=window&tracks=" + indices + "&from=" + from + "&to=" + to + "&encoding=delta8" +
         "&v=" + context.generation + "." + encodeURIComponent(context.revision);
-      const needed = (visible, lo, hi) => lo < to && hi > from &&
+      const needed = (visible, lo, hi) => Math.ceil(lo) < to && Math.ceil(hi) > from &&
         hi - lo <= SIGNAL_STORE_RAW_CURVE_MAX_SPAN_MS && tracks.some(track => visible.includes(track));
 
       return shareReportBlock(url, context.signal, needed, async signal => {
@@ -5044,13 +5047,15 @@
       }, {edfWindow: true});
     }
 
-    async function loadSignalStoreWindows(context) {
+    async function loadSignalStoreWindows(context, prefetch = false) {
       const {lo, hi, tracks} = context.edfWindow;
       const result = new Map();
       const entries = new Map();
-      // A pan can claim a pending read even though its new URL would differ.
+      // A pan can inherit a read still ahead of the viewport. Only wait
+      // for it when the visible samples need it or before more prefetch.
       for (const flight of reportPendingBlocks.values()) {
-        if (flight.edfWindow && flight.owners.has(context.signal)) await flight.promise;
+        if (flight.edfWindow && flight.owners.has(context.signal) &&
+            (prefetch || flight.needed([...tracks], lo, hi))) await flight.promise;
       }
       if (!context.active()) return result;
 
@@ -5061,23 +5066,36 @@
         if (!track.edfOnly && await ensureSignalStoreTrackBlocks(track, level, from, to, context, true)) continue;
         if (!context.active()) return result;
 
-        entries.set(track.metadataIndex, {...signalWindowBuffer(track, lo, hi), gaps: [[lo, hi]]});
+        // Prefetch needs coverage only. The response itself populates both caches.
+        const target = prefetch ? {track} : signalWindowBuffer(track, lo, hi);
+        entries.set(track.metadataIndex, {...target, gaps: [[lo, hi]]});
       }
 
       const prefix = ["window", context.nightId, context.generation, context.store.dataRevision, ""].join(":");
       await restoreSignalWindows(context, entries, prefix);
       if (!context.active()) return result;
 
-      for (const {from, to, tracks} of planSignalWindows(entries, context.store.active)) {
+      const sessions = prefetch ? reportVisibleSessionRanges() : reportSessionRanges();
+      for (const {from, to, tracks} of planSignalWindows(entries, context.store.active, sessions)) {
         if (context.offline) break;
         for (let i = 0; i < tracks.length; i += 3) {
           const parts = await fetchSignalStoreWindow(tracks.slice(i, i + 3), from, to, context, prefix);
           if (!context.active()) return result;
-          if (parts) parts.forEach(part => copySignalWindow(entries.get(part.metadataIndex), part));
+          if (parts && !prefetch) parts.forEach(part => copySignalWindow(entries.get(part.metadataIndex), part));
         }
       }
+      if (prefetch) return;
+
       for (const {track, buffer, gaps} of entries.values()) {
         if (!gaps.length) result.set(track, buffer);
+      }
+      if (result.size) {
+        const tracks = new Set(result.keys());
+        for (const [lo, hi] of context.edfWindow.prefetch) {
+          context.prefetchJobs.push(() => loadSignalStoreWindows({
+            ...context, edfWindow: {lo, hi, tracks},
+          }, true));
+        }
       }
       return result;
     }
@@ -5443,6 +5461,27 @@
       }
     }
 
+    function edfPrefetchRanges(from, to) {
+      if (reportOffline || !reportSignalStore?.edfWindow ||
+          to - from > SIGNAL_STORE_RAW_CURVE_MAX_SPAN_MS) return [];
+
+      const {start, end} = reportRange();
+      const twoSteps = (to - from) * REPORT_PAN_FRACTION * 2;
+      const ranges = [];
+
+      // On a fresh zoom, cover both near halves before either far half.
+      for (const near of [0, twoSteps]) {
+        const far = near + twoSteps;
+        if (reportZoom.direction >= 0) ranges.push([to + near, to + far]);
+        if (reportZoom.direction <= 0) ranges.push([from - far, from - near]);
+      }
+
+      return ranges.map(([lo, hi]) => [
+        Math.ceil(Math.max(reportResult.day_start, start, lo)),
+        Math.ceil(Math.min(reportResult.day_end, end, hi)),
+      ]).filter(([lo, hi]) => hi > lo);
+    }
+
     function startSignalStoreRangeWorker(entry) {
       if (!entry || entry.promise || !entry.requestedCharts.size) return;
       const controller = reportRangeAbortController || new AbortController();
@@ -5484,6 +5523,7 @@
             context.edfWindow = {
               lo: Math.max(reportResult.day_start, Math.ceil(entry.from)),
               hi: Math.min(reportResult.day_end, Math.ceil(entry.to)),
+              prefetch: entry.prefetch,
               tracks,
             };
           }
@@ -5537,11 +5577,11 @@
       if (!range) return;
       const key = signalStoreRangeKey(range.from, range.to);
       if (reportRangeView?.key !== key) {
+        range.prefetch = edfPrefetchRanges(range.from, range.to);
         replaceReportRangeRequest(range);
         reportRangeView = {
           key,
-          from: range.from,
-          to: range.to,
+          ...range,
           series: {},
           events: reportBaseEvents,
           loadedCharts: new Set(),
@@ -6140,6 +6180,7 @@
     const REPORT_PAGE_CACHE_MAX_BYTES = 4 * 1024 * 1024;
     const REPORT_PAGE_CACHE_MAX_ENTRIES = 256;
     const REPORT_MIN_ZOOM_MS = 1000;
+    const REPORT_PAN_FRACTION = 0.25;
     const REPORT_TICK_CHAR_PX = 6.3;  // 10px monospace SVG labels.
     const REPORT_RANGE_DRAG_PX = 3;
     const REPORT_TOUCH_DRAG_PX = 12;
