@@ -4644,8 +4644,8 @@
       return points;
     }
 
-    // Both formats restart with an absolute word. Only slow RAW blocks
-    // reserve -127 for repeats; in EDF windows it is an ordinary delta.
+    // Blocks and spans restart with an absolute word. In ACEWIN02 only,
+    // -127 is a delta rather than a repeat marker.
     function decodeDelta8(view, pos, samples, rle) {
       if (pos + 2 > view.byteLength) return -1;
       samples[0] = view.getInt16(pos, true);
@@ -4875,7 +4875,8 @@
 
     function decodeSignalStoreWindow(body, batch, from, to) {
       const bytes = new Uint8Array(body);
-      const delta8 = signalStoreMagic(bytes, "ACEWIN02");
+      const rle = signalStoreMagic(bytes, "ACEWIN03");
+      const delta8 = rle || signalStoreMagic(bytes, "ACEWIN02");
       if (!delta8 && !signalStoreMagic(bytes, "ACEWIN01")) return false;
 
       const view = new DataView(body);
@@ -4894,7 +4895,7 @@
 
         if (delta8) {
           const samples = new Int16Array(entry.buffer, cell * 2, count);
-          pos = decodeDelta8(view, pos, samples, false);
+          pos = decodeDelta8(view, pos, samples, rle);
           if (pos < 0) return false;
         } else {
           if (pos + count * 2 > bytes.length) return false;
@@ -5012,7 +5013,7 @@
     function fetchSignalStoreWindow(tracks, from, to, context, prefix) {
       const indices = tracks.map(track => track.metadataIndex).join(",");
       const url = "/api/report/plot?night=" + encodeURIComponent(context.nightId) +
-        "&part=window&tracks=" + indices + "&from=" + from + "&to=" + to + "&encoding=delta8" +
+        "&part=window&tracks=" + indices + "&from=" + from + "&to=" + to + "&encoding=delta8-rle" +
         "&v=" + context.generation + "." + encodeURIComponent(context.revision);
       const needed = (visible, lo, hi) => Math.ceil(lo) < to && Math.ceil(hi) > from &&
         hi - lo <= SIGNAL_STORE_RAW_CURVE_MAX_SPAN_MS && tracks.some(track => visible.includes(track));

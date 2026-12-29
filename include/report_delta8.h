@@ -4,8 +4,7 @@
 
 namespace aircannect::ReportDelta8 {
 
-// Differences wrap modulo 65536. Windows reserve only -128; signal
-// blocks also reserve -127 for a run of repeated words.
+// Differences wrap modulo 65536. With RLE, -127 is a repeat marker.
 inline size_t put_delta(uint8_t *out, uint16_t value, uint16_t previous, bool rle) {
     const uint16_t delta = value - previous;
     const unsigned bias = rle ? 126 : 127;
@@ -31,31 +30,51 @@ inline size_t put_repeats(uint8_t *out, unsigned count) {
     return 2;
 }
 
-// Each present quarter restarts the predictor, including after a gap.
-inline size_t encode_block(uint8_t *out, const uint8_t *in, size_t bytes) {
-    uint16_t previous = LittleEndian::get_le16(in);
-    LittleEndian::put_le16(out, previous);
-    size_t used = 2;
-    unsigned repeats = 0;
+// One predictor per signal block or EDF span, independent of output chunks.
+class Encoder {
+public:
+    static constexpr size_t MaxStepBytes = 5; // Pending run and an absolute escape.
 
-    for (size_t i = 2; i < bytes; i += 2) {
-        const uint16_t value = LittleEndian::get_le16(in + i);
-        if (value == previous) {
-            if (++repeats == 258) {
-                used += put_repeats(out + used, repeats);
-                repeats = 0;
-            }
-            continue;
+    explicit Encoder(bool rle) : rle_(rle) {}
+
+    size_t put(uint8_t *out, uint16_t value) {
+        if (first_) {
+            first_ = false;
+            previous_ = value;
+            LittleEndian::put_le16(out, value);
+            return 2;
         }
 
-        if (repeats) {
-            used += put_repeats(out + used, repeats);
-            repeats = 0;
+        if (rle_ && value == previous_) {
+            return ++repeats_ == 258 ? flush(out) : 0;
         }
-        used += put_delta(out + used, value, previous, true);
-        previous = value;
+
+        size_t used = flush(out);
+        used += put_delta(out + used, value, previous_, rle_);
+        previous_ = value;
+        return used;
     }
-    return used + put_repeats(out + used, repeats);
+
+    size_t flush(uint8_t *out) {
+        const auto used = put_repeats(out, repeats_);
+        repeats_ = 0;
+        return used;
+    }
+
+private:
+    bool rle_;
+    bool first_ = true;
+    uint16_t previous_ = 0;
+    unsigned repeats_ = 0;
+};
+
+inline size_t encode_block(uint8_t *out, const uint8_t *in, size_t bytes) {
+    Encoder encoder(true);
+    size_t used = 0;
+    for (size_t i = 0; i < bytes; i += 2) {
+        used += encoder.put(out + used, LittleEndian::get_le16(in + i));
+    }
+    return used + encoder.flush(out + used);
 }
 
 }  // namespace aircannect::ReportDelta8

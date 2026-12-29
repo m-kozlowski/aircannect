@@ -59,7 +59,7 @@ constexpr const char *REPORT_SCALE_HEADER = "X-Report-Value-Scale";
 constexpr const char *REPORT_OFFSET_HEADER = "X-Report-Value-Offset";
 constexpr const char *REPORT_PHASE_HEADER = "X-Report-Grid-Phase-Ms";
 constexpr const char *REPORT_ENVELOPE_HEADER = "X-Report-Envelope";
-constexpr const char *SIGNAL_DELTA_ENCODING = "delta8-rle";
+constexpr const char *DELTA_RLE_ENCODING = "delta8-rle";
 
 enum class PendingKind : uint8_t {
     Summary,
@@ -172,8 +172,13 @@ bool parse_window(AsyncWebServerRequest *request, ReportEdfWindowRequest &window
         !from || to <= from || to - from > REPORT_SIGNAL_STORE_BLOCK_MS ||
         !request->hasArg("v") || !request->hasArg("tracks")) return false;
     window.range = {static_cast<int64_t>(from), static_cast<int64_t>(to)};
-    window.delta8 = request->version() && request->hasArg("encoding") &&
-                    request->arg("encoding") == "delta8";
+
+    if (request->version() && request->hasArg("encoding")) {
+        using Encoding = ReportEdfWindowRequest::Encoding;
+        const auto &encoding = request->arg("encoding");
+        if (encoding == DELTA_RLE_ENCODING) window.encoding = Encoding::Delta8Rle;
+        else if (encoding == "delta8") window.encoding = Encoding::Delta8;
+    }
 
     const String &version = request->arg("v");
     const char *end = version.c_str() + version.length();
@@ -717,7 +722,7 @@ struct HttpWindowRef {
     PreparedByteRead read(uint8_t *buffer, size_t length, size_t offset) {
         auto &transfer = window->transfer;
         const auto read = transfer.read(buffer, length, offset, millis());
-        if (request.delta8) {
+        if (request.encoded()) {
             if (read.state == PreparedByteReadState::End) {
                 if (!transfer.producer_done() || window->state() != ReportEdfWindow::State::Ready) {
                     return {PreparedByteReadState::Failed};
@@ -801,7 +806,7 @@ ReportHttpController::PendingResponses::Entry::window_response() const {
     auto &source = *window->window;
     try {
         auto out = std::make_unique<AsyncPreparedResponse>(
-            "application/octet-stream", window->request.delta8 ? std::nullopt : std::optional{source.size()},
+            "application/octet-stream", window->request.encoded() ? std::nullopt : std::optional{source.size()},
             [ref = window](uint8_t *buffer, size_t length, size_t offset) {
                 return ref->read(buffer, length, offset);
             });
@@ -1196,7 +1201,7 @@ void ReportHttpController::poll() {
 
         ready.add_headers(response);
         if (use_deflate) response->addHeader("Content-Encoding", "deflate");
-        if (ref->delta_block_bytes) response->addHeader("X-Report-Encoding", SIGNAL_DELTA_ENCODING);
+        if (ref->delta_block_bytes) response->addHeader("X-Report-Encoding", DELTA_RLE_ENCODING);
         ready.response->publish(
             std::unique_ptr<AsyncWebServerResponse>(response));
         return;
@@ -1801,7 +1806,7 @@ void ReportHttpController::send_plot(AsyncWebServerRequest *request) {
         if (level == ReportSignalStoreLevel::Raw &&
             ReportSignalTile::whole_track(query.range.interval_ms, false) &&
             request->version() && request->hasArg("encoding") &&
-            request->arg("encoding") == SIGNAL_DELTA_ENCODING) {
+            request->arg("encoding") == DELTA_RLE_ENCODING) {
             pending.delta_block_bytes = query.range.block_bytes;
         }
 

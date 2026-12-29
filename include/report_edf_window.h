@@ -10,14 +10,18 @@
 namespace aircannect {
 
 struct ReportEdfWindowRequest {
+    enum class Encoding : uint8_t { Raw, Delta8, Delta8Rle };
     static constexpr size_t MaxTracks = 3;
+
     NightCatalogTimeRange range;
     uint16_t tracks[MaxTracks]{};
     size_t track_count = 0;
     // Nonzero for a single RAW plane range. Emit its packed blocks in
     // place of window spans, using the same source selection and ring.
     size_t packed_bytes = 0;
-    bool delta8 = false;
+    Encoding encoding = Encoding::Raw;
+
+    bool encoded() const { return encoding != Encoding::Raw; }
 };
 
 // HTTP may continue draining the last bytes after the report worker has
