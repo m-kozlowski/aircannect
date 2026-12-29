@@ -173,7 +173,7 @@ private:
     // endpoint scheduling policy
     void update_network_ready(const NetworkSnapshot &network,
                               uint32_t now_ms);
-    bool runtime_blocked(const ActivitySnapshot &activity) const;
+    static const char *activity_block_reason(const ActivitySnapshot &activity);
 
     // status publication
     bool publish_work_claim();
@@ -195,7 +195,7 @@ private:
     uint32_t applied_network_generation_ = 0;
     uint32_t network_ready_since_ms_ = 0;
     bool network_ready_ = false;
-    bool runtime_blocked_ = true;
+    const char *activity_block_ = "queued";
     bool hold_history_ = false;
     size_t next_idle_endpoint_ = 0;
     uint32_t turn_started_ms_ = 0;

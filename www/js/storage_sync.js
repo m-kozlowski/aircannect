@@ -586,11 +586,39 @@
       return data.rejected_reason || data.rejected_oximetry_reason || data.oximetry_requires_premium;
     }
 
-    function syncBadgeText(data, configured) {
+    function syncWaitText(data) {
+      const reason = data?.wait_reason;
+      if (!reason || !data.configured || data.enabled === false) return null;
+      if (data.state === "error") {
+        return reason === "tls_heap" ? i18n.message("storage.waiting_tls") : null;
+      }
+      if (!syncStatusActive(data)) return null;
+
+      if (Object.hasOwn(destinations, reason)) {
+        return i18n.message("storage.waiting_export", {name: destinations[reason].name});
+      }
+      switch (reason) {
+        case "network": return i18n.message("storage.waiting_network");
+        case "storage_usb": return i18n.message("error.storage_usb");
+        case "storage_unavailable": return i18n.message("error.storage_unavailable");
+        case "storage_busy": return i18n.message("storage.waiting_storage");
+        case "idle": return i18n.message("storage.waiting_idle");
+        case "therapy": return i18n.message("storage.waiting_therapy");
+        case "edf_finalization": return i18n.message("storage.waiting_edf");
+        case "realtime": return i18n.message("storage.waiting_live");
+        case "report": return i18n.message("storage.waiting_reports");
+        case "update_check": return i18n.message("storage.waiting_update_check");
+        case "firmware": return i18n.message("storage.waiting_firmware");
+        default: return i18n.message("status.queued");
+      }
+    }
+
+    function syncBadgeText(data, configured, wait) {
       if (!data || data.ok === false) return "--";
       if (data.enabled === false) return i18n.message("ui.off");
       if (!configured) return i18n.message("storage.setup");
       const state = data.state || "unknown";
+      if (wait) return i18n.message("status.queued");
       if (data.checking) return i18n.message("storage.checking");
       if (state === "working") return i18n.message("storage.syncing");
       if (state === "pending") return i18n.message("status.queued");
@@ -601,9 +629,10 @@
       return i18n.message("status.ready");
     }
 
-    function syncBadgeClass(data, configured) {
+    function syncBadgeClass(data, configured, wait) {
       const state = data && data.state ? data.state : "unknown";
       if (data?.enabled === false) return "badge";
+      if (wait) return "badge warn";
       if (state === "error") return "badge bad";
       if (!configured || state === "working" || state === "pending" || syncHasNotice(data)) {
         return "badge warn";
@@ -611,13 +640,13 @@
       return "badge good";
     }
 
-    function showSyncResult(target, data) {
+    function showSyncResult(target, data, wait) {
       const {body, resultRow, endpointRow} = target;
-      const active = target.busy || data?.checking;
-      const error = !data || data.ok === false || data.state === "error";
+      const active = wait || target.busy || data?.checking;
+      const error = !data || data.ok === false || (!wait && data.state === "error");
       const warning = target.configured && (syncHasNotice(data) || data.files_failed);
 
-      const detail = data?.state === "error" && target.configured ?
+      const detail = error && data?.state === "error" && target.configured ?
         data.error || i18n.message("storage.export_failed", {name: target.name}) : "";
       i18n.text(resultRow.querySelector(".export-error"), i18n.error(detail));
 
@@ -866,18 +895,19 @@
           checkingShare(data) || data.last_run_verify;
       }
 
-      const result = account ? accountSyncResultText(data, name) : fileSyncResultText(data, id);
+      const wait = syncWaitText(data);
+      const result = wait || (account ? accountSyncResultText(data, name) : fileSyncResultText(data, id));
       AirCANnect.ui.text(status + "Endpoint", account ? accountEndpointText(data, name) : data?.endpoint || "--");
       AirCANnect.ui.text(status + "Result", data?.enabled === false ? i18n.message("ui.off") : result);
       AirCANnect.ui.text(status + "Last", syncLastText(data, target.configured));
       const lastCheck = target.configured && AirCANnect.format.modified(data.last_check_epoch);
       AirCANnect.ui.text(status + "Check", lastCheck || "--");
-      AirCANnect.ui.text(status + "Current", account ? accountSyncNowText(data) : fileSyncNowText(data));
+      AirCANnect.ui.text(status + "Current", wait || (account ? accountSyncNowText(data) : fileSyncNowText(data)));
 
       const badge = document.getElementById(status + "Badge");
-      i18n.text(badge, syncBadgeText(data, target.configured));
-      badge.className = syncBadgeClass(data, target.configured);
-      showSyncResult(target, data);
+      i18n.text(badge, syncBadgeText(data, target.configured, wait));
+      badge.className = syncBadgeClass(data, target.configured, wait);
+      showSyncResult(target, data, wait);
 
       if (!target.configured || data.state === "error") {
         AirCANnect.ui.clearMessage(msg);

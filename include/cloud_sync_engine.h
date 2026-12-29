@@ -21,6 +21,7 @@ struct CloudRefusal {
 
 struct CloudSyncStatus {
     ExportState state = ExportState::Disabled;
+    const char *wait_reason = nullptr;  // Static code, only while waiting.
     bool enabled = false;
     bool configured = false;
     bool network_available = false;

@@ -175,23 +175,26 @@ const ExportBackend::Operations &operations() {
 
 }  // namespace
 
-ExportBackendDefinition file_export_definition(ExportEndpoint id) {
-    return {id, FILE_RULES, std::size(FILE_RULES), true, AC_EXPORT_FULL_RECONCILE_INTERVAL_SECONDS};
+ExportBackendDefinition file_export_definition(ExportEndpoint id, const char *name) {
+    return {id, name, FILE_RULES, std::size(FILE_RULES), true,
+            AC_EXPORT_FULL_RECONCILE_INTERVAL_SECONDS};
 }
 
-const ExportBackendDefinition SMB_EXPORT_DEFINITION = file_export_definition(ExportEndpoint::Smb);
-const ExportBackendDefinition NFS_EXPORT_DEFINITION = file_export_definition(ExportEndpoint::Nfs);
+const ExportBackendDefinition SMB_EXPORT_DEFINITION =
+    file_export_definition(ExportEndpoint::Smb, "smb");
+const ExportBackendDefinition NFS_EXPORT_DEFINITION =
+    file_export_definition(ExportEndpoint::Nfs, "nfs");
 
 const ExportBackendDefinition SLEEPHQ_EXPORT_DEFINITION = {
-    ExportEndpoint::SleepHq, IMPORT_RULES, std::size(IMPORT_RULES),
+    ExportEndpoint::SleepHq, "sleephq", IMPORT_RULES, std::size(IMPORT_RULES),
 };
 
 const ExportBackendDefinition AERIVUE_EXPORT_DEFINITION = {
-    ExportEndpoint::Aerivue, IMPORT_RULES, std::size(IMPORT_RULES),
+    ExportEndpoint::Aerivue, "aerivue", IMPORT_RULES, std::size(IMPORT_RULES),
 };
 
 const ExportBackendDefinition BREATHINGROOM_EXPORT_DEFINITION = {
-    ExportEndpoint::BreathingRoom, IMPORT_RULES, std::size(IMPORT_RULES),
+    ExportEndpoint::BreathingRoom, "breathingroom", IMPORT_RULES, std::size(IMPORT_RULES),
 };
 
 ExportBackend make_export_backend(StorageSyncEngine &engine,

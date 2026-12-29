@@ -57,6 +57,7 @@ struct StorageSyncResultStatus {
 
 struct StorageSyncTransientStatus {
     StorageSyncState state = StorageSyncState::Disabled;
+    const char *wait_reason = nullptr;  // Static code, only while waiting.
     bool pending = false;
     bool manual_check = false;
     bool last_run_verify = false;

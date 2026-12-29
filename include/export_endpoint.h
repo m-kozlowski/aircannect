@@ -59,6 +59,7 @@ struct ExportOperationRule {
 
 struct ExportBackendDefinition {
     ExportEndpoint id;
+    const char *name;  // Static console and status identifier.
     const ExportOperationRule *rules;
     size_t rule_count;
     bool sync_confirms_readiness = false;

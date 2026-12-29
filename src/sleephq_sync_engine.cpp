@@ -4466,6 +4466,7 @@ ExportStep SleepHqSyncEngine::step_work_phase_locked() {
 
 ExportStep SleepHqSyncEngine::step(bool yield_turn) {
     if (!lock(20)) return ExportStep::Waiting;
+    status_.wait_reason = nullptr;
     client_.clear_last_request();
     const uint32_t now = nonzero_millis(millis());
     apply_pending_config_locked();
@@ -4507,6 +4508,7 @@ ExportStep SleepHqSyncEngine::step(bool yield_turn) {
         const StorageWorkloadSnapshot storage =
             StorageService::workload_snapshot();
         if (!storage.valid || storage.maintenance_active) {
+            status_.wait_reason = "storage_busy";
             unlock();
             return ExportStep::Waiting;
         }

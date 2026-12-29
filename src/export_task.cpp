@@ -159,8 +159,7 @@ bool ExportTask::publish_config(const ExportEndpointConfig &config) {
 }
 
 bool ExportTask::publish_activity(const ActivitySnapshot &activity) {
-    const bool blocked = runtime_blocked(activity);
-    if (blocked && runtime_) {
+    if (runtime_ && activity_block_reason(activity)) {
         // The export task may be inside blocking network I/O. Its operation
         // controls must observe the gate before the task can process inputs.
         for (const auto &backend : runtime_->backends) {
@@ -304,10 +303,13 @@ bool ExportTask::take_inputs(PublishedInputs &out) {
     return true;
 }
 
-bool ExportTask::runtime_blocked(const ActivitySnapshot &activity) const {
-    return activity.edf_finalization_pending ||
-           activity.therapy_active || activity.realtime_stream_active ||
-           activity.foreground_report_demand || activity.ota_install_active;
+const char *ExportTask::activity_block_reason(const ActivitySnapshot &activity) {
+    if (activity.therapy_active) return "therapy";
+    if (activity.edf_finalization_pending) return "edf_finalization";
+    if (activity.realtime_stream_active) return "realtime";
+    if (activity.foreground_report_demand) return "report";
+    if (activity.ota_install_active) return "firmware";
+    return nullptr;
 }
 
 void ExportTask::update_network_ready(const NetworkSnapshot &network,
@@ -350,8 +352,8 @@ void ExportTask::apply_inputs(const PublishedInputs &inputs,
     update_network_ready(inputs.network, now_ms);
 
     if (inputs.activity_generation != applied_activity_generation_) {
-        runtime_blocked_ = runtime_blocked(inputs.activity);
-        hold_history_ = inputs.activity.hold_export_history() && !runtime_blocked_;
+        activity_block_ = activity_block_reason(inputs.activity);
+        hold_history_ = inputs.activity.hold_export_history() && !activity_block_;
         applied_activity_generation_ = inputs.activity_generation;
     }
 
@@ -400,7 +402,7 @@ ExportStep ExportTask::step_connection_test(const Command &command, bool admitte
         }
     }
 
-    if (!admitted || runtime_blocked_ || !network_ready_) {
+    if (!admitted || activity_block_ || !network_ready_) {
         copy_cstr(test.result.error, sizeof(test.result.error),
                   network_ready_ ? "export_busy" : "network_unavailable");
     }
@@ -450,13 +452,13 @@ ExportStep ExportTask::step_endpoint() {
         }
 
         if (status.shares_turn) {
-            if (!runtime_blocked_ && status.history_ready(now_ms) && history == backends.count)
+            if (!activity_block_ && status.history_ready(now_ms) && history == backends.count)
                 history = index;
             continue;
         }
 
         const bool due = millis_deadline_reached(now_ms, status.retry_due_ms);
-        const bool ready = !runtime_blocked_ && status.configured && status.network_available;
+        const bool ready = !activity_block_ && status.configured && status.network_available;
         if ((due || (ready && status.awaiting())) && priority == backends.count) {
             priority = index;
         }
@@ -468,7 +470,7 @@ ExportStep ExportTask::step_endpoint() {
         next_idle_endpoint_ = (running + 1) % backends.count;
         const bool peer = history != backends.count || priority != backends.count;
         const bool rotate = peer && now_ms - turn_started_ms_ >= AC_BACKGROUND_TURN_MS;
-        const bool yield_turn = can_yield && !runtime_blocked_ && network_ready_ &&
+        const bool yield_turn = can_yield && !activity_block_ && network_ready_ &&
                                 (hold_history_ || rotate);
         return backends[running].step(yield_turn);
     }
@@ -536,7 +538,7 @@ bool ExportTask::publish_work_claim() {
     // Parked work still reserves the next network turn ahead of a scheduled
     // update check. Only release the card once all active I/O has drained.
     uint8_t claim = active ? ExportDemand | EndpointActive : 0;
-    if (network_ready_ && !runtime_blocked_) {
+    if (network_ready_ && !activity_block_) {
         if (pending) claim |= ExportDemand;
         if (history) claim |= hold_history_ ? ParkedHistory : ExportDemand;
     }
@@ -555,7 +557,11 @@ void ExportTask::publish_status() {
     if (!runtime_) return;
 
     if (!lock_inputs()) return;
-    const bool command_pending = runtime_->inputs.command.sequence != 0;
+    const auto &command = runtime_->inputs.command;
+    const bool command_pending = command.sequence != 0;
+    const bool queued = command_pending && !command.request.test;
+    const auto destination = command.request.endpoint;
+    const bool history = command.request.shares_turn();
     unlock_inputs();
 
     if (!status_lock_ ||
@@ -570,14 +576,9 @@ void ExportTask::publish_status() {
     control.initialized = true;
     control.task_started = task_ != nullptr;
     control.network_ready = network_ready_;
-    control.runtime_blocked = runtime_blocked_;
+    control.runtime_blocked = activity_block_ != nullptr;
     control.command_pending = command_pending;
 
-    published.smb = runtime_->smb.status();
-    published.nfs = runtime_->nfs.status();
-    published.aerivue = runtime_->aerivue.status();
-    published.breathingroom = runtime_->breathingroom.status();
-    published.sleephq.sync = runtime_->sleephq.status();
     published.sleephq.enabled = shq.enabled;
 
     copy_cstr(published.sleephq.sleephq_team_id,
@@ -585,7 +586,7 @@ void ExportTask::publish_status() {
     copy_cstr(published.sleephq.sleephq_device_id,
               sizeof(published.sleephq.sleephq_device_id), shq.device_id);
 
-    control.active = false;
+    const char *active_export = nullptr;
     control.busy = command_pending;
     control.order.count = 0;
     for (const auto &backend : runtime_->backends) {
@@ -593,9 +594,47 @@ void ExportTask::publish_status() {
         const auto id = backend.definition().id;
         control.order.ids[control.order.count++] = id;
         control.endpoint(id) = status;
-        control.active = control.active || status.executing();
+        if (status.executing()) active_export = backend.definition().name;
         control.busy = control.busy || status.busy();
     }
+    control.active = active_export != nullptr;
+
+    // Apply the worker's gates only to the published copy. Each engine
+    // owns its local waits and keeps its cursor and request reason.
+    const bool usb = storage_suspend_requested_.load();
+    const bool checking = work_reservation_.load() & UpdateCheck;
+    const auto publish_sync = [&](ExportEndpoint id, const auto &engine, auto &out) {
+        out = engine.status();
+        const auto &job = control.endpoint(id);
+        if (job.executing()) return;
+
+        // A command can be waiting in our slot before engine admission.
+        const bool in_slot = queued && destination == id && job.ready() && job.configured;
+        if (in_slot) {
+            out.pending = true;
+            out.state = ExportState::Pending;
+        }
+
+        if (job.state == ExportState::Error && job.retry_due_ms) {
+            out.wait_reason = !strcmp(out.last_error, "tls_heap_guard") ? "tls_heap" : "retry";
+        } else if (out.state == ExportState::Pending || out.state == ExportState::Paused) {
+            if (usb) out.wait_reason = "storage_usb";
+            else if (activity_block_) out.wait_reason = activity_block_;
+            else if (!network_ready_) out.wait_reason = "network";
+            else if (checking) out.wait_reason = "update_check";
+            else if (hold_history_ && (in_slot ? history : job.shares_turn)) out.wait_reason = "report";
+            else if (active_export) out.wait_reason = active_export;
+            else if (!out.wait_reason) out.wait_reason = "queued";
+        } else {
+            out.wait_reason = nullptr;
+        }
+    };
+
+    publish_sync(ExportEndpoint::Smb, runtime_->smb, published.smb);
+    publish_sync(ExportEndpoint::Nfs, runtime_->nfs, published.nfs);
+    publish_sync(ExportEndpoint::SleepHq, runtime_->sleephq, published.sleephq.sync);
+    publish_sync(ExportEndpoint::Aerivue, runtime_->aerivue, published.aerivue);
+    publish_sync(ExportEndpoint::BreathingRoom, runtime_->breathingroom, published.breathingroom);
 
     xSemaphoreGive(status_lock_);
 }
@@ -754,7 +793,7 @@ void ExportTask::run() {
         // process cancellation/configuration while a check is shutting down.
         const bool admitted = try_begin_endpoint_step();
         for (const auto &backend : runtime_->backends) {
-            backend.set_runtime_blocked(runtime_blocked_ || !admitted);
+            backend.set_runtime_blocked(activity_block_ || !admitted);
         }
 
         const ExportStep result = testing

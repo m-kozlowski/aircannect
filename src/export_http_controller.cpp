@@ -20,6 +20,7 @@ template <class Status>
 void append_sync_json(LargeTextBuffer &json, const Status &status, bool enabled) {
     json_add_bool(json, "ok", true, false);
     json_add_string(json, "state", export_state_name(status.state));
+    if (status.wait_reason) json_add_string(json, "wait_reason", status.wait_reason);
     json_add_bool(json, "enabled", enabled);
     json_add_bool(json, "configured", status.configured);
     json_add_bool(json, "network_available", status.network_available);

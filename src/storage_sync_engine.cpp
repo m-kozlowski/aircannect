@@ -1470,6 +1470,7 @@ bool StorageSyncEngine::cancel_post_therapy_locked() {
 }
 
 bool StorageSyncEngine::prepare_step_locked(uint32_t now_ms, ExportStep &result) {
+    status_.wait_reason = nullptr;
     apply_pending_config_locked();
     if (cancel_post_therapy_locked()) {
         result = ExportStep::Idle;
@@ -1486,6 +1487,7 @@ bool StorageSyncEngine::prepare_step_locked(uint32_t now_ms, ExportStep &result)
         // An expired deferral must not compete with future retry deadlines.
         idle_defer_until_ms_.store(0);
     } else if (defer_until && status_.state != StorageSyncState::Working) {
+        if (status_.pending) status_.wait_reason = "idle";
         result = status_.pending ? ExportStep::Waiting : ExportStep::Idle;
         return false;
     }
@@ -1522,12 +1524,9 @@ bool StorageSyncEngine::prepare_step_locked(uint32_t now_ms, ExportStep &result)
         const StorageWorkloadSnapshot storage =
             StorageService::workload_snapshot();
         if (!storage.valid || storage.busy || storage.edf_queued > 0 ||
-            storage.open_file_count > 0) {
-            result = ExportStep::Waiting;
-            return false;
-        }
-        if (status_.state != StorageSyncState::Working &&
-            storage.maintenance_active) {
+            storage.open_file_count > 0 ||
+            (status_.state != StorageSyncState::Working && storage.maintenance_active)) {
+            status_.wait_reason = storage.valid && !storage.available ? "storage_unavailable" : "storage_busy";
             result = ExportStep::Waiting;
             return false;
         }

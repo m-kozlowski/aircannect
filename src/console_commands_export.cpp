@@ -28,6 +28,10 @@ void print_state(Print &out, const Status &status) {
     out.print(status.network_available ? "yes" : "no");
     out.print(" pending=");
     out.print(status.pending ? "yes" : "no");
+    if (status.wait_reason) {
+        out.print(" wait=");
+        out.print(status.wait_reason);
+    }
 }
 
 template <class Status>
@@ -160,16 +164,15 @@ void print_cloud_status(Print &out, const CloudSyncStatus &status) {
 
 struct SyncCommand {
     const ExportBackendDefinition &backend;
-    const char *name;
     const char *tag;
 };
 
 constexpr SyncCommand destinations[] = {
-    {SMB_EXPORT_DEFINITION, "smb", "SMB"},
-    {NFS_EXPORT_DEFINITION, "nfs", "NFS"},
-    {SLEEPHQ_EXPORT_DEFINITION, "sleephq", "SLEEPHQ"},
-    {AERIVUE_EXPORT_DEFINITION, "aerivue", "AERIVUE"},
-    {BREATHINGROOM_EXPORT_DEFINITION, "breathingroom", "BR"},
+    {SMB_EXPORT_DEFINITION, "SMB"},
+    {NFS_EXPORT_DEFINITION, "NFS"},
+    {SLEEPHQ_EXPORT_DEFINITION, "SLEEPHQ"},
+    {AERIVUE_EXPORT_DEFINITION, "AERIVUE"},
+    {BREATHINGROOM_EXPORT_DEFINITION, "BR"},
 };
 
 void handle_destination(Print &out, const SyncCommand &target, const String &action,
@@ -245,7 +248,7 @@ void handle_sync(Print &out, String rest, BackgroundWorkCoordinator &exports) {
     trim_inplace(action);
 
     for (const auto &target : destinations) {
-        if (endpoint == target.name) return handle_destination(out, target, action, exports);
+        if (endpoint == target.backend.name) return handle_destination(out, target, action, exports);
     }
 
     print_unknown_command(out, "SYNC", "sync status, sync smb ..., sync nfs ..., "
