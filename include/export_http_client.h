@@ -115,10 +115,6 @@ private:
                    const BackgroundOperationControl *operation);
     bool write_bytes(const uint8_t *data, size_t len,
                      const BackgroundOperationControl *operation);
-    bool consume_body(ExportHttpResponse &out, const uint8_t *data,
-                      size_t len, ExportHttpBodyCallback body_callback,
-                      void *body_ctx, bool buffer_body);
-    bool append_body(ExportHttpResponse &out, const char *data, size_t len);
 
     const char *host_;
     const char *tag_;
@@ -136,6 +132,8 @@ private:
 #endif
     const BackgroundOperationControl *operation_ = nullptr;
     uint32_t retry_after_ms_ = 0;
+    uint32_t received_ = 0;
+    char media_type_[25] = {};
     char last_error_[96] = {};
     char last_request_[128] = {};
 };
