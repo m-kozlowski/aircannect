@@ -45,7 +45,7 @@
 
       return {id, name, account, status, start, check, msg: prefix + "Msg",
         body, resultRow, endpointRow,
-        busy: false, configured: false, checking: false, settledMs: null};
+        busy: false, configured: false, checking: false, settledMs: null, lastStatus: null};
     }
 
     const destinations = {
@@ -876,8 +876,15 @@
       return "--";
     }
 
+    function renderSyncActivity(target, data, wait) {
+      const {account, id, status, name} = target;
+      const result = wait || (account ? accountSyncResultText(data, name) : fileSyncResultText(data, id));
+      AirCANnect.ui.text(status + "Result", data?.enabled === false ? i18n.message("ui.off") : result);
+      AirCANnect.ui.text(status + "Current", wait || (account ? accountSyncNowText(data) : fileSyncNowText(data)));
+    }
+
     function applySyncStatus(target, data) {
-      const {account, id, status, msg, name} = target;
+      const {account, status, msg, name} = target;
       const wasBusy = target.busy;
       const active = syncStatusActive(data);
 
@@ -886,6 +893,7 @@
       if (wasBusy && !active && data?.configured && data.enabled !== false &&
           target.settledMs != null && target.settledMs === data.updated_ms) return;
 
+      target.lastStatus = data;
       target.settledMs = active ? null : data?.updated_ms;
       target.busy = active;
       target.configured = !!data?.configured && data.enabled !== false;
@@ -898,13 +906,11 @@
       }
 
       const wait = syncWaitText(data);
-      const result = wait || (account ? accountSyncResultText(data, name) : fileSyncResultText(data, id));
+      renderSyncActivity(target, data, wait);
       AirCANnect.ui.text(status + "Endpoint", account ? accountEndpointText(data, name) : data?.endpoint || "--");
-      AirCANnect.ui.text(status + "Result", data?.enabled === false ? i18n.message("ui.off") : result);
       AirCANnect.ui.text(status + "Last", syncLastText(data, target.configured));
       const lastCheck = target.configured && AirCANnect.format.modified(data.last_check_epoch);
       AirCANnect.ui.text(status + "Check", lastCheck || "--");
-      AirCANnect.ui.text(status + "Current", wait || (account ? accountSyncNowText(data) : fileSyncNowText(data)));
 
       const badge = document.getElementById(status + "Badge");
       i18n.text(badge, syncBadgeText(data, target.configured, wait));
@@ -936,8 +942,13 @@
         applySyncStatus(target, data);
       } catch (error) {
         if (serial !== AirCANnect.snapshots.read("exports").serial) return;
-        applySyncStatus(target, null);
-        AirCANnect.ui.text(target.status + "Result", i18n.error(error));
+        // An unchanged SSE snapshot will not be sent again after a failed GET.
+        if (target.lastStatus) {
+          AirCANnect.ui.message(target.msg, i18n.error(error), false, false);
+        } else {
+          applySyncStatus(target, null);
+          AirCANnect.ui.text(target.status + "Result", i18n.error(error));
+        }
       }
       storageSelectionUi();
     }
@@ -1251,5 +1262,13 @@
     });
     AirCANnect.events.subscribe(
       "storage_operation", applyStorageOperationSnapshot);
-    AirCANnect.snapshots.subscribe("status", renderEdfOverview, true);
+    AirCANnect.snapshots.subscribe("status", (status) => {
+      renderEdfOverview(status);
+      for (const target of Object.values(destinations)) {
+        const data = target.lastStatus;
+        if (data?.state === "error" || (!target.account && data?.state === "idle" && data.started_ms)) {
+          renderSyncActivity(target, data, syncWaitText(data));
+        }
+      }
+    }, true);
 })();

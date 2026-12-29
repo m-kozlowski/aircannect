@@ -25,6 +25,7 @@
 #include "memory_manager.h"
 #include "oximetry_http_controller.h"
 #include "ota_http_controller.h"
+#include "published_json_snapshot.h"
 #include "report_http_controller.h"
 #include "resmed_firmware_http_controller.h"
 #include "rpc_transport_ports.h"
@@ -38,8 +39,6 @@
 namespace aircannect {
 
 namespace {
-
-static constexpr size_t WEB_EXPORT_STATUS_JSON_RESERVE = 3072;
 
 const char *web_command_name(uint8_t kind) {
     switch (kind) {
@@ -174,6 +173,13 @@ void WebUI::bind_snapshot_channels(
         channel.reserve = reserve;
     };
 
+    // Only SSE needs the combined export JSON. Build it in the channel's
+    // own buffers instead of keeping a second copy for HTTP.
+    auto &exports = snapshot_channel(SnapshotChannelId::Exports);
+    exports.event = "exports";
+    exports.mask = SNAPSHOT_EXPORTS;
+    exports.reserve = 4096;
+
     bind(SnapshotChannelId::Config, config_http.update_snapshot(),
          "config", SNAPSHOT_CONFIG, 256);
     bind(SnapshotChannelId::As11Ble, device_http.ble_pairing_snapshot(),
@@ -205,8 +211,6 @@ void WebUI::bind_snapshot_channels(
 void WebUI::reserve_cached_json() {
     cached_status_json_.reserve(AC_WEB_STATUS_JSON_RESERVE);
     next_status_json_.reserve(AC_WEB_STATUS_JSON_RESERVE);
-    cached_exports_json_.reserve(WEB_EXPORT_STATUS_JSON_RESERVE);
-    next_exports_json_.reserve(WEB_EXPORT_STATUS_JSON_RESERVE);
 
     for (SnapshotChannel &channel : snapshot_channels_) {
         channel.cached.reserve(channel.reserve);
@@ -261,7 +265,7 @@ WebUiMemoryStatus WebUI::memory_status() {
         return out;
     }
     out.status = capture(cached_status_json_);
-    out.exports = capture(cached_exports_json_);
+    out.exports = capture(snapshot_channel(SnapshotChannelId::Exports).cached);
     out.config = capture(
         snapshot_channel(SnapshotChannelId::Config).cached);
     out.as11_ble = capture(
@@ -345,7 +349,7 @@ void WebUI::stop() {
         channel.observed_revision = 0;
     }
     observed_live_generation_ = 0;
-    last_snapshot_ms_ = 0;
+    last_exports_snapshot_ms_ = 0;
     last_sse_push_ms_ = 0;
     sse_push_requested_.store(false, std::memory_order_release);
     status_ = nullptr;
@@ -425,12 +429,6 @@ void WebUI::poll(ServicePendingWork service_pending_work) {
 
         if (send_sse_to_clients(cached_status_json_.c_str(), "status",
                                 event_id, true) == SseSendResult::Failed) {
-            sse_backpressure = true;
-        }
-
-        if (cached_exports_json_.length() &&
-            send_sse_to_clients(cached_exports_json_.c_str(), "exports",
-                                event_id, false) == SseSendResult::Failed) {
             sse_backpressure = true;
         }
 
@@ -1279,20 +1277,19 @@ void WebUI::drain_commands() {
 void WebUI::publish_snapshots(bool force,
                               ServicePendingWork service_pending_work) {
     const uint32_t now = millis();
-    const bool periodic_due =
-        static_cast<int32_t>(now - last_snapshot_ms_) >=
+    const bool exports_due =
+        static_cast<int32_t>(now - last_exports_snapshot_ms_) >=
         static_cast<int32_t>(AC_WEB_SSE_PUSH_INTERVAL_MS);
 
     uint16_t rebuild_mask = snapshots_dirty_mask_;
     if (force) {
         rebuild_mask |= SNAPSHOT_ALL;
-    } else if (periodic_due) {
-        rebuild_mask |= SNAPSHOT_PERIODIC;
+    } else if (exports_due) {
+        rebuild_mask |= SNAPSHOT_EXPORTS;
     }
     if (!rebuild_mask) return;
 
     next_status_json_.clear();
-    next_exports_json_.clear();
     for (SnapshotChannel &channel : snapshot_channels_) {
         channel.next.clear();
     }
@@ -1308,19 +1305,19 @@ void WebUI::publish_snapshots(bool force,
         if (service_pending_work) service_pending_work();
     }
 
-    if (rebuild_mask & SNAPSHOT_EXPORTS) {
-        if (exports_ && exports_->build_status_snapshot(next_exports_json_)) {
-            completed_mask |= SNAPSHOT_EXPORTS;
-        }
-        if (service_pending_work) service_pending_work();
-    }
-
     for (size_t i = 0; i < SnapshotChannelCount; ++i) {
         SnapshotChannel &channel = snapshot_channels_[i];
         if (!(rebuild_mask & channel.mask)) continue;
 
-        if (channel.source &&
-            channel.source->copy(channel.next, next_channel_revisions[i])) {
+        if (channel.mask == SNAPSHOT_EXPORTS) {
+            if (exports_ && exports_->build_status_snapshot(channel.next)) {
+                next_channel_revisions[i] = PublishedJsonSnapshot::revision_for(
+                    channel.observed_revision, channel.cached, channel.next,
+                    channel.observed_revision == 0);
+                completed_mask |= channel.mask;
+            }
+        } else if (channel.source &&
+                   channel.source->copy(channel.next, next_channel_revisions[i])) {
             completed_mask |= channel.mask;
         }
         if (service_pending_work) service_pending_work();
@@ -1336,9 +1333,6 @@ void WebUI::publish_snapshots(bool force,
         changed = observed_status_revision_ != next_status_revision;
         observed_status_revision_ = next_status_revision;
     }
-    if (completed_mask & SNAPSHOT_EXPORTS) {
-        cached_exports_json_.swap(next_exports_json_);
-    }
 
     for (size_t i = 0; i < SnapshotChannelCount; ++i) {
         SnapshotChannel &channel = snapshot_channels_[i];
@@ -1349,8 +1343,8 @@ void WebUI::publish_snapshots(bool force,
         }
     }
     snapshots_dirty_mask_ &= ~completed_mask;
-    if (force || periodic_due || (completed_mask & SNAPSHOT_PERIODIC)) {
-        last_snapshot_ms_ = now;
+    if (completed_mask & SNAPSHOT_EXPORTS) {
+        last_exports_snapshot_ms_ = now;
     }
     xSemaphoreGive(cache_mutex_);
     if (changed) request_sse_push();

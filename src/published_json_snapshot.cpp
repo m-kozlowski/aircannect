@@ -17,14 +17,29 @@ bool PublishedJsonSnapshot::begin(size_t capacity) {
 
 bool PublishedJsonSnapshot::replace(LargeTextBuffer &next,
                                     bool advance_revision) {
+    if (advance_revision) return publish_if_changed(next, true);
+
     if (!mutex_ || next.overflowed() ||
         xSemaphoreTake(mutex_, 0) != pdTRUE) {
         return false;
     }
 
-    const bool replaced = replace_locked(next, advance_revision);
+    json_.swap(next);
     xSemaphoreGive(mutex_);
-    return replaced;
+    return true;
+}
+
+uint32_t PublishedJsonSnapshot::revision_for(uint32_t revision,
+                                             const LargeTextBuffer &current,
+                                             const LargeTextBuffer &next,
+                                             bool force) {
+    if (!force && current.length() == next.length() &&
+        (!current.length() || !memcmp(current.c_str(), next.c_str(), current.length()))) {
+        return revision;
+    }
+
+    ++revision;
+    return revision ? revision : 1;
 }
 
 bool PublishedJsonSnapshot::publish_if_changed(LargeTextBuffer &next,
@@ -34,15 +49,14 @@ bool PublishedJsonSnapshot::publish_if_changed(LargeTextBuffer &next,
         return false;
     }
 
-    const bool changed =
-        json_.length() != next.length() ||
-        (json_.length() &&
-         memcmp(json_.c_str(), next.c_str(), json_.length()) != 0);
-    const bool published = !force && !changed
-        ? true
-        : replace_locked(next, true);
+    const uint32_t current = revision_.load(std::memory_order_relaxed);
+    const uint32_t revision = revision_for(current, json_, next, force);
+    if (revision != current) {
+        json_.swap(next);
+        revision_.store(revision, std::memory_order_release);
+    }
     xSemaphoreGive(mutex_);
-    return published;
+    return true;
 }
 
 bool PublishedJsonSnapshot::copy(LargeTextBuffer &out,
@@ -72,17 +86,6 @@ JsonSnapshotResponse PublishedJsonSnapshot::prepare_response(
     xSemaphoreGive(mutex_);
     return prepared ? JsonSnapshotResponse::Ready
                     : JsonSnapshotResponse::AllocationFailed;
-}
-
-bool PublishedJsonSnapshot::replace_locked(LargeTextBuffer &next,
-                                           bool advance_revision) {
-    json_.swap(next);
-    if (!advance_revision) return true;
-
-    uint32_t revision = revision_.load(std::memory_order_relaxed) + 1;
-    if (revision == 0) revision = 1;
-    revision_.store(revision, std::memory_order_release);
-    return true;
 }
 
 }  // namespace aircannect

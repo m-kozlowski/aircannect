@@ -184,10 +184,9 @@ private:
         SNAPSHOT_OXIMETRY | SNAPSHOT_OTA | SNAPSHOT_RESMED_OTA |
         SNAPSHOT_RESMED_REPOSITORY | SNAPSHOT_STORAGE_OPERATION |
         SNAPSHOT_REPORT | SNAPSHOT_REPORT_PREFERENCES;
-    static constexpr uint16_t SNAPSHOT_PERIODIC =
-        SNAPSHOT_STATUS | SNAPSHOT_EXPORTS;
 
     enum class SnapshotChannelId : uint8_t {
+        Exports,
         Config,
         As11Ble,
         Oximetry,
@@ -281,8 +280,6 @@ private:
     // cached JSON snapshots
     LargeTextBuffer cached_status_json_;
     LargeTextBuffer next_status_json_;
-    LargeTextBuffer cached_exports_json_;
-    LargeTextBuffer next_exports_json_;
     SnapshotChannel snapshot_channels_[SnapshotChannelCount];
 
     // cached auth config
@@ -300,7 +297,7 @@ private:
     uint32_t observed_status_revision_ = 0;
     uint32_t observed_live_generation_ = 0;
     uint16_t snapshots_dirty_mask_ = SNAPSHOT_ALL;
-    uint32_t last_snapshot_ms_ = 0;
+    uint32_t last_exports_snapshot_ms_ = 0;
     uint32_t last_sse_push_ms_ = 0;
     std::atomic<bool> sse_push_requested_{false};
     bool started_ = false;

@@ -29,14 +29,16 @@ public:
     bool replace(LargeTextBuffer &next, bool advance_revision = true);
     bool publish_if_changed(LargeTextBuffer &next, bool force = false);
 
+    // SSE-only snapshots already have a pair of buffers in the WebUI cache.
+    static uint32_t revision_for(uint32_t revision, const LargeTextBuffer &current,
+                                 const LargeTextBuffer &next, bool force = false);
+
     bool copy(LargeTextBuffer &out, uint32_t &revision) const;
     JsonSnapshotResponse prepare_response(
         AsyncWebServerResponse *&response,
         uint32_t timeout_ms = 50) const;
 
 private:
-    bool replace_locked(LargeTextBuffer &next, bool advance_revision);
-
     mutable StaticSemaphore_t mutex_storage_ = {};
     mutable SemaphoreHandle_t mutex_ = nullptr;
     LargeTextBuffer json_;
