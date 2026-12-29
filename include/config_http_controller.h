@@ -8,7 +8,6 @@
 #include <atomic>
 #include <string>
 
-#include "app_config_registry.h"
 #include "http_route_module.h"
 #include "large_text_buffer.h"
 #include "main_loop_inbox.h"
@@ -20,6 +19,7 @@ namespace aircannect {
 
 class ConfigService;
 class BackgroundWorkCoordinator;
+struct HttpExportTarget;
 
 // Owns config HTTP serialization and submits complete updates to the sole
 // ConfigService transaction owner from the main loop.
@@ -43,14 +43,13 @@ private:
         CommandKind kind = CommandKind::Update;
         uint32_t update_revision = 0;
         JsonDocument fields{};
-        AppConfigGroup test_group = AppConfigGroup::Count;
+        const HttpExportTarget *test_target = nullptr;
         std::string onboarding_user;
         std::string onboarding_password;
         bool onboarding_user_set = false;
         bool onboarding_password_set = false;
     };
 
-    static constexpr size_t SectionCount = AC_CONFIG_GROUP_COUNT;
     static constexpr size_t CommandQueueDepth = 4;
     static constexpr size_t CommandsPerPoll = 1;
 
@@ -61,15 +60,12 @@ private:
                                bool persisted,
                                uint32_t config_revision,
                                const char *error = nullptr);
-    bool publish_snapshots();
+    bool publish_config();
 
-    void send_config(AsyncWebServerRequest *request,
-                     const char *section) const;
-    void send_snapshot(AsyncWebServerRequest *request,
-                       const LargeTextBuffer &json) const;
+    void send_config(AsyncWebServerRequest *request) const;
     void send_schema(AsyncWebServerRequest *request) const;
     void send_update(AsyncWebServerRequest *request,
-                     AppConfigGroup test_group = AppConfigGroup::Count);
+                     const HttpExportTarget *test_target = nullptr);
     void send_onboarding_complete(AsyncWebServerRequest *request);
 
     ConfigService *config_ = nullptr;
@@ -78,8 +74,7 @@ private:
 
     StaticSemaphore_t cache_mutex_storage_ = {};
     SemaphoreHandle_t cache_mutex_ = nullptr;
-    LargeTextBuffer all_json_;
-    LargeTextBuffer section_json_[SectionCount];
+    LargeTextBuffer config_json_;
     LargeTextBuffer schema_json_;
     PublishedJsonSnapshot update_snapshot_;
     uint32_t published_revision_ = 0;

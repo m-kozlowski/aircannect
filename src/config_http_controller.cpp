@@ -15,6 +15,7 @@
 #include "config_service.h"
 #include "debug_log.h"
 #include "background_work_coordinator.h"
+#include "http_export_target.h"
 #include "http_request_utils.h"
 #include "http_response_utils.h"
 #include "json_util.h"
@@ -23,49 +24,9 @@
 namespace aircannect {
 namespace {
 
-static constexpr size_t CONFIG_JSON_RESERVE_ALL = 4096;
-static constexpr size_t CONFIG_JSON_RESERVE_LARGE_SECTION = 2048;
-static constexpr size_t CONFIG_JSON_RESERVE_SYNC_SECTION = 640;
-static constexpr size_t CONFIG_JSON_RESERVE_SMALL_SECTION = 384;
+static constexpr size_t CONFIG_JSON_RESERVE = 4096;
 static constexpr size_t CONFIG_SCHEMA_JSON_RESERVE = 12 * 1024;
 static constexpr size_t CONFIG_UPDATE_JSON_RESERVE = 192;
-
-size_t section_index(const char *section) {
-    constexpr size_t count = AC_CONFIG_GROUP_COUNT;
-    if (!section || !section[0] || strcmp(section, "all") == 0) {
-        return count;
-    }
-
-    for (size_t i = 0; i < count; ++i) {
-        const AppConfigGroup group = static_cast<AppConfigGroup>(i);
-        if (strcmp(section, app_config_group_id(group)) == 0) return i;
-    }
-    return count + 1;
-}
-
-bool section_includes(const char *section, AppConfigGroup group) {
-    return !section || !section[0] || strcmp(section, "all") == 0 ||
-           strcmp(section, app_config_group_id(group)) == 0;
-}
-
-size_t config_json_reserve(const char *section) {
-    if (!section || !section[0] || strcmp(section, "all") == 0) {
-        return CONFIG_JSON_RESERVE_ALL;
-    }
-    if (strcmp(section, "access") == 0 ||
-        strcmp(section, "logging") == 0) {
-        return CONFIG_JSON_RESERVE_LARGE_SECTION;
-    }
-    if (strcmp(section, "smb") == 0 ||
-        strcmp(section, "nfs") == 0 ||
-        strcmp(section, "sleephq") == 0 ||
-        strcmp(section, "aerivue") == 0 ||
-        strcmp(section, "breathingroom") == 0 ||
-        strcmp(section, "vpn") == 0) {
-        return CONFIG_JSON_RESERVE_SYNC_SECTION;
-    }
-    return CONFIG_JSON_RESERVE_SMALL_SECTION;
-}
 
 bool config_value_text(JsonVariantConst value,
                        const AppConfigFieldDescriptor &field,
@@ -334,9 +295,7 @@ void append_schema_enum(LargeTextBuffer &json,
     json += ']';
 }
 
-void build_config_json(LargeTextBuffer &json,
-                       const AppConfigData &config,
-                       const char *section) {
+void build_config_json(LargeTextBuffer &json, const AppConfigData &config) {
     json = "{";
     bool comma = false;
 
@@ -344,10 +303,7 @@ void build_config_json(LargeTextBuffer &json,
     const AppConfigFieldDescriptor *fields = app_config_fields(count);
     for (size_t i = 0; i < count; ++i) {
         const AppConfigFieldDescriptor &field = fields[i];
-        if (!app_config_field_is_user_visible(field) ||
-            !section_includes(section, field.group)) {
-            continue;
-        }
+        if (!app_config_field_is_user_visible(field)) continue;
 
         String value;
         if (!app_config_field_get_raw_value(config, field, value)) continue;
@@ -464,13 +420,13 @@ bool ConfigHttpController::begin(ConfigService &config, BackgroundWorkCoordinato
     if (schema_json_.overflowed()) return false;
     if (!update_snapshot_.begin(CONFIG_UPDATE_JSON_RESERVE)) return false;
 
-    return publish_snapshots();
+    return publish_config();
 }
 
 void ConfigHttpController::register_routes(HttpRouteRegistry &server) {
     server.on(AsyncURIMatcher::exact("/api/config"), HTTP_GET,
               [this](AsyncWebServerRequest *request) {
-        send_config(request, nullptr);
+        send_config(request);
     });
 
     server.on(AsyncURIMatcher::exact("/api/config/schema"), HTTP_GET,
@@ -490,33 +446,18 @@ void ConfigHttpController::register_routes(HttpRouteRegistry &server) {
         [this](AsyncWebServerRequest *request) { send_update(request); },
         nullptr, http_request_body_handler);
 
-    for (size_t i = 0; i < SectionCount; ++i) {
-        const AppConfigGroup group = static_cast<AppConfigGroup>(i);
-        if (group == AppConfigGroup::Smb || group == AppConfigGroup::Nfs ||
-            group == AppConfigGroup::SleepHq || group == AppConfigGroup::Aerivue ||
-            group == AppConfigGroup::BreathingRoom) {
-            String test = "/api/onboarding/test/";
-            test += app_config_group_id(group);
-            server.on(AsyncURIMatcher::exact(test), HTTP_POST,
-                      [this, group](AsyncWebServerRequest *request) {
-                          send_update(request, group);
-                      }, nullptr, http_request_body_handler);
-        }
-
-        String path = "/api/config/";
-        path += app_config_group_id(group);
-
-        server.on(
-            AsyncURIMatcher::exact(path), HTTP_GET,
-            [this, group](AsyncWebServerRequest *request) {
-                send_config(request, app_config_group_id(group));
-            });
-
-        server.on(
-            AsyncURIMatcher::exact(path), HTTP_POST,
-            [this](AsyncWebServerRequest *request) { send_update(request); },
-            nullptr, http_request_body_handler);
-    }
+    server.on(
+        AsyncURIMatcher::exact("/api/onboarding/test"), HTTP_POST,
+        [this](AsyncWebServerRequest *request) {
+            const auto *target = http_export_target(request);
+            if (!target || !target->backend.rule(ExportOperation::Check, ExportReason::ConnectionTest)) {
+                http_discard_request_body(request);
+                request->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_target\"}");
+                return;
+            }
+            send_update(request, target);
+        },
+        nullptr, http_request_body_handler);
 }
 
 void ConfigHttpController::poll() {
@@ -529,7 +470,7 @@ void ConfigHttpController::poll() {
     }
 
     if (published_revision_ != config_->revision()) {
-        (void)publish_snapshots();
+        (void)publish_config();
     }
 }
 
@@ -558,7 +499,6 @@ void ConfigHttpController::execute(Command &command) {
         return;
     }
 
-    const bool testing = command.test_group != AppConfigGroup::Count;
     JsonObjectConst root = command.fields.as<JsonObjectConst>();
     if (!config_->begin_transaction()) {
         publish_update_result(command.update_revision, false,
@@ -616,7 +556,7 @@ void ConfigHttpController::execute(Command &command) {
         }
     }
 
-    if (testing) {
+    if (command.test_target) {
         auto draft = config_->prepare_transaction();
         if (!draft.valid() || draft.result().accepted_fields != root.size()) {
             const char *error = draft.result().error;
@@ -626,6 +566,7 @@ void ConfigHttpController::execute(Command &command) {
         }
 
         ExportRequest work;
+        work.endpoint = command.test_target->backend.id;
         work.operation = ExportOperation::Check;
         work.reason = ExportReason::ConnectionTest;
 
@@ -637,30 +578,22 @@ void ConfigHttpController::execute(Command &command) {
         }
 
         const auto candidate = make_export_endpoint_config(draft.data());
-        switch (command.test_group) {
-            case AppConfigGroup::Smb:
-                work.endpoint = ExportEndpoint::Smb;
+        switch (work.endpoint) {
+            case ExportEndpoint::Smb:
                 work.test->config.smb = candidate.smb;
                 break;
-            case AppConfigGroup::Nfs:
-                work.endpoint = ExportEndpoint::Nfs;
+            case ExportEndpoint::Nfs:
                 work.test->config.nfs = candidate.nfs;
                 break;
-            case AppConfigGroup::Aerivue:
-                work.endpoint = ExportEndpoint::Aerivue;
+            case ExportEndpoint::Aerivue:
                 work.test->config.aerivue = candidate.aerivue;
                 break;
-            case AppConfigGroup::BreathingRoom:
-                work.endpoint = ExportEndpoint::BreathingRoom;
+            case ExportEndpoint::BreathingRoom:
                 work.test->config.breathingroom = candidate.breathingroom;
                 break;
-            case AppConfigGroup::SleepHq:
-                work.endpoint = ExportEndpoint::SleepHq;
+            case ExportEndpoint::SleepHq:
                 work.test->config.sleephq = candidate.sleephq;
                 break;
-            default:
-                publish_update_result(command.update_revision, false, config_->revision(), "invalid_group");
-                return;
         }
 
         work.test->result.id = command.update_revision;
@@ -709,50 +642,21 @@ void ConfigHttpController::publish_update_result(
     (void)update_snapshot_.replace(next);
 }
 
-bool ConfigHttpController::publish_snapshots() {
+bool ConfigHttpController::publish_config() {
     const uint32_t revision = config_->revision();
-    LargeTextBuffer next_all;
-    LargeTextBuffer next_sections[SectionCount];
-
-    next_all.reserve(config_json_reserve(nullptr));
-    build_config_json(next_all, config_->data(), nullptr);
-    if (next_all.overflowed()) return false;
-
-    for (size_t i = 0; i < SectionCount; ++i) {
-        const AppConfigGroup group = static_cast<AppConfigGroup>(i);
-        const char *section = app_config_group_id(group);
-
-        next_sections[i].reserve(config_json_reserve(section));
-        build_config_json(next_sections[i], config_->data(), section);
-        if (next_sections[i].overflowed()) return false;
-    }
+    LargeTextBuffer next;
+    if (!next.reserve(CONFIG_JSON_RESERVE)) return false;
+    build_config_json(next, config_->data());
+    if (next.overflowed()) return false;
 
     if (xSemaphoreTake(cache_mutex_, 0) != pdTRUE) return false;
-    all_json_.swap(next_all);
-    for (size_t i = 0; i < SectionCount; ++i) {
-        section_json_[i].swap(next_sections[i]);
-    }
+    config_json_.swap(next);
     published_revision_ = revision;
     xSemaphoreGive(cache_mutex_);
     return true;
 }
 
-void ConfigHttpController::send_config(AsyncWebServerRequest *request,
-                                       const char *section) const {
-    const size_t index = section_index(section);
-    if (index > SectionCount) {
-        request->send(404, "application/json",
-                      "{\"ok\":false,\"error\":\"unknown_section\"}");
-        return;
-    }
-
-    const LargeTextBuffer &json =
-        index == SectionCount ? all_json_ : section_json_[index];
-    send_snapshot(request, json);
-}
-
-void ConfigHttpController::send_snapshot(
-    AsyncWebServerRequest *request, const LargeTextBuffer &json) const {
+void ConfigHttpController::send_config(AsyncWebServerRequest *request) const {
     if (xSemaphoreTake(cache_mutex_, pdMS_TO_TICKS(50)) != pdTRUE) {
         request->send(503, "application/json",
                       "{\"ok\":false,\"error\":\"cache_busy\"}");
@@ -760,7 +664,7 @@ void ConfigHttpController::send_snapshot(
     }
 
     AsyncWebServerResponse *response = nullptr;
-    const bool prepared = http_prepare_json_response(json, response);
+    const bool prepared = http_prepare_json_response(config_json_, response);
     xSemaphoreGive(cache_mutex_);
     if (!prepared) {
         request->send(503, "application/json",
@@ -781,7 +685,8 @@ void ConfigHttpController::send_schema(
     request->send(response);
 }
 
-void ConfigHttpController::send_update(AsyncWebServerRequest *request, AppConfigGroup test_group) {
+void ConfigHttpController::send_update(AsyncWebServerRequest *request,
+                                       const HttpExportTarget *test_target) {
     Command command;
     std::string body;
     if (!http_parse_json_body(request, command.fields, body) || !command.fields.is<JsonObject>()) {
@@ -790,17 +695,17 @@ void ConfigHttpController::send_update(AsyncWebServerRequest *request, AppConfig
         return;
     }
 
-    if (test_group != AppConfigGroup::Count) {
+    if (test_target) {
         for (JsonPairConst pair : command.fields.as<JsonObjectConst>()) {
             const auto *field = app_config_find_field(pair.key().c_str());
-            if (!field || field->group != test_group) {
+            if (!field || field->group != test_target->group) {
                 request->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_field\"}");
                 return;
             }
         }
     }
 
-    command.test_group = test_group;
+    command.test_target = test_target;
     const uint32_t update_revision = next_update_revision();
     command.update_revision = update_revision;
     const bool queued = enqueue(std::move(command));

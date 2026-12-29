@@ -23,10 +23,8 @@ public:
     bool build_status_snapshot(LargeTextBuffer &json);
 
 private:
-    void send_request(AsyncWebServerRequest *request, ExportEndpoint endpoint,
-                      ExportOperation operation) const;
-    void send_status(AsyncWebServerRequest *request, ExportEndpoint endpoint,
-                     bool account) const;
+    void send_request(AsyncWebServerRequest *request, ExportOperation operation) const;
+    void send_status(AsyncWebServerRequest *request) const;
     bool append_oximetry_sources(LargeTextBuffer &json) const;
 
     // Main loop only. Keep the combined SSE snapshot off its stack.

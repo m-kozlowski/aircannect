@@ -36,11 +36,9 @@
         .filter((item) => item.length);
     }
 
-    // Without the VPN section the profiles still render, just without
-    // the home toggle.
     async function loadHomeSsids() {
       try {
-        const response = await AirCANnect.http.requestOk("/api/config/vpn");
+        const response = await AirCANnect.http.requestOk("/api/config");
         const data = await response.json();
         return parseHomeSsids(data.wg_home);
       } catch (_error) {

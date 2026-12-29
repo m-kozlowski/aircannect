@@ -4,7 +4,7 @@
 
 #include <algorithm>
 
-#include "export_backends.h"
+#include "http_export_target.h"
 #include "background_work_coordinator.h"
 #include "report_task.h"
 #include "ble_sensor_source.h"
@@ -147,32 +147,25 @@ bool ExportHttpController::begin(BackgroundWorkCoordinator &coordinator, ReportT
 }
 
 void ExportHttpController::register_routes(HttpRouteRegistry &server) {
-    const auto register_sync = [&](const String &base, const ExportBackendDefinition &backend) {
-        const auto endpoint = backend.id;
-        const auto action = [&](const char *path, ExportOperation operation) {
-            if (!backend.rule(operation, ExportReason::Manual)) return;
-            server.on(AsyncURIMatcher::exact(base + path), HTTP_POST,
-                      [this, endpoint, operation](AsyncWebServerRequest *request) {
-                send_request(request, endpoint, operation);
-            });
-        };
+    server.on(AsyncURIMatcher::exact("/api/export/start"), HTTP_POST,
+              [this](AsyncWebServerRequest *request) {
+        send_request(request, ExportOperation::Sync);
+    });
 
-        action("/start", ExportOperation::Sync);
-        action("/check", ExportOperation::Check);
-        action("/verify", ExportOperation::Reconcile);
+    server.on(AsyncURIMatcher::exact("/api/export/check"), HTTP_POST,
+              [this](AsyncWebServerRequest *request) {
+        send_request(request, ExportOperation::Check);
+    });
 
-        const bool account = endpoint != ExportEndpoint::Smb && endpoint != ExportEndpoint::Nfs;
-        server.on(AsyncURIMatcher::exact(base + "/status"), HTTP_GET,
-                  [this, endpoint, account](AsyncWebServerRequest *request) {
-            send_status(request, endpoint, account);
-        });
-    };
+    server.on(AsyncURIMatcher::exact("/api/export/verify"), HTTP_POST,
+              [this](AsyncWebServerRequest *request) {
+        send_request(request, ExportOperation::Reconcile);
+    });
 
-    register_sync("/api/storage/sync", SMB_EXPORT_DEFINITION);
-    register_sync("/api/nfs/sync", NFS_EXPORT_DEFINITION);
-    register_sync("/api/sleephq/sync", SLEEPHQ_EXPORT_DEFINITION);
-    register_sync("/api/aerivue/sync", AERIVUE_EXPORT_DEFINITION);
-    register_sync("/api/breathingroom/sync", BREATHINGROOM_EXPORT_DEFINITION);
+    server.on(AsyncURIMatcher::exact("/api/export/status"), HTTP_GET,
+              [this](AsyncWebServerRequest *request) {
+        send_status(request);
+    });
 }
 
 bool ExportHttpController::build_status_snapshot(LargeTextBuffer &json) {
@@ -205,8 +198,14 @@ bool ExportHttpController::build_status_snapshot(LargeTextBuffer &json) {
 }
 
 void ExportHttpController::send_request(AsyncWebServerRequest *request,
-                                        ExportEndpoint endpoint,
                                         ExportOperation operation) const {
+    const auto *target = http_export_target(request);
+    if (!target || !target->backend.rule(operation, ExportReason::Manual)) {
+        request->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_target\"}");
+        return;
+    }
+
+    const auto endpoint = target->backend.id;
     if (!coordinator_) {
         request->send(503, "application/json",
                       "{\"ok\":false,\"error\":\"sync_unavailable\"}");
@@ -227,14 +226,21 @@ void ExportHttpController::send_request(AsyncWebServerRequest *request,
                   "{\"ok\":true,\"queued\":true}");
 }
 
-void ExportHttpController::send_status(AsyncWebServerRequest *request, ExportEndpoint endpoint,
-                                       bool account) const {
+void ExportHttpController::send_status(AsyncWebServerRequest *request) const {
+    const auto *target = http_export_target(request);
+    if (!target) {
+        request->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_target\"}");
+        return;
+    }
+
     if (!coordinator_) {
         request->send(503, "application/json",
                       "{\"ok\":false,\"error\":\"sync_unavailable\"}");
         return;
     }
 
+    const auto endpoint = target->backend.id;
+    const bool account = endpoint != ExportEndpoint::Smb && endpoint != ExportEndpoint::Nfs;
     LargeTextBuffer json;
     json.reserve(1536);
     json = "{";

@@ -53,17 +53,9 @@
       return await configSchemaPromise;
     }
 
-    async function fetchConfigSection(sectionId) {
-      const response = await AirCANnect.http.requestOk("/api/config/" + encodeURIComponent(sectionId));
-      return await response.json();
-    }
-
     async function fetchConfigData() {
-      await ensureConfigSchema();
-      const parts = await Promise.all(configSections.map(async (section) => {
-        return await fetchConfigSection(section.id);
-      }));
-      return Object.assign({}, ...parts);
+      const response = await AirCANnect.http.requestOk("/api/config");
+      return await response.json();
     }
 
     function normalizedKeybindingOverrides(value) {
@@ -356,7 +348,7 @@
         if (selected && !Array.from(control.options).some(o => o.value === selected))
           control.add(new Option(selected, selected));
         control.value = selected;
-        AirCANnect.http.requestOk("/api/" + section.id + "/sync/status?sources=1")
+        AirCANnect.http.requestOk("/api/export/status?target=" + encodeURIComponent(section.id) + "&sources=1")
           .then(r => r.json()).then(status => {
             for (const {id, name} of status.oximetry_sources || []) {
               const existing = Array.from(control.options).find(o => o.value === id);
@@ -698,22 +690,6 @@
       } catch (error) {
         AirCANnect.ui.message("configMsg", AirCANnect.i18n.error(error), false);
       }
-    }
-
-    async function fetchConfigSections(sectionIds) {
-      await ensureConfigSchema();
-      const parts = await Promise.all(sectionIds.map((sectionId) =>
-        fetchConfigSection(sectionId)));
-      return Object.assign({}, ...parts);
-    }
-
-    function configSectionsForChanges(changes) {
-      const ids = [];
-      Object.keys(changes).forEach((key) => {
-        const section = configSectionByKey[key] || "device";
-        if (!ids.includes(section)) ids.push(section);
-      });
-      return ids;
     }
 
     function waitForConfigUpdate(revision, afterSerial) {
@@ -1080,15 +1056,13 @@
       }
 
       try {
-        const sectionIds = configSectionsForChanges(changes);
         const update = await postConfigChanges(changes);
         await waitForConfigUpdate(update.revision, update.afterSerial);
 
         if (reload) {
           await reload();
         } else {
-          const latest = await fetchConfigSections(sectionIds);
-          configData = Object.assign({}, configData || {}, latest);
+          configData = await fetchConfigData();
         }
         AirCANnect.ui.message(messageId, AirCANnect.i18n.message("config.saved"), true);
         return true;
@@ -1146,8 +1120,7 @@
         const section = configSectionById[panel.section];
         if (!section) return;
 
-        const data = await fetchConfigSection(panel.section);
-        configData = Object.assign({}, configData || {}, data);
+        configData = await fetchConfigData();
         section.fields.forEach((field) =>
           renderConfigField(root, section, field, configData));
       }
@@ -1442,7 +1415,8 @@
         button.disabled = true;
         AirCANnect.ui.message(msg, AirCANnect.i18n.message("onboarding.testing"), null, true);
         try {
-          const update = await postConfigChanges(draft, "/api/onboarding/test/" + section);
+          const update = await postConfigChanges(draft,
+            "/api/onboarding/test?target=" + encodeURIComponent(section));
           await waitForConfigUpdate(update.revision, update.afterSerial);
           const result = await AirCANnect.snapshots.wait(
             "exports", data => data.test?.id === update.revision, serial, 35000,

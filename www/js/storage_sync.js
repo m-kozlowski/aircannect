@@ -22,7 +22,7 @@
     let storageUploadBusy = false;
     let storageUploadOperation = null;
 
-    function exportCard(id, name, prefix, base) {
+    function exportCard(id, name, prefix) {
       const account = id !== "smb" && id !== "nfs";
       const status = id === "smb" ? "edfSync" : prefix;
       const template = document.getElementById("edfExportCard");
@@ -43,17 +43,17 @@
       i18n.text(card.querySelector(".label"), i18n.message("ui.export.sync", {name}));
       template.before(card);
 
-      return {id, name, base, account, status, start, check, msg: prefix + "Msg",
+      return {id, name, account, status, start, check, msg: prefix + "Msg",
         body, resultRow, endpointRow,
         busy: false, configured: false, checking: false, settledMs: null};
     }
 
     const destinations = {
-      smb: exportCard("smb", "SMB", "edfSmb", "/api/storage/sync/"),
-      nfs: exportCard("nfs", "NFS", "edfNfs", "/api/nfs/sync/"),
-      sleephq: exportCard("sleephq", "SleepHQ", "edfSleepHq", "/api/sleephq/sync/"),
-      aerivue: exportCard("aerivue", "Aerivue", "edfAerivue", "/api/aerivue/sync/"),
-      breathingroom: exportCard("breathingroom", "Breathing Room", "edfBreathingRoom", "/api/breathingroom/sync/"),
+      smb: exportCard("smb", "SMB", "edfSmb"),
+      nfs: exportCard("nfs", "NFS", "edfNfs"),
+      sleephq: exportCard("sleephq", "SleepHQ", "edfSleepHq"),
+      aerivue: exportCard("aerivue", "Aerivue", "edfAerivue"),
+      breathingroom: exportCard("breathingroom", "Breathing Room", "edfBreathingRoom"),
     };
 
     const storageErrorText = AirCANnect.http.responseError;
@@ -671,7 +671,9 @@
       AirCANnect.ui.message(msg, i18n.message(message, {name}), true, false);
 
       try {
-        const response = await AirCANnect.http.request(target.base + action, {method: "POST", cache: "no-store"});
+        const response = await AirCANnect.http.request(
+          "/api/export/" + action + "?target=" + encodeURIComponent(target.id),
+          {method: "POST", cache: "no-store"});
         const text = await response.text();
         if (!response.ok) throw new Error(storageErrorText(text, response.status));
       } catch (error) {
@@ -926,7 +928,8 @@
     async function loadSyncStatus(target) {
       const {serial} = AirCANnect.snapshots.read("exports");
       try {
-        const response = await AirCANnect.http.request(target.base + "status", {cache: "no-store"});
+        const response = await AirCANnect.http.request(
+          "/api/export/status?target=" + encodeURIComponent(target.id), {cache: "no-store"});
         if (!response.ok) throw new Error(storageErrorText(await response.text(), response.status));
         const data = await response.json();
         if (serial !== AirCANnect.snapshots.read("exports").serial) return;
