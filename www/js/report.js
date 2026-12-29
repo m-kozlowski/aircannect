@@ -737,7 +737,7 @@
       i18n.text(container, "");
       // Event source not covered for this night: counts are unknown, not zero.
       const unavailable = !result || result.events_available === false ||
-        !!(result.missing_event_mask & 1);
+        !!(result.missing_event_mask & REPORT_EVENT_SCORED);
       reportEventCountFields.forEach((item) => {
         const count = result ? Number(result[item.field] || 0) : 0;
         const chip = document.createElement("span");
@@ -3158,7 +3158,7 @@
 
     function reportAhiPie(result) {
       const svg = svgNode("svg", {viewBox: "0 0 32 32", class: "report-ahi-pie", role: "img"});
-      const available = result && result.events_available && !(result.missing_event_mask & 1);
+      const available = result && result.events_available && !(result.missing_event_mask & REPORT_EVENT_SCORED);
       const parts = reportEventCountFields.slice(0, 4).map((item) => ({...item,
         value: available ? Number(result[item.field] || 0) : 0,
         color: reportEventDefs.find((def) => def.key === item.key).color}));
@@ -4147,7 +4147,8 @@
 
       const result = {
         valid: true,
-        state: missingRequired || missingEventMask || rebuildPlots ? "partial" : "ready",
+        // Native EDF sets can omit CSL. Keep CSR coverage separate from scored events.
+        state: missingRequired || (missingEventMask & REPORT_EVENT_SCORED) || rebuildPlots ? "partial" : "ready",
         error: "",
         source_revision: revisionValue.toString(16).padStart(16, "0"),
         generation,
@@ -6156,6 +6157,7 @@
     const SIGNAL_STORE_SESSION_BYTES = 16;
     const SIGNAL_STORE_TRACK_BYTES = 88;
     const SIGNAL_STORE_EVENT_HEADER_BYTES = 96;
+    const REPORT_EVENT_SCORED = 1;
     const SIGNAL_STORE_BITMAP_BYTES = 16;
     const SIGNAL_STORE_MAX_BLOCKS = 128;
     const SIGNAL_STORE_BLOCK_CACHE_MAX_BYTES = 8 * 1024 * 1024;
