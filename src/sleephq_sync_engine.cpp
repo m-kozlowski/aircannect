@@ -35,7 +35,6 @@ static constexpr uint32_t SLEEPHQ_UPLOAD_MIN_TIMEOUT_MS = 60UL * 1000UL;
 static constexpr uint32_t SLEEPHQ_UPLOAD_MAX_TIMEOUT_MS =
     10UL * 60UL * 1000UL;
 static constexpr uint32_t SLEEPHQ_UPLOAD_MIN_BYTES_PER_SECOND = 8UL * 1024UL;
-static constexpr uint32_t SLEEPHQ_HEAP_RETRY_MS = 10 * 1000;
 static constexpr const char *SLEEPHQ_INFLIGHT_FILE = "inflight.state";
 static constexpr size_t SLEEPHQ_INFLIGHT_MAX_BYTES = 512 * 1024;
 static constexpr size_t SLEEPHQ_INFLIGHT_READ_STEP_BYTES = 512;
@@ -1162,7 +1161,7 @@ void SleepHqSyncEngine::fail_locked(const char *error) {
     const bool retryable =
         status_.configured && sleep_hq_error_retryable(status_.last_error);
     if (retryable && waiting_for_heap) {
-        retry_due_ms_ = nonzero_millis(status_.updated_ms + SLEEPHQ_HEAP_RETRY_MS);
+        retry_due_ms_ = nonzero_millis(status_.updated_ms + EXPORT_TLS_HEAP_RETRY_MS);
     } else if (retryable) {
         const bool preserve_attempt =
             sleep_hq_error_preserves_retry_attempt(status_.last_error);
@@ -1204,7 +1203,7 @@ void SleepHqSyncEngine::queue_retry_locked(uint32_t now_ms) {
 
     if (strcmp(status_.last_error, "tls_heap_guard") == 0 &&
         !TlsMemory::admission().available) {
-        retry_due_ms_ = nonzero_millis(now_ms + SLEEPHQ_HEAP_RETRY_MS);
+        retry_due_ms_ = nonzero_millis(now_ms + EXPORT_TLS_HEAP_RETRY_MS);
         return;
     }
 

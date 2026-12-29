@@ -11,6 +11,7 @@
 #include "runtime_clock.h"
 #include "storage_export_state_batch.h"
 #include "string_util.h"
+#include "tls_memory.h"
 #include "version.h"
 
 namespace aircannect {
@@ -340,24 +341,30 @@ void CloudSyncEngine::note_saved_refusal(const StorageExportInventory::RejectedF
 
 ExportStep CloudSyncEngine::fail(const char *error, uint32_t delay) {
     copy_cstr(status_.last_error, sizeof(status_.last_error), error);
-    status_.last_failure_epoch = storage_export_current_epoch_seconds_or_zero();
     status_.updated_ms = millis();
     status_.checking = false;
+
+    const bool waiting_for_heap = !strcmp(error, "tls_heap_guard");
+    if (!waiting_for_heap) status_.last_failure_epoch = storage_export_current_epoch_seconds_or_zero();
+
     const bool denied = !strcmp(error, "http_401") || !strcmp(error, "http_403");
     if (work_ == Work::Check || denied) status_.completed_check_generation = 0;
 
     if (!denied) {
-        if (!delay) delay = export_retry_backoff_ms(retry_attempt_);
-        if (retry_attempt_ < UINT8_MAX) ++retry_attempt_;
-        status_.retry_due_ms = nonzero_millis(millis() + delay);
+        if (!delay) {
+            delay = waiting_for_heap ? EXPORT_TLS_HEAP_RETRY_MS : export_retry_backoff_ms(retry_attempt_);
+        }
+        if (!waiting_for_heap && retry_attempt_ < UINT8_MAX) ++retry_attempt_;
+        status_.retry_due_ms = nonzero_millis(status_.updated_ms + delay);
     } else {
         sync_.reset();
         resume_after_check_ = false;
     }
 
     Log::logf(CAT_EXPORT, LOG_WARN,
-              "[%s] %s failed error=%s retry_ms=%lu\n", tag_,
-              work_ == Work::Check ? "check" : "import", status_.last_error,
+              "[%s] %s %s error=%s retry_ms=%lu\n", tag_,
+              work_ == Work::Check ? "check" : "import",
+              waiting_for_heap ? "deferred" : "failed", status_.last_error,
               static_cast<unsigned long>(delay));
 
     reset_run();
@@ -400,7 +407,13 @@ ExportStep CloudSyncEngine::step(bool yield_turn) try {
         }
     }
 
-    if (millis_deadline_reached(millis(), status_.retry_due_ms)) {
+    const auto now_ms = millis();
+    if (millis_deadline_reached(now_ms, status_.retry_due_ms)) {
+        if (!strcmp(status_.last_error, "tls_heap_guard") && !TlsMemory::admission().available) {
+            status_.retry_due_ms = nonzero_millis(now_ms + EXPORT_TLS_HEAP_RETRY_MS);
+            return ExportStep::Idle;
+        }
+
         status_.retry_due_ms = 0;
         status_.pending = true;
         status_.state = ExportState::Pending;
