@@ -294,8 +294,18 @@ void BackgroundWorkCoordinator::poll_post_therapy(
     if (therapy_active && !post_therapy_.last_therapy_active) {
         post_therapy_.cancel_pending = true;
     }
-    if (post_therapy_.cancel_pending && task_->cancel_post_therapy()) {
-        post_therapy_.cancel_pending = false;
+
+    if (post_therapy_.cancel_pending) {
+        std::optional<ExportRequest> withdrawn;
+        post_therapy_.cancel_pending = !task_->cancel_post_therapy(withdrawn);
+
+        // The next file backfill includes recordings. Cloud imports have
+        // their own schedule, separate from CPAP backfill.
+        if (withdrawn && withdrawn->reason == ExportReason::Oximetry &&
+            status.endpoint(withdrawn->endpoint).oximetry_scope() == ExportScope::OptionalDay) {
+            auto *days = schedule(withdrawn->endpoint).reserve_publications(ExportScope::OptionalDay);
+            if (days) days->add_day(withdrawn->day);
+        }
     }
 
     if (therapy_active) {
@@ -459,6 +469,17 @@ void BackgroundWorkCoordinator::oximetry_published(
     oximetry_changed_.store(true);
 }
 
+OximetryPublicationDays *BackgroundWorkCoordinator::EndpointSchedule::reserve_publications(ExportScope scope) {
+    if (!publications) publications.reset(LargeObject::create<Days>());
+
+    if (!publications) {
+        // A full pass covers the lost scope for this destination only.
+        if (scope == ExportScope::SourceDay) backfill_queued_generation = 0;
+        else oximetry_generation = 0;
+    }
+    return publications.get();
+}
+
 void BackgroundWorkCoordinator::distribute_publications(const ExportTaskControlSnapshot &status) {
     if (!oximetry_changed_.exchange(false)) return;
 
@@ -482,21 +503,14 @@ void BackgroundWorkCoordinator::distribute_publications(const ExportTaskControlS
         if (!files && !change.csv_published && !current.prefer_oximetry_bin) continue;
 
         idle_backfill_due_ms_ = 0;
-        auto &state = schedule(id);
-        auto &pending = state.publications;
-        if (!pending) pending.reset(LargeObject::create<OximetryPublicationDays>());
-        if (!pending) {
-            // A full pass covers the lost scope for this destination only.
-            if (files) state.backfill_queued_generation = 0;
-            else state.oximetry_generation = 0;
-            continue;
-        }
+        auto *pending = schedule(id).reserve_publications(scope);
+        if (!pending) continue;
 
         if (files) {
             pending->merge(days);
         } else {
             // A clock arriving with a file can redate older recordings.
-            pending->add(change.source, change.clock_file[0] ? "" : change.directory_day);
+            pending->add_day(change.source[0] && !change.clock_file[0] ? change.directory_day : "");
         }
     }
 }

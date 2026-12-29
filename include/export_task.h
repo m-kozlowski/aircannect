@@ -5,6 +5,7 @@
 #include <freertos/task.h>
 #include <atomic>
 #include <array>
+#include <optional>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -105,7 +106,7 @@ public:
     // endpoint commands
     bool request(const ExportRequest &request);
     void cancel_maintenance(ExportEndpoint endpoint);
-    bool cancel_post_therapy();
+    bool cancel_post_therapy(std::optional<ExportRequest> &withdrawn);
 
     // Scheduled checks yield to exports; manual checks precede queued work.
     // Release on admission/start failure, otherwise after checker-task cleanup.

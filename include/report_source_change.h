@@ -80,9 +80,33 @@ struct OximetryPublicationDays {
     bool pending() const { return full || count != 0; }
 
     void add(const char *source, const char *day) {
+        insert(source, source[0] ? day : "");
+    }
+
+    // Supplemental imports select the day across all configured sources.
+    void add_day(const char *day) { insert("", day); }
+
+    void merge(const OximetryPublicationDays &other) {
+        if (other.full) {
+            count = 0;
+            full = true;
+            return;
+        }
+
+        for (size_t i = 0; i < other.count; ++i)
+            insert(other.entries[i].source, other.entries[i].day);
+    }
+
+    void pop_front() {
+        for (size_t i = 1; i < count; ++i) entries[i - 1] = entries[i];
+        --count;
+    }
+
+private:
+    void insert(const char *source, const char *day) {
         if (full) return;
 
-        if (source[0] && day[0]) {
+        if (day[0]) {
             for (size_t i = 0; i < count; ++i) {
                 if (!strcmp(entries[i].source, source) && !strcmp(entries[i].day, day)) return;
             }
@@ -97,22 +121,6 @@ struct OximetryPublicationDays {
 
         count = 0;
         full = true;
-    }
-
-    void merge(const OximetryPublicationDays &other) {
-        if (other.full) {
-            count = 0;
-            full = true;
-            return;
-        }
-
-        for (size_t i = 0; i < other.count; ++i)
-            add(other.entries[i].source, other.entries[i].day);
-    }
-
-    void pop_front() {
-        for (size_t i = 1; i < count; ++i) entries[i - 1] = entries[i];
-        --count;
     }
 };
 

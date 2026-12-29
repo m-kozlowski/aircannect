@@ -5,6 +5,7 @@
 #include <new>
 #include <stdio.h>
 #include <string.h>
+#include <utility>
 
 #include <esp_heap_caps.h>
 
@@ -275,12 +276,14 @@ void ExportTask::cancel_maintenance(ExportEndpoint endpoint) {
     wake();
 }
 
-bool ExportTask::cancel_post_therapy() {
+bool ExportTask::cancel_post_therapy(std::optional<ExportRequest> &withdrawn) {
     if (!runtime_ || !lock_inputs(0)) return false;
 
-    // The next stop queues a fresh session and rearms its idle work.
-    const auto &request = runtime_->inputs.command.request;
+    // Only the coordinator can reschedule work the engine hasn't seen.
+    withdrawn.reset();
+    auto &request = runtime_->inputs.command.request;
     if (request.reason == ExportReason::PostTherapy || request.shares_turn()) {
+        withdrawn = std::move(request);
         runtime_->inputs.command = Command();
     }
     unlock_inputs();
@@ -383,10 +386,16 @@ bool ExportTask::apply_command(const Command &command) {
         finish_command(command, true);
         return true;
     }
-    if (!backend->request(command.request)) return false;
 
-    finish_command(command, false);
-    return true;
+    // Cancellation can withdraw the command after take_inputs(). Hand it
+    // off under the same lock. Engines defer network and storage I/O to step().
+    if (!lock_inputs(0)) return false;
+    auto &queued = runtime_->inputs.command;
+    const bool current = queued.sequence == command.sequence;
+    const bool accepted = current && backend->request(command.request);
+    if (accepted) queued = Command();
+    unlock_inputs();
+    return !current || accepted;
 }
 
 ExportStep ExportTask::step_connection_test(const Command &command, bool admitted) {

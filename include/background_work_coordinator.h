@@ -55,6 +55,8 @@ private:
     struct EndpointSchedule {
         using Days = OximetryPublicationDays;
 
+        Days *reserve_publications(ExportScope scope);
+
         uint32_t config_generation = 0;
         uint32_t check_requested_generation = 0;
         uint32_t backfill_queued_generation = 0;
