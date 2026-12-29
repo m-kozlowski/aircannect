@@ -27,6 +27,7 @@
 #include "json_util.h"
 #include "large_allocator.h"
 #include "night_catalog.h"
+#include "report_delta8.h"
 #include "report_signal_tile.h"
 #include "report_signal_store.h"
 #include "report_preferences_service.h"
@@ -58,6 +59,7 @@ constexpr const char *REPORT_SCALE_HEADER = "X-Report-Value-Scale";
 constexpr const char *REPORT_OFFSET_HEADER = "X-Report-Value-Offset";
 constexpr const char *REPORT_PHASE_HEADER = "X-Report-Grid-Phase-Ms";
 constexpr const char *REPORT_ENVELOPE_HEADER = "X-Report-Envelope";
+constexpr const char *SIGNAL_DELTA_ENCODING = "delta8-rle";
 
 enum class PendingKind : uint8_t {
     Summary,
@@ -652,8 +654,10 @@ struct HttpStreamRef {
     std::shared_ptr<const ReportSignalStoreCatalog> generation_owner;
     StorageStreamPort *port = nullptr;
     std::shared_ptr<StorageByteStream> stream;
-    size_t size = 0;
+    size_t remaining = 0;
     size_t source_offset = 0;
+    size_t staged = 0;
+    uint16_t delta_block_bytes = 0;
     bool finished = false;
 
     ~HttpStreamRef() { finish(false); }
@@ -662,6 +666,46 @@ struct HttpStreamRef {
         if (finished || !port || !stream) return;
         port->finish(*stream, complete);
         finished = true;
+    }
+
+    PreparedByteRead read(uint8_t *buffer, size_t capacity) {
+        if (finished) return {PreparedByteReadState::End};
+
+        // Stage whole quarters at the back. Each two input bytes produce at
+        // most three, so the output cannot catch up with unread input.
+        size_t wanted = std::min(capacity, remaining);
+        auto *input = buffer;
+        if (delta_block_bytes) {
+            const size_t blocks = capacity / 2 / delta_block_bytes;
+            if (!blocks) return {PreparedByteReadState::Failed};
+            wanted = std::min(remaining, blocks * delta_block_bytes);
+            input = buffer + capacity - wanted;
+        }
+
+        // Storage offsets count input, not the chunked bytes sent to TCP.
+        do {
+            const auto part = port->read(*stream, input + staged, wanted - staged,
+                                         source_offset + staged);
+            if (part.state == StorageStreamReadState::Retry) {
+                return {PreparedByteReadState::Retry, 0, part.wait};
+            }
+            if (part.state != StorageStreamReadState::Data || !part.bytes) {
+                return {PreparedByteReadState::Failed};
+            }
+            staged += part.bytes;
+        } while (delta_block_bytes && staged < wanted);
+
+        const size_t bytes = std::exchange(staged, 0);
+        source_offset += bytes;
+        remaining -= bytes;
+        if (!remaining) finish(true);
+        if (!delta_block_bytes) return {PreparedByteReadState::Data, bytes};
+
+        size_t used = 0;
+        for (size_t i = 0; i < bytes; i += delta_block_bytes) {
+            used += ReportDelta8::encode_block(buffer + used, input + i, delta_block_bytes);
+        }
+        return {PreparedByteReadState::Data, used};
     }
 };
 
@@ -719,6 +763,7 @@ struct ReportHttpController::PendingResponses {
         bool deflate_active = false;
         bool sidecar_attached = false;
         size_t header_used = 0;
+        uint16_t delta_block_bytes = 0;
         uint16_t track_index = 0;
         uint32_t interval_ms = 0;
         float value_scale = 0;
@@ -1135,34 +1180,16 @@ void ReportHttpController::poll() {
         ref->stream = use_deflate
             ? std::move(ready.sidecar_stream)
             : std::move(ready.stream);
-        ref->size = static_cast<size_t>(ready.response_size);
+        ref->remaining = static_cast<size_t>(ready.response_size);
         ref->source_offset = use_deflate ? ReportSignalTile::HeaderBytes : 0;
+        if (!use_deflate) ref->delta_block_bytes = ready.delta_block_bytes;
 
         AsyncWebServerResponse *response = new (std::nothrow)
             AsyncPreparedResponse(
                 "application/octet-stream",
-                static_cast<size_t>(ready.response_size),
-                [ref](uint8_t *buffer,
-                      size_t max_length,
-                      size_t offset) -> PreparedByteRead {
-                    if (!buffer || !ref || !ref->port || !ref->stream) {
-                        return {};
-                    }
-
-                    const StorageStreamRead read = ref->port->read(
-                        *ref->stream,
-                        buffer,
-                        max_length,
-                        ref->source_offset + offset);
-                    if (read.state == StorageStreamReadState::Retry) {
-                        return {PreparedByteReadState::Retry, 0, read.wait};
-                    }
-                    if (read.state != StorageStreamReadState::Data) return {};
-                    if (offset <= ref->size &&
-                        read.bytes >= ref->size - offset) {
-                        ref->finish(true);
-                    }
-                    return {PreparedByteReadState::Data, read.bytes};
+                ref->delta_block_bytes ? std::nullopt : std::optional{ref->remaining},
+                [ref](uint8_t *buffer, size_t capacity, size_t) {
+                    return ref->read(buffer, capacity);
                 });
         if (!response) {
             ref->finish(false);
@@ -1174,6 +1201,7 @@ void ReportHttpController::poll() {
 
         ready.add_headers(response);
         if (use_deflate) response->addHeader("Content-Encoding", "deflate");
+        if (ref->delta_block_bytes) response->addHeader("X-Report-Encoding", SIGNAL_DELTA_ENCODING);
         ready.response->publish(
             std::unique_ptr<AsyncWebServerResponse>(response));
         return;
@@ -1774,6 +1802,13 @@ void ReportHttpController::send_plot(AsyncWebServerRequest *request) {
         command.verification = StorageStreamVerification::None;
         command.source_offset = query.range.offset;
         command.source_length = query.range.length;
+
+        if (level == ReportSignalStoreLevel::Raw &&
+            ReportSignalTile::whole_track(query.range.interval_ms, false) &&
+            request->version() && request->hasArg("encoding") &&
+            request->arg("encoding") == SIGNAL_DELTA_ENCODING) {
+            pending.delta_block_bytes = query.range.block_bytes;
+        }
 
         ReportSignalTile tile;
         char sidecar_path[AC_STORAGE_PATH_MAX] = {};

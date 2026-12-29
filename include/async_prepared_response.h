@@ -14,6 +14,8 @@ namespace aircannect {
 // storage readiness, TCP ACK or poll can then resume it.
 class AsyncPreparedResponse final : public AsyncWebServerResponse {
 public:
+    // After the first chunk, Retry preserves the buffer, its capacity
+    // and any partial input until the filler returns Data.
     using StreamFiller = std::function<PreparedByteRead(uint8_t *, size_t, size_t)>;
     AsyncPreparedResponse(int status_code,
                           const char *content_type,

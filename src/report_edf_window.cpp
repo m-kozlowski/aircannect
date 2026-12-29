@@ -6,6 +6,7 @@
 #include "edf_bytes.h"
 #include "large_allocator.h"
 #include "little_endian.h"
+#include "report_delta8.h"
 
 namespace aircannect {
 namespace {
@@ -296,13 +297,9 @@ bool ReportEdfWindowService::emit_delta8(const EdfReportSeriesSpan &span, int16_
         for (; i < span.sample_count && used + 3 <= sizeof(bytes); ++i) {
             const auto word = edf_read_i16_le_sample(span.data, i);
             const uint16_t value = replace_missing && word == -1 ? marker : word;
-            const uint16_t delta = value - previous;
-
-            // Signed differences wrap modulo 65536. Reserve -128 for a literal.
-            if (i && static_cast<uint16_t>(delta + 127) <= 254) {
-                bytes[used++] = static_cast<uint8_t>(delta);
+            if (i) {
+                used += ReportDelta8::put_delta(bytes + used, value, previous, false);
             } else {
-                if (i) bytes[used++] = 0x80;
                 LittleEndian::put_le16(bytes + used, value);
                 used += 2;
             }

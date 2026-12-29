@@ -502,8 +502,10 @@ bool ReportSignalStoreFileCodec::plane_range(
         return false;
     }
 
+    static_assert(MaxBlockBytes <= UINT16_MAX);
     range.offset = block_offset;
     range.interval_ms = file_layout.interval_ms;
+    range.block_bytes = static_cast<uint16_t>(file_layout.block_bytes);
     range.cell_count = static_cast<uint32_t>(present_in_range) *
         file_layout.cell_count;
     range.envelope = level != ReportSignalStoreLevel::Raw;

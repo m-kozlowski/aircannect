@@ -178,6 +178,7 @@ struct ReportSignalStorePlaneRange {
     uint32_t interval_ms = 0;
     uint32_t cell_count = 0;
     bool envelope = false;
+    uint16_t block_bytes = 0;
 };
 
 struct ReportSignalStoreFileView {

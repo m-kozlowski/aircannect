@@ -4406,7 +4406,7 @@
 
     function signalStoreLevel(track, spanMs, from, to) {
       if (track.interval >= 1000) {
-        return {name: "raw", interval: track.interval};
+        return {name: "raw", interval: track.interval, encoding: "delta8-rle"};
       }
 
       const width = signalStoreChartWidth();
@@ -4647,12 +4647,40 @@
       return points;
     }
 
+    // Both formats restart with an absolute word. Only slow RAW blocks
+    // reserve -127 for repeats; in EDF windows it is an ordinary delta.
+    function decodeDelta8(view, pos, samples, rle) {
+      if (pos + 2 > view.byteLength) return -1;
+      samples[0] = view.getInt16(pos, true);
+      pos += 2;
+      for (let i = 1; i < samples.length;) {
+        if (pos >= view.byteLength) return -1;
+        const delta = view.getInt8(pos++);
+        if (delta === -128) {
+          if (pos + 2 > view.byteLength) return -1;
+          samples[i++] = view.getInt16(pos, true);
+          pos += 2;
+        } else if (rle && delta === -127) {
+          if (pos >= view.byteLength) return -1;
+          const end = i + view.getUint8(pos++) + 3;
+          if (end > samples.length) return -1;
+          samples.fill(samples[i - 1], i, end);
+          i = end;
+        } else {
+          samples[i] = samples[i - 1] + delta;
+          ++i;
+        }
+      }
+      return pos;
+    }
+
     async function fetchSignalStoreBlocks(track, level, from, to, context) {
       const blockCount = (to - from) / SIGNAL_STORE_BLOCK_MS;
       const url = "/api/report/plot?night=" +
         encodeURIComponent(context.nightId) + "&part=signal&track=" +
         track.metadataIndex + "&from=" + from + "&to=" + to +
         "&level=" + encodeURIComponent(level.name) +
+        (level.encoding ? "&encoding=" + level.encoding : "") +
         "&v=" + context.generation + "." + encodeURIComponent(context.revision);
       const needed = (tracks, lo, hi) => {
         if (!tracks.includes(track)) return false;
@@ -4690,41 +4718,49 @@
             throw i18n.failure("report.signal_identity");
           }
 
-          const buffer = body;
-
-          const blockBytes = SIGNAL_STORE_BLOCK_MS / level.interval *
-            (envelope ? 4 : 2);
           let presentCount = 0;
-          for (let i = 0; i < present.length; i++) {
-            if (present[i] === "1") presentCount++;
-          }
-          if (buffer.byteLength !== presentCount * blockBytes) {
-            throw i18n.failure("report.signal_payload");
-          }
-
           for (let i = 0; i < blockCount; i++) {
             const blockStart = from + i * SIGNAL_STORE_BLOCK_MS;
             const slot = (blockStart - track.firstBlock) / SIGNAL_STORE_BLOCK_MS;
             if ((present[i] === "1") !== signalStoreBlockPresent(track, slot)) {
               throw i18n.failure("report.signal_coverage");
             }
+            if (present[i] === "1") presentCount++;
           }
 
-          let packedOffset = 0;
+          const blockBytes = signalStoreLevelBlockBytes(track, level);
+          const encoding = response.headers.get("X-Report-Encoding");
+          const decoded = [];
+          if (encoding) {
+            if (encoding !== level.encoding) throw i18n.failure("report.signal_payload");
+            const view = new DataView(body);
+            let pos = 0;
+            for (let i = 0; i < presentCount; ++i) {
+              const samples = new Int16Array(blockBytes / 2);
+              pos = decodeDelta8(view, pos, samples, true);
+              if (pos < 0) throw i18n.failure("report.signal_payload");
+              decoded.push(samples.buffer);
+            }
+            if (pos !== body.byteLength) throw i18n.failure("report.signal_payload");
+          } else if (body.byteLength !== presentCount * blockBytes) {
+            throw i18n.failure("report.signal_payload");
+          }
+
+          let packedIndex = 0;
           const saved = [];
           for (let i = 0; i < blockCount; i++) {
             if (present[i] !== "1") continue;
 
+            const index = packedIndex++;
             const blockStart = from + i * SIGNAL_STORE_BLOCK_MS;
             const key = signalStoreCacheKey(track, level, blockStart, context);
             const cached = signalStoreTouchBlock(key, track, context);
             if (cached && cached.closed &&
                 blockStart + SIGNAL_STORE_BLOCK_MS <= track.lastValid) {
-              packedOffset += blockBytes;
               continue;
             }
             const entry = {
-              buffer: buffer.slice(packedOffset, packedOffset + blockBytes),
+              buffer: decoded[index] || body.slice(index * blockBytes, (index + 1) * blockBytes),
               revision: context.store.dataRevision,
               closed: !context.store.active && blockStart + SIGNAL_STORE_BLOCK_MS <= track.lastValid,
               scale: track.scale,
@@ -4735,7 +4771,6 @@
             reportSignalBlockCache.set(key, {...entry, metadataIndex: track.metadataIndex, blockStart});
             saved.push({key: signalStorePersistentKey(key, context),
               value: entry, bytes: entry.buffer.byteLength});
-            packedOffset += blockBytes;
           }
           void writeReportCache(saved);
           trimSignalStoreBlockCache();
@@ -4865,19 +4900,9 @@
         if (!Number.isInteger(cell) || start + (count - 1) * interval >= to) return false;
 
         if (delta8) {
-          // Each span starts with a literal. Int16Array wraps differences at 16 bits.
           const samples = new Int16Array(entry.buffer, cell * 2, count);
-          for (let i = 0; i < count; ++i) {
-            if (pos >= bytes.length) return false;
-            if (i && bytes[pos] !== 0x80) {
-              samples[i] = samples[i - 1] + view.getInt8(pos++);
-            } else {
-              if (i) ++pos;
-              if (pos + 2 > bytes.length) return false;
-              samples[i] = view.getInt16(pos, true);
-              pos += 2;
-            }
-          }
+          pos = decodeDelta8(view, pos, samples, false);
+          if (pos < 0) return false;
         } else {
           if (pos + count * 2 > bytes.length) return false;
           new Uint8Array(entry.buffer, cell * 2, count * 2).set(bytes.subarray(pos, pos + count * 2));
