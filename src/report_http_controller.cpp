@@ -170,6 +170,8 @@ bool parse_window(AsyncWebServerRequest *request, ReportEdfWindowRequest &window
         !from || to <= from || to - from > REPORT_SIGNAL_STORE_BLOCK_MS ||
         !request->hasArg("v") || !request->hasArg("tracks")) return false;
     window.range = {static_cast<int64_t>(from), static_cast<int64_t>(to)};
+    window.delta8 = request->version() && request->hasArg("encoding") &&
+                    request->arg("encoding") == "delta8";
 
     const String &version = request->arg("v");
     const char *end = version.c_str() + version.length();
@@ -676,7 +678,14 @@ struct HttpWindowRef {
     PreparedByteRead read(uint8_t *buffer, size_t length, size_t offset) {
         auto &transfer = window->transfer;
         const auto read = transfer.read(buffer, length, offset, millis());
-        if (read.state == PreparedByteReadState::Data && offset + read.bytes == window->size()) {
+        if (request.delta8) {
+            if (read.state == PreparedByteReadState::End) {
+                if (!transfer.producer_done() || window->state() != ReportEdfWindow::State::Ready) {
+                    return {PreparedByteReadState::Failed};
+                }
+                transfer.finish(true);
+            }
+        } else if (read.state == PreparedByteReadState::Data && offset + read.bytes == window->size()) {
             transfer.finish(true);
         }
         return read;
@@ -752,7 +761,7 @@ ReportHttpController::PendingResponses::Entry::window_response() const {
     auto &source = *window->window;
     try {
         auto out = std::make_unique<AsyncPreparedResponse>(
-            "application/octet-stream", source.size(),
+            "application/octet-stream", window->request.delta8 ? std::nullopt : std::optional{source.size()},
             [ref = window](uint8_t *buffer, size_t length, size_t offset) {
                 return ref->read(buffer, length, offset);
             });

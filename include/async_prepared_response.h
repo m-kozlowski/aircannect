@@ -3,12 +3,13 @@
 #include <ESPAsyncWebServer.h>
 #include "prepared_byte_transfer.h"
 
+#include <optional>
 #include <stddef.h>
 #include <stdint.h>
 
 namespace aircannect {
 
-// Known-length response whose source must have its first bytes ready before
+// Prepared response whose source must have its first bytes ready before
 // HTTP starts. A streaming producer may pause only after yielding initial data;
 // storage readiness, TCP ACK or poll can then resume it.
 class AsyncPreparedResponse final : public AsyncWebServerResponse {
@@ -21,7 +22,9 @@ public:
     AsyncPreparedResponse(const char *content_type,
                           size_t content_length,
                           AwsResponseFiller content);
-    AsyncPreparedResponse(const char *content_type, size_t content_length, StreamFiller stream);
+    // Unknown length uses HTTP/1.1 chunking. Only End sends a final chunk.
+    AsyncPreparedResponse(const char *content_type, std::optional<size_t> content_length,
+                          StreamFiller stream);
     ~AsyncPreparedResponse() override;
 
     bool _sourceValid() const override;

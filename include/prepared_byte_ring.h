@@ -12,6 +12,7 @@ enum class PreparedByteReadState : uint8_t {
     Data,
     Retry,
     End,
+    Failed,
 };
 
 struct PreparedByteRead {

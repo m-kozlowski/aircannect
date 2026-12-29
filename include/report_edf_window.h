@@ -15,8 +15,9 @@ struct ReportEdfWindowRequest {
     uint16_t tracks[MaxTracks]{};
     size_t track_count = 0;
     // Nonzero for a single RAW plane range. Emit its packed blocks in
-    // place of ACEWIN01 spans, using the same source selection and ring.
+    // place of window spans, using the same source selection and ring.
     size_t packed_bytes = 0;
+    bool delta8 = false;
 };
 
 // HTTP may continue draining the last bytes after the report worker has
@@ -26,7 +27,7 @@ public:
     enum class State { Preparing, Ready, Unavailable, Stale, Failed };
 
     State state() const { return state_.load(); }
-    size_t size() const { return size_; }
+    size_t size() const { return size_; } // Decoded bytes, not the delta8 transfer length.
     bool cache_hit() const { return cache_hit_; }
     PreparedByteTransfer transfer;
 
@@ -57,7 +58,8 @@ private:
     bool finish(State state);
 
     bool measure(const ReportReadPlan &plan);
-    bool emit(const void *src, size_t length);
+    bool emit(const void *src, size_t length, size_t decoded_bytes = 0);
+    bool emit_delta8(const EdfReportSeriesSpan &span, int16_t marker);
     bool emit_words(const EdfReportSeriesSpan &span, size_t begin, size_t end, int16_t missing);
 
     size_t packed_offset(int64_t timestamp) const;

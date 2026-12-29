@@ -1,15 +1,19 @@
 #include "async_prepared_response.h"
 
 #include <algorithm>
+#include <cstring>
 #include <utility>
 
 #include "memory_manager.h"
 #include "async_tcp_dispatch.h"
+#include "hex_util.h"
 
 namespace aircannect {
 namespace {
 
 static constexpr size_t PREPARED_RESPONSE_BUFFER_BYTES = 4096;
+constexpr size_t ChunkPrefix = 6; // Up to four hex digits, then CRLF.
+static_assert(PREPARED_RESPONSE_BUFFER_BYTES <= 0xffff);
 
 }  // namespace
 
@@ -39,13 +43,23 @@ AsyncPreparedResponse::AsyncPreparedResponse(
     const char *content_type,
     size_t content_length,
     AwsResponseFiller content)
-    : content_(std::move(content)) {
+    : AsyncPreparedResponse(content_type, content_length, StreamFiller{}) {
     _code = status_code;
+    content_ = std::move(content);
+}
+
+AsyncPreparedResponse::AsyncPreparedResponse(
+    const char *content_type, std::optional<size_t> length, StreamFiller stream)
+    : stream_(std::move(stream)) {
+    _code = 200;
     _contentType = content_type ? content_type : "";
-    _contentLength = content_length;
+    _contentLength = length.value_or(0);
+    _sendContentLength = length.has_value();
+    _chunked = !length;
+    source_ended_ = length == 0;
     addHeader("Connection", "close", false);
 
-    if (content_length > 0) {
+    if (!source_ended_) {
         buffer_capacity_ = PREPARED_RESPONSE_BUFFER_BYTES;
         buffer_ = static_cast<uint8_t *>(
             Memory::alloc_large(buffer_capacity_, false));
@@ -68,14 +82,8 @@ AsyncPreparedResponse::~AsyncPreparedResponse() {
     if (buffer_) Memory::free(buffer_);
 }
 
-AsyncPreparedResponse::AsyncPreparedResponse(
-    const char *type, size_t length, StreamFiller stream)
-    : AsyncPreparedResponse(200, type, length) {
-    stream_ = std::move(stream);
-}
-
 bool AsyncPreparedResponse::_sourceValid() const {
-    return _contentLength == 0 ||
+    return (!_chunked && _contentLength == 0) ||
         ((content_ || stream_) && buffer_ && buffer_capacity_ > 0);
 }
 
@@ -85,7 +93,7 @@ void AsyncPreparedResponse::_respond(AsyncWebServerRequest *request) {
         return;
     }
 
-    if (_contentLength > 0 && !fill_pending(request)) {
+    if (!source_ended_ && !fill_pending(request)) {
         fail(request);
         return;
     }
@@ -97,13 +105,20 @@ void AsyncPreparedResponse::_respond(AsyncWebServerRequest *request) {
 
 bool AsyncPreparedResponse::fill_pending(AsyncWebServerRequest *request) {
     if (buffer_length_ > buffer_offset_) return true;
-    if (_sentLength >= _contentLength) return true;
+    if (source_ended_) return true;
 
-    const size_t remaining = _contentLength - _sentLength;
-    const size_t requested = std::min(buffer_capacity_, remaining);
+    const size_t requested = _chunked ? buffer_capacity_ - ChunkPrefix - 2
+                                       : std::min(buffer_capacity_, _contentLength - _sentLength);
     size_t filled;
     if (stream_) {
-        const auto read = stream_(buffer_, requested, _sentLength);
+        const auto read = stream_(buffer_ + (_chunked ? ChunkPrefix : 0), requested, _sentLength);
+        if (_chunked && read.state == PreparedByteReadState::End) {
+            memcpy(buffer_, "0\r\n\r\n", 5);
+            buffer_offset_ = 0;
+            buffer_length_ = 5;
+            source_ended_ = true;
+            return true;
+        }
         if (read.state == PreparedByteReadState::Retry && read.wait && _sentLength) {
             if (!wake_) {
                 try { wake_ = std::make_shared<Wake>(); }
@@ -116,7 +131,8 @@ bool AsyncPreparedResponse::fill_pending(AsyncWebServerRequest *request) {
             wake_->waiting = wake_->generation;
             read.wait->arm(wake_, wake_->waiting);
         }
-        filled = read.state == PreparedByteReadState::Retry ? RESPONSE_TRY_AGAIN : read.bytes;
+        filled = read.state == PreparedByteReadState::Retry ? RESPONSE_TRY_AGAIN :
+                 read.state == PreparedByteReadState::Data ? read.bytes : 0;
     } else {
         filled = content_(buffer_, requested, _sentLength);
     }
@@ -132,6 +148,18 @@ bool AsyncPreparedResponse::fill_pending(AsyncWebServerRequest *request) {
     buffer_offset_ = 0;
     buffer_length_ = filled;
     _sentLength += filled;
+    if (_chunked) {
+        // Only payload advances the producer offset. TCP accounts for framing too.
+        buffer_offset_ = ChunkPrefix - 2;
+        for (size_t n = filled; n; n >>= 4) {
+            buffer_[--buffer_offset_] = hex_digit(n & 15, HexCase::Lower);
+        }
+        memcpy(buffer_ + ChunkPrefix - 2, "\r\n", 2);
+        memcpy(buffer_ + ChunkPrefix + filled, "\r\n", 2);
+        buffer_length_ += ChunkPrefix + 2;
+    } else {
+        source_ended_ = _sentLength == _contentLength;
+    }
     return true;
 }
 
@@ -186,7 +214,7 @@ size_t AsyncPreparedResponse::pump(AsyncWebServerRequest *request) {
             buffer_offset_ = 0;
             buffer_length_ = 0;
 
-            if (_sentLength >= _contentLength) break;
+            if (source_ended_) break;
             if (!fill_pending(request)) {
                 if (source_ended_) {
                     fail(request);
@@ -206,7 +234,7 @@ size_t AsyncPreparedResponse::pump(AsyncWebServerRequest *request) {
         queued += added;
     }
 
-    if (_state == RESPONSE_CONTENT && _sentLength >= _contentLength &&
+    if (_state == RESPONSE_CONTENT && source_ended_ &&
         buffer_offset_ >= buffer_length_) {
         _state = RESPONSE_WAIT_ACK;
     }

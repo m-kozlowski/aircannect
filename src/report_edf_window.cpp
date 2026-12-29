@@ -11,6 +11,7 @@ namespace aircannect {
 namespace {
 
 constexpr char WindowHeader[] = "ACEWIN01";
+constexpr char DeltaHeader[] = "ACEWIN02";
 constexpr size_t SpanHeaderBytes = 12;
 constexpr size_t RingBytes = 16 * 1024;
 constexpr uint32_t ConsumerTimeoutMs = 60000;
@@ -27,7 +28,7 @@ OperationAdmission ReportEdfWindowService::submit(
     const auto *row = page ? page->find(night.sleep_day) : nullptr;
     if (!row || row->source_revision != night.source_revision ||
         !metadata.metadata || !night.checkpoint_slot || !request.range.valid() ||
-        (request.packed_bytes && request.track_count != 1) ||
+        (request.packed_bytes && (request.track_count != 1 || request.delta8)) ||
         !request.track_count || request.track_count > request.MaxTracks) {
         return OperationAdmission::Rejected;
     }
@@ -103,7 +104,9 @@ bool ReportEdfWindowService::start(StorageReadPort &port) {
     if (!output_->bytes_) return finish(State::Failed);
     output_->transfer.bind(output_->bytes_->data(), RingBytes);
     if (request_.packed_bytes) packed_plan_ = plan.plan;
-    else if (!emit(WindowHeader, sizeof(WindowHeader) - 1)) return finish(State::Failed);
+    else if (!emit(request_.delta8 ? DeltaHeader : WindowHeader, sizeof(WindowHeader) - 1)) {
+        return finish(State::Failed);
+    }
 
     executor_.begin(port);
     if (executor_.start(plan.plan, *this, metadata_.view.night.generation) != OperationAdmission::Accepted) {
@@ -132,7 +135,7 @@ void ReportEdfWindowService::forget_media() {
     loader_.clear();
 }
 
-// Content-Length counts only spans with at least one sample. Both bounds
+// Count decoded bytes even for chunked delta8. Both bounds
 // round up on the EDF grid because the requested end is exclusive.
 bool ReportEdfWindowService::measure(const ReportReadPlan &plan) {
     size_t bytes = sizeof(WindowHeader) - 1;
@@ -158,7 +161,8 @@ bool ReportEdfWindowService::measure(const ReportReadPlan &plan) {
 
             const size_t spans = 1 + (end - 1) / samples - first / samples;
             bytes += spans * SpanHeaderBytes + (end - first) * 2;
-            record_bytes += SpanHeaderBytes + samples * 2;
+            // Admit a complete record even if every delta needs an escape.
+            record_bytes += SpanHeaderBytes + samples * (request_.delta8 ? 3 : 2);
         }
         record_bytes_ = std::max(record_bytes_, record_bytes);
     }
@@ -246,8 +250,9 @@ bool ReportEdfWindowService::pack(const EdfReportSeriesSpan &span) {
     return true;
 }
 
-bool ReportEdfWindowService::emit(const void *src, size_t length) {
-    if (length > output_->size_ - emitted_) return false;
+bool ReportEdfWindowService::emit(const void *src, size_t length, size_t decoded_bytes) {
+    if (!decoded_bytes) decoded_bytes = length;
+    if (decoded_bytes > output_->size_ - emitted_) return false;
     const auto *data = static_cast<const uint8_t *>(src);
     while (length) {
         size_t available = 0;
@@ -259,8 +264,8 @@ bool ReportEdfWindowService::emit(const void *src, size_t length) {
         if (!output_->transfer.commit_write(n)) return false;
         length -= n;
         data += n;
-        emitted_ += n;
     }
+    emitted_ += decoded_bytes;
     return true;
 }
 
@@ -277,7 +282,35 @@ bool ReportEdfWindowService::accept_series_span(
     LittleEndian::put_le32(header + 4, span.timestamp_at(0) - request_.range.start_ms);
     LittleEndian::put_le32(header + 8, span.sample_count);
     if (!emit(header, sizeof(header))) return false;
+    if (request_.delta8) return emit_delta8(span, format.missing_value);
     return emit_words(span, 0, span.sample_count, format.missing_value);
+}
+
+bool ReportEdfWindowService::emit_delta8(const EdfReportSeriesSpan &span, int16_t marker) {
+    const bool replace_missing = edf_digital_sample_is_missing(span.scale, -1);
+    uint16_t previous = 0;
+    uint8_t bytes[256];
+    for (size_t i = 0; i < span.sample_count;) {
+        const size_t first = i;
+        size_t used = 0;
+        for (; i < span.sample_count && used + 3 <= sizeof(bytes); ++i) {
+            const auto word = edf_read_i16_le_sample(span.data, i);
+            const uint16_t value = replace_missing && word == -1 ? marker : word;
+            const uint16_t delta = value - previous;
+
+            // Signed differences wrap modulo 65536. Reserve -128 for a literal.
+            if (i && static_cast<uint16_t>(delta + 127) <= 254) {
+                bytes[used++] = static_cast<uint8_t>(delta);
+            } else {
+                if (i) bytes[used++] = 0x80;
+                LittleEndian::put_le16(bytes + used, value);
+                used += 2;
+            }
+            previous = value;
+        }
+        if (!emit(bytes, used, (i - first) * 2)) return false;
+    }
+    return true;
 }
 
 bool ReportEdfWindowService::emit_words(const EdfReportSeriesSpan &span, size_t begin,

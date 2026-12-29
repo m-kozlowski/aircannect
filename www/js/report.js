@@ -4846,7 +4846,10 @@
     }
 
     function decodeSignalStoreWindow(body, batch, from, to) {
-      if (!signalStoreMagic(new Uint8Array(body), "ACEWIN01")) return false;
+      const bytes = new Uint8Array(body);
+      const delta8 = signalStoreMagic(bytes, "ACEWIN02");
+      if (!delta8 && !signalStoreMagic(bytes, "ACEWIN01")) return false;
+
       const view = new DataView(body);
       for (let pos = 8; pos < body.byteLength;) {
         if (body.byteLength - pos < 12) return false;
@@ -4856,14 +4859,31 @@
         pos += 12;
 
         const entry = batch.find(item => item.track.metadataIndex === index);
-        if (!entry || !count || start < entry.next || pos + count * 2 > body.byteLength) return false;
+        if (!entry || !count || start < entry.next) return false;
         const interval = entry.track.interval;
         const cell = (start - entry.first) / interval;
         if (!Number.isInteger(cell) || start + (count - 1) * interval >= to) return false;
 
-        new Uint8Array(entry.buffer, cell * 2, count * 2).set(new Uint8Array(body, pos, count * 2));
+        if (delta8) {
+          // Each span starts with a literal. Int16Array wraps differences at 16 bits.
+          const samples = new Int16Array(entry.buffer, cell * 2, count);
+          for (let i = 0; i < count; ++i) {
+            if (pos >= bytes.length) return false;
+            if (i && bytes[pos] !== 0x80) {
+              samples[i] = samples[i - 1] + view.getInt8(pos++);
+            } else {
+              if (i) ++pos;
+              if (pos + 2 > bytes.length) return false;
+              samples[i] = view.getInt16(pos, true);
+              pos += 2;
+            }
+          }
+        } else {
+          if (pos + count * 2 > bytes.length) return false;
+          new Uint8Array(entry.buffer, cell * 2, count * 2).set(bytes.subarray(pos, pos + count * 2));
+          pos += count * 2;
+        }
         entry.next = start + count * interval;
-        pos += count * 2;
       }
       return true;
     }
@@ -4973,7 +4993,7 @@
     function fetchSignalStoreWindow(tracks, from, to, context, prefix) {
       const indices = tracks.map(track => track.metadataIndex).join(",");
       const url = "/api/report/plot?night=" + encodeURIComponent(context.nightId) +
-        "&part=window&tracks=" + indices + "&from=" + from + "&to=" + to +
+        "&part=window&tracks=" + indices + "&from=" + from + "&to=" + to + "&encoding=delta8" +
         "&v=" + context.generation + "." + encodeURIComponent(context.revision);
       const needed = (visible, lo, hi) => lo < to && hi > from &&
         hi - lo <= SIGNAL_STORE_RAW_CURVE_MAX_SPAN_MS && tracks.some(track => visible.includes(track));
