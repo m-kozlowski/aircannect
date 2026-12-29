@@ -53,8 +53,9 @@ bool BackgroundWorkCoordinator::check_settled(
     if (current.check_succeeded()) return true;
 
     // A failed attempt releases ordering, but never authorizes backfill.
-    return current.config_generation != 0 &&
-           schedule(id).check_requested_generation == current.config_generation &&
+    // The engine retains its retry even when USB resets startup requests.
+    const bool requested = schedule(id).check_requested_generation == current.config_generation;
+    return current.config_generation != 0 && (requested || current.retry_due_ms) &&
            !status.command_pending && !current.busy() &&
            current.state == ExportState::Error;
 }
@@ -438,17 +439,17 @@ void BackgroundWorkCoordinator::queue_startup_checks(const ExportTaskControlSnap
             continue;
         }
 
-        if (current.definition->requires_check() && current.config_generation != 0 &&
-            !current.check_succeeded() &&
-            state.check_requested_generation != current.config_generation) {
-            if (status.busy) return;
-
-            const ExportRequest work{id, ExportOperation::Check, ExportReason::Startup};
-            if (task_->request(work)) record_request(work, current);
-            return;
+        if (check_settled(id, status)) {
+            if (current.active()) return;
+            continue;
         }
 
-        if (!check_settled(id, status) || current.active()) return;
+        if (status.busy || !current.config_generation ||
+            state.check_requested_generation == current.config_generation) return;
+
+        const ExportRequest work{id, ExportOperation::Check, ExportReason::Startup};
+        if (task_->request(work)) record_request(work, current);
+        return;
     }
 }
 
@@ -456,8 +457,8 @@ void BackgroundWorkCoordinator::storage_returned() {
     turn_ = BackgroundTurn::Idle;
     turn_deadline_ms_ = 0;
 
-    // release_media() discarded any unfinished check. A successful one is
-    // still recorded by the endpoint itself.
+    // An interrupted check needs another request. Completed checks and
+    // scheduled retries remain visible through the endpoint snapshot.
     for (auto &state : endpoints_) state.check_requested_generation = 0;
 }
 

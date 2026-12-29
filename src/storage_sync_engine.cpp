@@ -134,19 +134,23 @@ bool StorageSyncEngine::run_kind_is_scheduled_reconcile(RunKind kind) {
 bool StorageSyncEngine::release_media() {
     if (!lock(0)) return false;
 
-    // USB invalidates the cursor. Keep the admitted request, including
-    // its optional oximetry scope, and plan again from the SD receipts.
-    const bool resume = status_.pending && run_kind_locked() == RunKind::IdleBackfill;
+    // USB invalidates SD cursors, including any pending meta.state I/O.
+    // A retry keeps its scope and deadline even during a manual check.
+    const bool retry = retry_due_ms_ != 0;
+    const RunKind kind = retry ? pending_run_kind_ : run_kind_locked();
+    const bool resume = retry || (status_.pending && kind == RunKind::IdleBackfill);
+
     reset_run_locked(resume);
-    session_days_.reset();
+    if (!retry || kind != RunKind::PostTherapy) session_days_.reset();
     metadata_loaded_ = false;
     metadata_save_pending_ = false;
     pending_metadata_bytes_.reset();
-    retry_due_ms_ = 0;
 
     if (resume) {
-        pending_run_kind_ = RunKind::IdleBackfill;
-        status_.state = StorageSyncState::Pending;
+        pending_run_kind_ = kind;
+        status_.state = status_.pending ? StorageSyncState::Pending : StorageSyncState::Error;
+        status_.manual_check = false;
+        copy_cstr(status_.pending_reason, sizeof(status_.pending_reason), run_kind_reason(kind));
     } else {
         status_.state = status_.configured ? StorageSyncState::Idle
                                           : StorageSyncState::Disabled;

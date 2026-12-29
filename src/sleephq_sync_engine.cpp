@@ -897,6 +897,14 @@ ExportStep SleepHqSyncEngine::step_read_rebuild_marker_locked() {
 
 bool SleepHqSyncEngine::release_media() {
     if (!lock(0)) return false;
+
+    // fail_locked already released the media. The retry still owns the
+    // session dates or day filter until begin_run_locked starts it.
+    if (retry_due_ms_) {
+        unlock();
+        return true;
+    }
+
     session_days_.reset();
 
     // A queued turn owns no media yet. A suspended import must drop its
@@ -909,7 +917,6 @@ bool SleepHqSyncEngine::release_media() {
     }
 
     reset_run_locked(false);
-    retry_due_ms_ = 0;
     status_.pending = false;
     status_.state = status_.configured ? SleepHqSyncState::Idle
                                    : SleepHqSyncState::Disabled;
