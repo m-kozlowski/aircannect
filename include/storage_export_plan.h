@@ -10,7 +10,6 @@
 namespace aircannect {
 
 static constexpr uint32_t AC_STORAGE_EXPORT_DATALOG_CUTOFF_DAYS = 90;
-static constexpr time_t AC_STORAGE_EXPORT_VALID_TIME_MIN_EPOCH = 1609459200;
 static constexpr const char *AC_STORAGE_EXPORT_DATALOG_PREFIX = "/DATALOG/";
 static constexpr const char *AC_STORAGE_EXPORT_SETTINGS_PREFIX = "/SETTINGS/";
 

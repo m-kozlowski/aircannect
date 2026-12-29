@@ -8,6 +8,7 @@
 #include "calendar_utils.h"
 #include "crc32.h"
 #include "oximetry_archive.h"
+#include "runtime_clock.h"
 #include "string_util.h"
 
 namespace aircannect {
@@ -131,10 +132,8 @@ bool storage_export_datalog_day_allowed_at(const char *name,
     unsigned month = 0;
     unsigned day = 0;
     if (!storage_export_parse_yyyymmdd(name, year, month, day)) return false;
-    if (now_epoch <
-        static_cast<uint64_t>(AC_STORAGE_EXPORT_VALID_TIME_MIN_EPOCH)) {
-        return true;
-    }
+    if (!plausible_esp_epoch(now_epoch)) return true;
+
     const int64_t today_days = static_cast<int64_t>(now_epoch / 86400);
     const int64_t dir_days = calendar_days_from_civil(year, month, day);
     return dir_days >= today_days - static_cast<int64_t>(cutoff_days);
@@ -415,9 +414,7 @@ void storage_export_hash_update_cstr(uint32_t &crc, const char *text) {
 
 uint64_t storage_export_current_epoch_seconds_or_zero() {
     const time_t now = time(nullptr);
-    return now >= AC_STORAGE_EXPORT_VALID_TIME_MIN_EPOCH
-        ? static_cast<uint64_t>(now)
-        : 0;
+    return plausible_esp_epoch(now) ? static_cast<uint64_t>(now) : 0;
 }
 
 }  // namespace aircannect

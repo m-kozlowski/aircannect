@@ -16,6 +16,7 @@
 #include "file_log_sink_port.h"
 #include "fixed_queue.h"
 #include "memory_manager.h"
+#include "runtime_clock.h"
 #include "storage_usb_device.h"
 #include "string_util.h"
 
@@ -311,7 +312,7 @@ bool format_event_timestamp(int64_t epoch_ms, char *out, size_t out_size) {
     tm utc = {};
 
     // Use the same valid-clock floor as TimeSyncService, regardless of source.
-    if (seconds_part < 1609459200LL ||
+    if (!aircannect::plausible_esp_epoch(seconds_part) ||
         !localtime_r(&seconds, &local) || !gmtime_r(&seconds, &utc)) {
         return false;
     }

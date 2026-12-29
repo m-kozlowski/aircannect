@@ -1227,7 +1227,9 @@ void StorageSyncEngine::finish_run_locked() {
     if (current_run_verify) {
         status_.last_verify_epoch = storage_export_current_epoch_seconds_or_zero();
         status_.last_verify_files_seen = status_.files_seen;
-        if (current_run_reconcile) {
+        // The clock may have stepped back since admission. Retain the
+        // previous daily verification stamp and its matching file count.
+        if (current_run_reconcile && status_.last_verify_epoch) {
             status_.last_reconcile_epoch = status_.last_verify_epoch;
             status_.last_reconcile_files_seen = status_.files_seen;
         }

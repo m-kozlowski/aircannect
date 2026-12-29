@@ -180,6 +180,7 @@ private:
         uint32_t pending_ms = 0;
         uint8_t sequence = 0;
         bool need_auth = false;
+        bool waiting_clock = false;
         bool encrypted = false;
         uint8_t session_key[16]{};
         bool need_setup = false;
@@ -209,7 +210,7 @@ private:
                             const uint8_t *payload,
                             size_t payload_len,
                             uint32_t now_ms);
-    bool oxyii_send_auth(uint32_t now_ms);
+    bool oxyii_send_auth(uint32_t now_ms, uint32_t timestamp);
     bool oxyii_sync_datetime(uint32_t now_ms);
     static void oxyii_notify_callback(
         NimBLERemoteCharacteristic *characteristic,

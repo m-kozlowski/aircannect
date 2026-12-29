@@ -11,12 +11,12 @@
 #include "as11_rpc.h"
 #include "board.h"
 #include "debug_log.h"
+#include "runtime_clock.h"
 #include "utc_time.h"
 
 namespace aircannect {
 namespace {
 
-static constexpr time_t VALID_TIME_MIN_EPOCH = 1609459200;
 static constexpr uint32_t TIME_SYNC_RETRY_MS = 30000;
 static constexpr uint32_t TIME_SYNC_PULL_RETRY_MS = 15000;
 static constexpr uint32_t TIME_SYNC_NTP_FALLBACK_MS = 30000;
@@ -191,7 +191,7 @@ void TimeSyncService::note_as11_connection_reset() {
 }
 
 bool TimeSyncService::esp_clock_valid() const {
-    return time(nullptr) >= VALID_TIME_MIN_EPOCH;
+    return plausible_esp_epoch(time(nullptr));
 }
 
 const char *TimeSyncService::esp_clock_source_name() const {
@@ -236,7 +236,7 @@ bool TimeSyncService::utc_now_iso(char *out, size_t size) const {
     out[0] = 0;
     struct timeval tv = {};
     if (gettimeofday(&tv, nullptr) != 0 ||
-        tv.tv_sec < VALID_TIME_MIN_EPOCH) {
+        !plausible_esp_epoch(tv.tv_sec)) {
         return false;
     }
     const int64_t epoch_ms = static_cast<int64_t>(tv.tv_sec) * 1000 +

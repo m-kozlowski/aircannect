@@ -131,12 +131,10 @@ SystemStatusSnapshot collect_system_status(
     out.time.resmed_time_write_supported =
         sources.time_sync_service.resmed_time_write_supported();
     out.time.ntp_synced = sources.time_sync_service.ntp_synced();
-    out.time.esp_time_valid =
-        sources.time_sync_service.esp_clock_valid();
+    out.time.esp_time_valid = sources.time_sync_service.utc_now_iso(
+        out.time.esp_datetime, sizeof(out.time.esp_datetime));
     out.time.esp_time_source =
         sources.time_sync_service.esp_clock_source_name();
-    sources.time_sync_service.utc_now_iso(out.time.esp_datetime,
-                                          sizeof(out.time.esp_datetime));
     if (service_pending_work) service_pending_work();
 
     return out;

@@ -4,6 +4,12 @@
 
 namespace aircannect {
 
+// The ESP can get a usable clock from ResMed before NTP. This check is
+// independent of the dates in recordings and of NTP-only requirements.
+constexpr bool plausible_esp_epoch(int64_t seconds) {
+    return seconds >= 1704067200;  // 2024-01-01 UTC
+}
+
 inline uint32_t nonzero_millis(uint32_t now_ms) {
     return now_ms == 0 ? 1 : now_ms;
 }

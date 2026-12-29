@@ -8,6 +8,7 @@
 #include "debug_log.h"
 #include "large_json_allocator.h"
 #include "little_endian.h"
+#include "runtime_clock.h"
 #include "storage_space_policy.h"
 #include "utc_time.h"
 #include "oximetry_archive.h"
@@ -48,7 +49,7 @@ void O2RingRecordingImport::enable_downloads(bool enabled) {
 
 bool O2RingRecordingImport::save_clock(const uint8_t *info, size_t size,
                                        int64_t utc_ms, uint32_t rtt_ms) {
-    if (!clock_storage_ || utc_ms < 1704067200000LL || clock_write_.bytes) return false;
+    if (!clock_storage_ || !plausible_esp_epoch(utc_ms / 1000) || clock_write_.bytes) return false;
     LargeJsonAllocator allocator;
     JsonDocument doc(&allocator);
     if (deserializeJson(doc, info, size)) return false;
@@ -75,7 +76,7 @@ void O2RingRecordingImport::identify(std::string_view sn) {
 
 bool O2RingRecordingImport::save_clock(std::string_view list, int64_t wall_ms,
                                        int64_t utc_ms, uint32_t rtt_ms) {
-    if (!clock_storage_ || utc_ms < 1704067200000LL || clock_write_.bytes ||
+    if (!clock_storage_ || !plausible_esp_epoch(utc_ms / 1000) || clock_write_.bytes ||
         !oximetry_source_valid(source_)) return false;
 
     // Use the midpoint of INFO, keeping the observation's round-trip uncertainty.

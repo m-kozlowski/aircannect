@@ -9,6 +9,7 @@
 #include "o2ring_recording_import.h"
 #include "oximetry_codec.h"
 #include "ring_bin_layout.h"
+#include "runtime_clock.h"
 
 #if AC_OXIMETRY_BLE_ENABLED
 #include <mbedtls/aes.h>
@@ -159,6 +160,7 @@ void BleSensorProtocolEngine::oxyii_on_connected() {
     oxyii_clear_pending();
     oxyii_.sequence = 0;
     oxyii_.need_auth = true;
+    oxyii_.waiting_clock = false;
     oxyii_.need_setup = false;
     oxyii_.need_time_sync = false;
 }
@@ -218,7 +220,17 @@ void BleSensorProtocolEngine::oxyii_poll(uint32_t now_ms) {
     if (oxyii_.pending_cmd != OXYII_NO_PENDING_CMD) return;
 
     if (oxyii_.need_auth) {
-        if (oxyii_send_auth(now_ms)) {
+        const time_t seconds = time(nullptr);
+        if (!plausible_esp_epoch(seconds)) {
+            if (!oxyii_.waiting_clock) {
+                Log::logf(CAT_OXI, LOG_INFO, "Sensor OxyII auth waiting for clock\n");
+                oxyii_.waiting_clock = true;
+            }
+            return;
+        }
+
+        oxyii_.waiting_clock = false;
+        if (oxyii_send_auth(now_ms, static_cast<uint32_t>(seconds))) {
             oxyii_.need_auth = false;
             oxyii_.need_setup = true;
         } else {
@@ -558,10 +570,7 @@ bool BleSensorProtocolEngine::oxyii_send_command(
     return true;
 }
 
-bool BleSensorProtocolEngine::oxyii_send_auth(uint32_t now_ms) {
-    const time_t seconds = time(nullptr);
-    if (seconds < 1704067200) return false;
-
+bool BleSensorProtocolEngine::oxyii_send_auth(uint32_t now_ms, uint32_t timestamp) {
     uint8_t session_key[16] = {};
     for (size_t i = 0; i < 8; ++i) {
         session_key[i] = LEPUCLOUD_MD5[i * 2];
@@ -571,7 +580,6 @@ bool BleSensorProtocolEngine::oxyii_send_auth(uint32_t now_ms) {
     session_key[10] = '0';
     session_key[11] = '0';
 
-    const uint32_t timestamp = static_cast<uint32_t>(seconds);
     // The device expects bit shifts 0, 1, 2, and 3 here.
     for (uint8_t i = 0; i < 4; ++i) {
         session_key[12 + i] =
@@ -588,7 +596,7 @@ bool BleSensorProtocolEngine::oxyii_send_auth(uint32_t now_ms) {
 
 bool BleSensorProtocolEngine::oxyii_sync_datetime(uint32_t now_ms) {
     const time_t now = time(nullptr);
-    if (now < 1704067200) return false;
+    if (!plausible_esp_epoch(now)) return false;
 
     struct tm local = {};
     localtime_r(&now, &local);

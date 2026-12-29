@@ -7,6 +7,7 @@
 #include "debug_log.h"
 #include "oximetry_codec.h"
 #include "o2ring_recording_import.h"
+#include "runtime_clock.h"
 
 namespace aircannect {
 
@@ -177,7 +178,7 @@ void BleSensorProtocolEngine::viatom_poll(uint32_t now_ms) {
 
     if (viatom_.clock_step == ClockStep::Probe) {
         if (!history_ring_) viatom_.clock_step = ClockStep::Set;
-        else if (recordings_ && time(nullptr) >= 1704067200 &&
+        else if (recordings_ && plausible_esp_epoch(time(nullptr)) &&
                  viatom_send_command(uint8_t(FileCommand::Info), nullptr, 0, now_ms)) {
             viatom_.clock_step = ClockStep::AwaitInfo;
             return;
@@ -402,7 +403,7 @@ bool BleSensorProtocolEngine::viatom_sync_datetime() {
     if (!viatom_.write) return false;
 
     const time_t now = time(nullptr);
-    if (now < 1704067200) return false;
+    if (!plausible_esp_epoch(now)) return false;
 
     struct tm local = {};
     localtime_r(&now, &local);

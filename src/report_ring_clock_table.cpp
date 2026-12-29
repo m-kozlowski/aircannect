@@ -8,9 +8,15 @@
 #include "little_endian.h"
 #include "oximetry_device_identity.h"
 #include "report_oximetry.h"
+#include "runtime_clock.h"
 
 namespace aircannect {
 namespace {
+
+bool valid_clock_observation(int64_t utc_ms, int64_t delta_seconds) {
+    return plausible_esp_epoch(utc_ms / 1000) && utc_ms <= 4102444800000LL &&
+           delta_seconds >= -3155760000LL && delta_seconds <= 3155760000LL;
+}
 
 uint64_t recording_number(std::string_view name) {
     uint64_t number = 0;
@@ -60,7 +66,7 @@ void ReportRingClockTable::read(std::string_view file, const uint8_t *bytes, siz
     const JsonString names = doc["FileList"].as<JsonString>();
     const int64_t utc = doc["utc_ms"], delta = doc["ring_minus_utc_s"];
     if (err || names.isNull() || !doc["utc_ms"].is<int64_t>() || !doc["ring_minus_utc_s"].is<int64_t>() ||
-        utc < 1704067200000LL || utc > 4102444800000LL || delta < -3155760000LL || delta > 3155760000LL) {
+        !valid_clock_observation(utc, delta)) {
         return;
     }
 
@@ -323,20 +329,17 @@ bool ReportRingClockTable::open(const LargeByteBuffer &bytes, uint64_t &witness,
         p += size;
     }
     if (24ULL * times + 24ULL * listed != size_t(end-p)) return false;
-    const auto valid = [](int64_t utc, int64_t delta) {
-        return utc >= 1704067200000LL && utc <= 4102444800000LL &&
-            delta >= -3155760000LL && delta <= 3155760000LL;
-    };
     for (size_t i = 0; i < times; ++i, p += 24) {
         const auto utc = int64_t(get_le64(p));
         File f{int64_t(get_le64(p+8)), get_le32(p+16), get_le32(p+20)};
-        if (!valid(utc, f.delta) || f.name >= names || (f.peer != UINT32_MAX && f.peer >= peers)) return false;
+        if (!valid_clock_observation(utc, f.delta) || f.name >= names ||
+            (f.peer != UINT32_MAX && f.peer >= peers)) return false;
         part.by_time_.emplace_hint(part.by_time_.end(), utc, f);
     }
     for (size_t i = 0; i < listed; ++i, p += 24) {
         const auto id = get_le64(p);
         const Observation o{int64_t(get_le64(p+8)), int64_t(get_le64(p+16))};
-        if (!id || !valid(o.utc, o.delta)) return false;
+        if (!id || !valid_clock_observation(o.utc, o.delta)) return false;
         part.first_listing_.emplace_hint(part.first_listing_.end(), id, o);
     }
     *this = std::move(part);
