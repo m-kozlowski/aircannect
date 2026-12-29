@@ -3714,20 +3714,14 @@
     }
 
     // Conditional GET by stable night id. Poll while the backend is building.
-    function isTransientReportError(text) {
-      try {
-        const parsed = JSON.parse(text);
-        const code = parsed && parsed.error ? parsed.error : "";
-        return code === "report_queue_busy" ||
-               code === "report_queue_unavailable" ||
-               code === "report_stream_unavailable" ||
-               code === "report_stream_slots_full" ||
-               code === "stream_busy" ||
-               code === "stream_slots_full" ||
-               code === "response_alloc";
-      } catch (error) {
-        return false;
-      }
+    function isTransientReportError(code) {
+      return code === "report_queue_busy" ||
+             code === "report_queue_unavailable" ||
+             code === "report_stream_unavailable" ||
+             code === "report_stream_slots_full" ||
+             code === "stream_busy" ||
+             code === "stream_slots_full" ||
+             code === "response_alloc";
     }
 
     function cancelReportLoadRequest() {
@@ -3862,8 +3856,9 @@
           if (reply.response.status === 202) return {done: false, waitForReport: true};
           if (reply.response.status === 503) {
             const text = new TextDecoder().decode(reply.body);
-            if (isTransientReportError(text)) {
-              lastError = i18n.failure(reportFailureMessage(text));
+            const error = AirCANnect.http.responseError(text, reply.response.status);
+            if (isTransientReportError(error)) {
+              lastError = i18n.failure(error);
               return {done: false};
             }
           }
@@ -4277,12 +4272,12 @@
       if (prior && prior.generation === history.report_generation &&
           prior.source_revision === history.report_revision) return {status: 200, result: prior};
 
-      const offline = () => {
+      const offline = (missing = "report.no_browser_copy") => {
         const cached = lruGet(reportResultClientCache, url);
         if (history?.report_revision && (cached?.decoded.source_revision !== history.report_revision ||
             (history.report_generation && cached?.decoded.generation !== history.report_generation)))
           return {done: true, value: null};
-        if (!cached) throw i18n.failure("report.no_browser_copy");
+        if (!cached) throw i18n.failure(missing);
         return {done: true, value: {
           status: 200, result: cached.decoded, cached: true,
         }};
@@ -4352,11 +4347,11 @@
           }
 
           const text = new TextDecoder().decode(body);
-          if (response.status === 503 && text.includes("storage_usb")) {
-            return offline();
-          }
-          if (response.status === 503 && isTransientReportError(text)) {
-            return {done: false};
+          if (response.status === 503) {
+            const error = AirCANnect.http.responseError(text, response.status);
+            if (error === "storage_usb") return offline(error);
+            if (error === "storage_unavailable") throw i18n.failure("report.sd_unmounted");
+            if (isTransientReportError(error)) return {done: false};
           }
           throw i18n.failure(reportFailureMessage(text || i18n.message("report.metadata_failed")));
         },
@@ -5677,7 +5672,7 @@
       if (response && response.status !== 304) {
         const error = AirCANnect.http.responseError(await response.text(), response.status);
         if (error === "storage_unavailable") throw i18n.failure("report.sd_unmounted");
-        if (response.status !== 503 || error !== "storage_usb") throw i18n.failure(error);
+        if (!saved || response.status !== 503 || error !== "storage_usb") throw i18n.failure(error);
       }
       if (!saved) throw i18n.failure("report.index_unavailable");
       return {body: saved.body, cached: response?.status !== 304, nightTicket};
