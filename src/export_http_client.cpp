@@ -47,7 +47,7 @@ static const char *GTS_ROOT_R4_CA =
     "p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD\n"
     "-----END CERTIFICATE-----\n";
 
-uint32_t parse_retry_after(const char *header) {
+uint64_t parse_retry_after(const char *header) {
     header += strspn(header, " \t");
     size_t size = strlen(header);
     while (size && (header[size - 1] == ' ' || header[size - 1] == '\t')) --size;
@@ -72,9 +72,7 @@ uint32_t parse_retry_after(const char *header) {
         seconds = due - time(nullptr);
     }
 
-    // Signed millis() comparisons require a delay below half the counter range.
-    if (seconds > INT32_MAX / 1000) return 0;
-    return seconds > 0 ? uint32_t(seconds) * 1000 : 1000;
+    return seconds > 0 ? uint64_t(seconds) * 1000 : 1000;
 }
 
 }  // namespace
@@ -85,6 +83,7 @@ ExportHttpClient::~ExportHttpClient() {
 
 void ExportHttpClient::set_error(const char *error) {
     drop_ = Drop::None;
+    retry_after_ms_ = 0;
     copy_cstr(last_error_, sizeof(last_error_), error ? error : "");
 }
 
@@ -212,7 +211,6 @@ bool ExportHttpClient::open_request(
     const char *bearer,
     uint64_t content_length,
     const BackgroundOperationControl *operation) {
-    retry_after_ms_ = 0;
     received_ = 0;
     media_type_[0] = 0;
 
@@ -470,8 +468,19 @@ bool ExportHttpClient::read_response(
 
     out.status = esp_http_client_get_status_code(client_);
     const bool successful_status = out.status >= 200 && out.status < 300;
-    if (out.status != 429) retry_after_ms_ = 0;
+    const bool reject_after_headers = out.status == 413 || out.status == 429;
 
+    // Only 413 can outlive a single millis() deadline. For 429 retain
+    // the existing fallback to local backoff for unrepresentable delays.
+    if (!reject_after_headers || (out.status == 429 && retry_after_ms_ > INT32_MAX)) {
+        retry_after_ms_ = 0;
+    }
+
+    const auto http_error = [&] {
+        snprintf(last_error_, sizeof(last_error_), "http_%d", out.status);
+        disconnect();
+        return false;
+    };
     const auto reject = [&](const char *reason) {
         set_error(reason);
         disconnect();
@@ -486,12 +495,11 @@ bool ExportHttpClient::read_response(
                   static_cast<unsigned long>(received_), static_cast<unsigned>(out.body_limit),
                   static_cast<unsigned>(reused_transport_));
 
-        // A rate limit still uses the server's deadline.
-        return reject(out.status == 429 ? "http_429" : "response_too_large");
+        return reject_after_headers ? http_error() : reject("response_too_large");
     };
 
     if (!body_callback && static_cast<uint64_t>(content_length) > out.body_limit) return oversized();
-    if (out.status == 429) return reject("http_429");
+    if (reject_after_headers) return http_error();
     if (!body_callback && !out.body.reserve(RESPONSE_BODY_INITIAL_RESERVE)) {
         return reject("response_alloc_failed");
     }
@@ -545,11 +553,7 @@ bool ExportHttpClient::read_response(
     trace_http("response_complete");
 #endif
 
-    if (!successful_status) {
-        snprintf(last_error_, sizeof(last_error_), "http_%d", out.status);
-        disconnect();
-        return false;
-    }
+    if (!successful_status) return http_error();
     if (!esp_http_client_is_persistent_connection(client_)) disconnect();
 
     return true;

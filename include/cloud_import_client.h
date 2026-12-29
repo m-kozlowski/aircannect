@@ -11,7 +11,7 @@ public:
                                const BackgroundOperationControl *operation) = 0;
     void disconnect() { http_.disconnect(); }
     const char *last_error() const { return http_.last_error(); }
-    uint32_t retry_after_ms() const { return http_.retry_after_ms(); }
+    uint64_t retry_after_ms() const { return http_.retry_after_ms(); }
     bool dropped() const { return http_.drop() != ExportHttpClient::Drop::None; }
 
 protected:
@@ -19,6 +19,14 @@ protected:
                       const char *version_header = nullptr, const char *version = nullptr)
         : http_(host, tag, version_header, version) {}
     ~CloudImportClient() = default;
+
+    // Only the upload endpoint can reject the submitted data. Retry-After
+    // makes the size limit temporary (RFC 9110 section 15.5.14).
+    bool upload_refused(const ExportHttpResponse &response, ExportText &reason, const char *code) const {
+        if (response.status != 413 || retry_after_ms()) return false;
+        reason = code;
+        return true;
+    }
 
     ExportHttpClient http_;
 };

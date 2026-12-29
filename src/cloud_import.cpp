@@ -145,6 +145,7 @@ std::shared_ptr<const LargeByteBuffer> CloudImport::encode(const char *account) 
         for (const auto &session : sessions) ids.add(session.text);
     }
     if (deferred) doc["deferred"] = true;
+    if (retry_413_epoch) doc["retry_413_epoch"] = retry_413_epoch;
     doc["phase"] = phase_name();
     doc["firmware"] = firmware.c_str();
     doc["kind"] = batch.oximetry() ? "oximetry" : "cpap";
@@ -225,6 +226,7 @@ CloudImport::Decode CloudImport::decode(const char *account, const LargeByteBuff
         return Decode::Damaged;
     }
 
+    retry_413_epoch = doc["retry_413_epoch"] | uint64_t{0};
     firmware = doc["firmware"] | "";
     if (firmware.empty() || firmware.size() + 17 >= StorageDayReceipt::SubmissionKeySize ||
         strpbrk(firmware.c_str(), "\r\n\t")) return Decode::Damaged;

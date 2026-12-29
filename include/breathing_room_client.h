@@ -42,7 +42,6 @@ public:
 
 private:
     bool error(const char *message);
-    bool upload_refused(ExportText &reason) const;
 };
 
 }  // namespace aircannect

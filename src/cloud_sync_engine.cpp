@@ -134,12 +134,13 @@ bool CloudSyncEngine::request_check() {
 
     work_ = Work::Check;
     status_.shares_turn = false;
-    if (status_.retry_due_ms && !strcmp(status_.last_error, "http_429") &&
-        !millis_deadline_reached(millis(), status_.retry_due_ms)) return true;
+
+    if (status_.check_deferred && !millis_deadline_reached(millis(), status_.retry_due_ms)) return true;
 
     status_.pending = true;
     status_.state = ExportState::Pending;
     status_.checking = true;
+    status_.check_deferred = false;
     status_.retry_due_ms = 0;
     return true;
 }
@@ -340,38 +341,55 @@ void CloudSyncEngine::note_saved_refusal(const StorageExportInventory::RejectedF
     note_refusal(parsed ? doc["reason"].as<const char *>() : nullptr);
 }
 
-ExportStep CloudSyncEngine::fail(const char *error, uint32_t delay) {
+ExportStep CloudSyncEngine::stop_with_error(const char *error, uint64_t delay, bool defer_check) {
     copy_cstr(status_.last_error, sizeof(status_.last_error), error);
     status_.updated_ms = millis();
     status_.checking = false;
+    status_.check_deferred = defer_check;
 
+    // A longer Retry-After stays in the journal. Recheck it when
+    // this signed millis() interval expires.
+    const uint32_t wait_ms = std::min<uint64_t>(delay, INT32_MAX - 1);
+    status_.retry_due_ms = wait_ms ? nonzero_millis(status_.updated_ms + wait_ms) : 0;
+
+    reset_run();
+    status_.state = ExportState::Error;
+    status_.pending = false;
+    return ExportStep::Idle;
+}
+
+ExportStep CloudSyncEngine::fail(const char *error, uint64_t delay) {
     const bool waiting_for_heap = !strcmp(error, "tls_heap_guard");
     if (!waiting_for_heap) status_.last_failure_epoch = storage_export_current_epoch_seconds_or_zero();
 
     const bool denied = !strcmp(error, "http_401") || !strcmp(error, "http_403");
     if (work_ == Work::Check || denied) status_.completed_check_generation = 0;
 
+    bool defer_check = !strcmp(error, "http_429") || (!strcmp(error, "http_413") && delay);
     if (!denied) {
         if (!delay) {
             delay = waiting_for_heap ? EXPORT_TLS_HEAP_RETRY_MS : export_retry_backoff_ms(retry_attempt_);
+
+            // Report failed checkpoint writes without shortening Retry-After.
+            if (saved_ && journal_.retry_413_epoch) {
+                delay = std::max(delay, client().retry_after_ms());
+                defer_check = true;
+            }
         }
+
         if (!waiting_for_heap && retry_attempt_ < UINT8_MAX) ++retry_attempt_;
-        status_.retry_due_ms = nonzero_millis(status_.updated_ms + delay);
     } else {
         sync_.reset();
         resume_after_check_ = false;
     }
 
     Log::logf(CAT_EXPORT, LOG_WARN,
-              "[%s] %s %s error=%s retry_ms=%lu\n", tag_,
+              "[%s] %s %s error=%s retry_ms=%llu\n", tag_,
               work_ == Work::Check ? "check" : "import",
-              waiting_for_heap ? "deferred" : "failed", status_.last_error,
-              static_cast<unsigned long>(delay));
+              waiting_for_heap ? "deferred" : "failed", error,
+              static_cast<unsigned long long>(delay));
 
-    reset_run();
-    status_.state = ExportState::Error;
-    status_.pending = false;
-    return ExportStep::Idle;
+    return stop_with_error(error, delay, defer_check);
 }
 
 ExportStep CloudSyncEngine::remote_failure() {
@@ -381,7 +399,18 @@ ExportStep CloudSyncEngine::remote_failure() {
     }
 
     const char *error = client().last_error();
-    uint32_t delay = client().retry_after_ms();
+    uint64_t delay = client().retry_after_ms();
+
+    // Keep the existing import and its recovery phase. Only the server's
+    // deadline needs to survive a reboot, not a local millis() value.
+    if (saved_ && delay && !strcmp(error, "http_413")) {
+        const auto now = storage_export_current_epoch_seconds_or_zero();
+        if (now) {
+            journal_.retry_413_epoch = now + delay / 1000;
+            return checkpoint(work_);
+        }
+    }
+
     if (!delay && !retry_attempt_ && work_ != Work::Check &&
         (client().dropped() || !strcmp(error, "response_header_failed") ||
          !strcmp(error, "response_incomplete") || !strcmp(error, "http_404"))) {
@@ -416,6 +445,7 @@ ExportStep CloudSyncEngine::step(bool yield_turn) try {
         }
 
         status_.retry_due_ms = 0;
+        status_.check_deferred = false;
         status_.pending = true;
         status_.state = ExportState::Pending;
     }
@@ -582,6 +612,17 @@ ExportStep CloudSyncEngine::decode() {
         }
     }
 
+    if (journal_.retry_413_epoch) {
+        const auto now = storage_export_current_epoch_seconds_or_zero();
+        if (!now) return fail("clock_not_synchronized");
+
+        const auto due = journal_.retry_413_epoch;
+        // Restoring an existing delay is not another failed attempt.
+        if (due > now) return stop_with_error("http_413", (due - now) * 1000, true);
+
+        journal_.retry_413_epoch = 0;
+    }
+
     saved_ = true;
     if (scope_ == StorageExportPlannerScope::BreathingRoom) {
         Log::logf(CAT_EXPORT, LOG_INFO, "[%s] resume day=%s phase=%s sessions=%u\n", tag_,
@@ -646,6 +687,7 @@ ExportStep CloudSyncEngine::persist() {
             if (selected_) selection_ = {};
         }
         writing_.reset();
+        if (journal_.retry_413_epoch) return fail("http_413", client().retry_after_ms());
         return ExportStep::Working;
     }
 

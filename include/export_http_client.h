@@ -87,7 +87,7 @@ public:
     const char *last_error() const { return last_error_; }
     const char *last_request() const { return last_request_; }
     void clear_last_request() { last_request_[0] = 0; }
-    uint32_t retry_after_ms() const { return retry_after_ms_; }
+    uint64_t retry_after_ms() const { return retry_after_ms_; }
 
 private:
     bool multipart(const char *path, const char *bearer, const ExportUploadFiles &files,
@@ -131,7 +131,7 @@ private:
     bool data_seen_ = false;
 #endif
     const BackgroundOperationControl *operation_ = nullptr;
-    uint32_t retry_after_ms_ = 0;
+    uint64_t retry_after_ms_ = 0;
     uint32_t received_ = 0;
     char media_type_[25] = {};
     char last_error_[96] = {};

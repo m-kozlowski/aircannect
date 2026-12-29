@@ -164,7 +164,7 @@
       for (const target of Object.values(destinations)) {
         const blocked = endpointBusy || !target.configured;
         target.start.disabled = blocked || target.waitForCheck;
-        target.check.disabled = blocked || target.rateLimited;
+        target.check.disabled = blocked || target.checkDeferred;
       }
       document.querySelectorAll("[data-storage-action]").forEach((button) => {
         button.disabled = storageJobBusy ||
@@ -889,7 +889,7 @@
       target.configured = !!data?.configured && data.enabled !== false;
       const hasCheck = typeof data?.ready === "boolean";
       target.waitForCheck = hasCheck && (!data.ready || data.state === "error");
-      target.rateLimited = hasCheck && data.error === "http_429" && !!data.retry_due_ms;
+      target.checkDeferred = !!data?.check_deferred;
       if (target.busy && !wasBusy) {
         target.checking = data.pending_reason === "startup_check" ||
           checkingShare(data) || data.last_run_verify;

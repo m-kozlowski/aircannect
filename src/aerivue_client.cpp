@@ -81,11 +81,8 @@ bool AerivueClient::upload(const char *key, const AerivueImportId &id,
     ExportUploadResult upload;
     rejection.clear();
 
-    if (!http_.upload_file(path, key, request, upload, reply.response)) {
-        if (strcmp(http_.last_error(), "http_413")) return false;
-        rejection = "http_413";
-        return true;
-    }
+    if (!http_.upload_file(path, key, request, upload, reply.response))
+        return upload_refused(reply.response, rejection, "http_413");
 
     if (!reply.parse(http_, 201, "invalid_file_reply")) return false;
     const auto &doc = reply.document;

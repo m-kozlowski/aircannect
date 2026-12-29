@@ -66,6 +66,7 @@ struct CloudImport {
     CloudBatch batch;
     Phase phase = Phase::Planned;
     ExportText firmware;
+    uint64_t retry_413_epoch = 0;
 
     bool terminal() const { return phase == Phase::Done || phase == Phase::Failed; }
     const char *phase_name() const;

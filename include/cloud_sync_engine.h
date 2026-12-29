@@ -32,6 +32,7 @@ struct CloudSyncStatus {
     uint32_t completed_check_generation = 0;
 
     bool checking = false;
+    bool check_deferred = false;  // A manual check must wait for the retry deadline.
     uint32_t started_ms = 0;
     uint32_t updated_ms = 0;
     uint64_t last_check_epoch = 0;
@@ -103,7 +104,8 @@ protected:
     BackgroundOperationControl operation(bool draft = false);
     ExportStep check_account();
     ExportStep next(Work work);
-    ExportStep fail(const char *error, uint32_t delay = 0);
+    ExportStep stop_with_error(const char *error, uint64_t delay, bool defer_check);
+    ExportStep fail(const char *error, uint64_t delay = 0);
     ExportStep remote_failure();
     ExportStep complete();
     ExportStep finish_sync();
