@@ -20,12 +20,28 @@ void set_day(JsonVariant field, SleepDayId day) {
     if (day.format_yyyymmdd(text, sizeof(text))) field.set(text);
 }
 
-const ReportSignalStoreCatalogRecord *visible_store(const ReportCatalogJson &index,
-                                                    SleepDayId day) {
-    const auto *stored = index.store ? index.store->find(day) : nullptr;
-    return stored && !(stored->flags & REPORT_SIGNAL_STORE_NIGHT_TIME_UNRESOLVED)
-        ? stored : nullptr;
-}
+struct SummaryNight {
+    const NightCatalog *owner = nullptr;
+    const NightCatalogRecord *source = nullptr;
+    const ReportSignalStoreCatalogRecord *stored = nullptr;
+    const ReportSignalStoreNightView *saved_sessions = nullptr;
+
+    bool has_sessions() const {
+        return stored ? stored->has_sessions : source->session_count != 0;
+    }
+
+    uint32_t duration_minutes() const {
+        return stored ? stored->duration_minutes : night_catalog_duration_minutes(*owner, *source);
+    }
+
+    int64_t start_ms() const {
+        return saved_sessions ? saved_sessions->night.day_start_ms : source->day_start_ms;
+    }
+
+    int64_t end_ms() const {
+        return saved_sessions ? saved_sessions->night.day_end_ms : source->day_end_ms;
+    }
+};
 
 uint64_t recording_identity(const ReportOximetryCatalog *oximetry) {
     uint64_t hash = 1469598103934665603ULL;
@@ -67,12 +83,12 @@ std::shared_ptr<ReportCatalogJson> new_directory(
     return next;
 }
 
-void write_night(JsonObject row, const ReportCatalogJson &index, const NightCatalog &owner,
-                 const NightCatalogRecord &night, bool detail) {
-    const auto *stored = visible_store(index, night.sleep_day);
+void write_night(JsonObject row, const SummaryNight &entry, bool detail) {
+    const auto &night = *entry.source;
+    const auto *stored = entry.stored;
     const bool ready = stored && stored->ready(night.source_revision);
     set_day(row["id"].to<JsonVariant>(), night.sleep_day);
-    row["duration_min"] = night_catalog_duration_minutes(owner, night);
+    row["duration_min"] = entry.duration_minutes();
     row["materialized"] = ready;
     row["active"] = bool(night.source_flags & NIGHT_CATALOG_SOURCE_ACTIVE_CAPTURE);
     row["report_generation"] = ready ? stored->generation : 0;
@@ -111,20 +127,28 @@ void write_night(JsonObject row, const ReportCatalogJson &index, const NightCata
     }
 
     if (!detail) {
-        row["has_sessions"] = night.session_count != 0;
+        row["has_sessions"] = entry.has_sessions();
         return;
     }
-    row["start"] = night.day_start_ms;
-    row["end"] = night.day_end_ms;
+
+    row["start"] = entry.start_ms();
+    row["end"] = entry.end_ms();
     row["time_conflict"] = bool(night.source_flags & NIGHT_CATALOG_SOURCE_TIME_CONFLICT);
     auto sessions = row["sessions"].to<JsonArray>();
     size_t count = 0;
-    const auto *ranges = owner.sessions(night, count);
+    const auto *saved = entry.saved_sessions;
+    const auto *ranges = saved ? nullptr : entry.owner->sessions(night, count);
+    if (saved) count = saved->night.session_count;
+
     for (size_t i = 0; i < count; ++i) {
+        NightCatalogTimeRange range;
+        if (saved) saved->session(i, range);
+        else range = ranges[i];
+
         auto session = sessions.add<JsonObject>();
-        session["start"] = ranges[i].start_ms;
-        session["end"] = ranges[i].end_ms;
-        session["duration_min"] = (ranges[i].end_ms - ranges[i].start_ms) / 60000;
+        session["start"] = range.start_ms;
+        session["end"] = range.end_ms;
+        session["duration_min"] = (range.end_ms - range.start_ms) / 60000;
     }
 }
 
@@ -208,16 +232,28 @@ std::shared_ptr<const ReportSummaryPage> ReportCatalogJson::page(SleepDayId anch
         const NightCatalog *first_month, const NightCatalog *second_month, SleepDayId &missing,
         const uint32_t *absent_metadata, ReportOximetryCatalog::ReadDays *wanted) const try {
     missing = {};
-    using OwnedRow = std::pair<const NightCatalog *, const NightCatalogRecord *>;
-    auto find_visible_row = [&](SleepDayId day) -> OwnedRow {
+    auto find_visible_row = [&](SleepDayId day) -> SummaryNight {
         const NightCatalog *months[] = {first_month, second_month};
         for (unsigned i = 0; i < 2; ++i) {
             const auto *month = months[i];
             const auto *row = month ? month->find(day) : nullptr;
             if (!row) continue;
-            if (view != ReportSummaryView::Month && absent_metadata && (!store || !store->find(day)) &&
+
+            // An empty source row can still have a published EDF night. Only
+            // those calendar rows need a cold metadata lookup for the CPAP dot.
+            const auto *stored = store ? store->find(day) : nullptr;
+            if (!stored && absent_metadata && (view != ReportSummaryView::Month || !row->session_count) &&
                 !(absent_metadata[i] & (uint32_t(1) << (day.epoch_days() & 31)))) break;
-            return {month, row};
+
+            if (stored && (stored->flags & REPORT_SIGNAL_STORE_NIGHT_TIME_UNRESOLVED)) stored = nullptr;
+
+            const ReportSignalStoreNightView *saved = nullptr;
+            if (view == ReportSummaryView::Night && stored && stored->source_revision != row->source_revision) {
+                const auto *metadata = store->cached(day);
+                if (!metadata && absent_metadata) break;
+                if (metadata) saved = &metadata->view;
+            }
+            return {month, row, stored, saved};
         }
         missing = day;
         return {};
@@ -245,10 +281,10 @@ std::shared_ptr<const ReportSummaryPage> ReportCatalogJson::page(SleepDayId anch
         for (int ago = 0; anchor.valid() && ago < 14; ++ago) {
             const auto day = day_at(anchor.epoch_days() - ago);
             if (!therapy_days->contains(day)) continue;
-            const auto [owner, night] = find_visible_row(day);
-            if (!night) return {};
+            const auto entry = find_visible_row(day);
+            if (!entry.source) return {};
             auto row = trend.add<JsonObject>();
-            write_night(row, *this, *owner, *night, false);
+            write_night(row, entry, false);
             row["has_oximetry"] = ox.contains(day);
         }
     } else if (view == ReportSummaryView::Month) {
@@ -269,10 +305,10 @@ std::shared_ptr<const ReportSummaryPage> ReportCatalogJson::page(SleepDayId anch
             row["id"] = id;
             row["has_oximetry"] = has_oximetry;
             if (therapy) {
-                const auto [owner, night] = find_visible_row(day);
-                if (!night) return {};
-                row["has_sessions"] = night->session_count != 0;
-                row["duration_min"] = night_catalog_duration_minutes(*owner, *night);
+                const auto entry = find_visible_row(day);
+                if (!entry.source) return {};
+                row["has_sessions"] = entry.has_sessions();
+                row["duration_min"] = entry.duration_minutes();
             }
         }
     } else {
@@ -289,10 +325,11 @@ std::shared_ptr<const ReportSummaryPage> ReportCatalogJson::page(SleepDayId anch
             set_day(doc["older"].to<JsonVariant>(), nearest(epoch - 1, false));
             set_day(doc["newer"].to<JsonVariant>(), nearest(epoch + 1, true));
 
-            const auto [owner, night] = therapy_days->contains(anchor) ? find_visible_row(anchor) : OwnedRow{};
+            const auto entry = therapy_days->contains(anchor) ? find_visible_row(anchor) : SummaryNight{};
             if (missing.valid()) return {};
-            const auto start = night ? night->day_start_ms : 0;
-            const auto end = night ? night->day_end_ms : 0;
+            const auto *night = entry.source;
+            const auto start = night ? entry.start_ms() : 0;
+            const auto end = night ? entry.end_ms() : 0;
             const auto read_days = ReportOximetryCatalog::read_days(anchor, start, end);
             if (wanted && oximetry_days && (loaded_oximetry.first > read_days.first ||
                 loaded_oximetry.last < read_days.last)) {
@@ -301,7 +338,7 @@ std::shared_ptr<const ReportSummaryPage> ReportCatalogJson::page(SleepDayId anch
             }
             if (night) {
                 auto row = nights.add<JsonObject>();
-                write_night(row, *this, *owner, *night, true);
+                write_night(row, entry, true);
                 row["has_oximetry"] = ox.contains(anchor);
                 if (read_days.partial || loaded_oximetry.partial || (wanted && wanted->first <= wanted->last))
                     row["oximetry_partial"] = true;

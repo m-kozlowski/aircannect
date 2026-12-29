@@ -41,6 +41,7 @@ ReportSignalStoreCatalogRecord ReportSignalStoreCatalogBuilder::project(
     record.compression_version = night.compression_version;
     record.source_flags = night.source_flags;
     record.checkpoint_slot = night.checkpoint_slot;
+    record.has_sessions = night.session_count != 0;
 
     const auto &m = night.metrics;
     const auto &s = night.statistics;

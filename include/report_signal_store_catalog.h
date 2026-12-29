@@ -22,6 +22,8 @@ struct ReportSignalStoreCatalogRecord {
     uint8_t checkpoint_slot = 0;
     int32_t trend_values[5] = {};
     uint8_t trend_valid_mask = 0;
+    bool has_sessions = false;
+
     bool ready(SourceRevision revision) const {
         return source_revision == revision &&
             !(flags & (REPORT_SIGNAL_STORE_NIGHT_TIME_UNRESOLVED |

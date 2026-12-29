@@ -3051,7 +3051,7 @@
             if (body) point = reportMetricValue(metric, body, null);
           } else {
             point = metric.key === "duration"
-              ? reportNumber(selection ? night.report_duration_min : night.duration_min)
+              ? reportNumber(night.report_duration_min ?? night.duration_min)
               : reportNumber(night.means?.[metricIndex]);
           }
         }
