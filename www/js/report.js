@@ -2922,9 +2922,13 @@
       else if (!sa2 && sources.length && !night.oximetryOnly) {
         for (const key of ["spo2","pulse"]) {
           if (!reportSignalTracks(key).some(t => t.validSamples > 0n)) continue;
-          await loadSignalStoreBaseChart(key, token, signal);
-          if (reportBaseSeries[key]?.some(p => reportPointValue(p)>0 &&
-              reportPointValue(p)<=(key==="spo2"?100:254))) { sa2 = true; break; }
+          if (!reportBaseChartFailures.has(key)) await loadSignalStoreBaseChart(key, token, signal);
+          // A failed read cannot rule out the SA2 samples listed in metadata.
+          if (reportBaseChartFailures.has(key) || reportBaseSeries[key]?.some(p =>
+              reportPointValue(p) > 0 && reportPointValue(p) <= (key === "spo2" ? 100 : 254))) {
+            sa2 = true;
+            break;
+          }
         }
       }
       if (signal.aborted || token !== reportLoadToken) return;
@@ -5297,7 +5301,9 @@
           if (!context.active()) return false;
           reportBaseChartFailures.set(key, error);
           if (!updateRenderedReportChart(key)) renderReportCharts();
-          throw error;
+          // The chart owns its retry. Other tracks may still need fresh
+          // detail in the current zoom after their overviews have loaded.
+          return false;
         })
         .finally(() => {
           if (reportBaseChartPromises.get(key) === promise) {
@@ -5327,8 +5333,9 @@
         jobs.unshift(async () => {
           await selectOximetrySource(night, token, signal, undefined, files, night.oximetryOnly ? 3 : 1);
           if (signal.aborted || token !== reportLoadToken || oximetryView.source) return;
-          for (const key of keys.filter(k => oximetryChannels.includes(k)))
-            await loadSignalStoreBaseChart(key, token, signal);
+          for (const key of keys.filter(k => oximetryChannels.includes(k))) {
+            if (!reportBaseChartFailures.has(key)) await loadSignalStoreBaseChart(key, token, signal);
+          }
         });
       } else {
         await selectOximetrySource(night, token, signal, undefined, files);
@@ -5357,8 +5364,7 @@
             reportZoom.start, reportZoom.end, [key]);
         }
       } catch (error) {
-        if (token === reportLoadToken && !controller.signal.aborted &&
-            !Array.from(reportBaseChartFailures.values()).includes(error)) {
+        if (token === reportLoadToken && !controller.signal.aborted) {
           AirCANnect.ui.message("reportMsg", i18n.error(error), false, true);
         }
       } finally {
@@ -5635,11 +5641,6 @@
         if (reportSummaryScope === "sessions") void loadReportPeriod();
       } catch (error) {
         if (token !== reportLoadToken) return;
-        // A plot read has its own localized error badge. The night itself is usable.
-        if (Array.from(reportBaseChartFailures.values()).includes(error)) {
-          AirCANnect.ui.clearMessage("reportMsg");
-          return;
-        }
         AirCANnect.ui.message("reportMsg", reportOffline
           ? i18n.message("report.offline_error", {error: i18n.error(error)})
           : i18n.error(error), false, true);
