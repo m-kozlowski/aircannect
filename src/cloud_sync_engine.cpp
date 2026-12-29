@@ -458,7 +458,7 @@ ExportStep CloudSyncEngine::step(bool yield_turn) try {
 
     // Transfer phases run a complete HTTP request in one step. The durable
     // write above must finish before releasing the connection or the cursor.
-    if (yield_turn && (work_ == Work::Select || work_ == Work::Plan ||
+    if (yield_turn && (work_ == Work::Select || work_ == Work::Plan || work_ == Work::OximetryDay ||
                        work_ == Work::Create || work_ == Work::Upload ||
                        work_ == Work::Process || work_ == Work::Status ||
                        work_ == Work::VerifyMissing)) {

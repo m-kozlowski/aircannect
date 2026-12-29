@@ -230,6 +230,7 @@ const char *SleepHqSyncEngine::work_phase_name(WorkPhase phase) {
     switch (phase) {
         case WorkPhase::Idle: return "idle";
         case WorkPhase::Connect: return "connect";
+        case WorkPhase::OximetryDay: return "oximetry_day";
         case WorkPhase::LoadInventory: return "load_inventory";
         case WorkPhase::LoadDatalogDay: return "load_datalog_day";
         case WorkPhase::ReadIdentification: return "read_identification";
@@ -564,17 +565,6 @@ bool SleepHqSyncEngine::begin_run_locked(uint32_t now_ms) {
     if (runtime_blocked_.load()) return false;
 
     const RunKind kind = pending_run_kind_;
-    std::optional<ReportOximetryExportDay> originals;
-    if (kind == RunKind::Oximetry) {
-        try {
-            if (oximetry_day_) originals = oximetry_day_(config_.oximetry_source, pending_datalog_day_, {});
-            if (!originals) return false;
-        } catch (const std::bad_alloc &) {
-            current_run_kind_ = kind;
-            fail_locked("oximetry_plan_alloc_failed");
-            return false;
-        }
-    }
     const auto checked_team = status_.team_id;
     char reason[AC_SLEEPHQ_SYNC_REASON_MAX] = {};
     char datalog_day[9] = {};
@@ -608,21 +598,13 @@ bool SleepHqSyncEngine::begin_run_locked(uint32_t now_ms) {
     abort_requested_.store(false);
     phase_ = WorkPhase::Connect;
     if (kind == RunKind::Oximetry) {
-        if (!datalog_day[0]) oximetry_deadline_.store(0);
-        try {
-            oximetry_plan_.begin(std::move(*originals), config_.prefer_oximetry_bin);
-        } catch (const std::bad_alloc &) {
-            fail_locked("oximetry_plan_alloc_failed");
-            return false;
-        }
         status_.team_id = checked_team;
         if (!checked_team || !client_.configure(client_config_from_snapshot(config_))) {
             fail_locked("account_not_ready");
             return false;
         }
-        // Reconcile SD receipts before any HTTP request. Recovery retains
-        // its own network phases for an unfinished import.
-        next_oximetry_source_locked();
+        // Waiting for the first day already counts against this turn.
+        phase_ = WorkPhase::OximetryDay;
     }
     publish_runtime_locked();
     Log::logf(CAT_EXPORT, kind == RunKind::Oximetry ? LOG_DEBUG : LOG_INFO, "[SLEEPHQ] started reason=%s mode=%s\n",
@@ -1505,21 +1487,6 @@ ExportStep SleepHqSyncEngine::finish_import_or_sync_locked() {
         return phase_ == WorkPhase::RemoveInflight ? ExportStep::Waiting
                                                    : ExportStep::Idle;
     }
-    if (current_run_kind_ == RunKind::Oximetry && !oximetry_source_ &&
-        *oximetry_plan_.sweep_day() && oximetry_day_) {
-        try {
-            auto next = oximetry_day_(config_.oximetry_source, {}, oximetry_plan_.sweep_day());
-            if (!next) return ExportStep::Waiting;
-            if (*next->sweep_day) {
-                oximetry_plan_.begin(std::move(*next), config_.prefer_oximetry_bin);
-                next_oximetry_source_locked();
-                return ExportStep::Working;
-            }
-        } catch (const std::bad_alloc &) {
-            fail_locked("oximetry_plan_alloc_failed");
-            return ExportStep::Idle;
-        }
-    }
     finish_sync_locked();
     return ExportStep::Idle;
 }
@@ -1636,6 +1603,26 @@ bool SleepHqSyncEngine::next_file_locked() {
     return true;
 }
 
+ExportStep SleepHqSyncEngine::step_oximetry_day_locked() try {
+    if (!oximetry_day_) return ExportStep::Waiting;
+    const auto *after = oximetry_plan_.sweep_day();
+    auto day = oximetry_day_(config_.oximetry_source, current_datalog_day_filter_, after);
+    if (!day) return ExportStep::Waiting;
+
+    if (!*after && !*current_datalog_day_filter_) oximetry_deadline_.store(0);
+    if (day->rows.empty() && !*day->sweep_day) {
+        finish_sync_locked();
+        return ExportStep::Idle;
+    }
+
+    oximetry_plan_.begin(std::move(*day), config_.prefer_oximetry_bin);
+    next_oximetry_source_locked();
+    return ExportStep::Working;
+} catch (const std::bad_alloc &) {
+    fail_locked("oximetry_plan_alloc_failed");
+    return ExportStep::Idle;
+}
+
 void SleepHqSyncEngine::next_oximetry_source_locked() {
     inventory_session_.reset();
     export_planner_.reset();
@@ -1648,7 +1635,7 @@ void SleepHqSyncEngine::next_oximetry_source_locked() {
         const auto due = oximetry_plan_.next_deadline();
         const auto previous = oximetry_deadline_.load();
         if (due && (!previous || due < previous)) oximetry_deadline_.store(due);
-        phase_ = WorkPhase::Finish;
+        phase_ = *oximetry_plan_.sweep_day() && oximetry_day_ ? WorkPhase::OximetryDay : WorkPhase::Finish;
         return;
     }
 
@@ -3495,6 +3482,7 @@ bool SleepHqSyncEngine::phase_has_blocking_io(WorkPhase phase) {
             return true;
 
         case WorkPhase::Idle:
+        case WorkPhase::OximetryDay:
         case WorkPhase::LoadInventory:
         case WorkPhase::LoadDatalogDay:
         case WorkPhase::LoadInflight:
@@ -3843,6 +3831,7 @@ void SleepHqSyncEngine::execute_blocking_phase(WorkPhase phase,
             return;
 
         case WorkPhase::Idle:
+        case WorkPhase::OximetryDay:
         case WorkPhase::LoadInventory:
         case WorkPhase::LoadDatalogDay:
         case WorkPhase::LoadInflight:
@@ -4381,6 +4370,7 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
         }
 
         case WorkPhase::Idle:
+        case WorkPhase::OximetryDay:
         case WorkPhase::LoadInventory:
         case WorkPhase::LoadDatalogDay:
         case WorkPhase::LoadInflight:
@@ -4409,6 +4399,9 @@ ExportStep SleepHqSyncEngine::step_work_phase_locked() {
         case WorkPhase::Idle:
             phase_ = WorkPhase::Connect;
             return ExportStep::Working;
+
+        case WorkPhase::OximetryDay:
+            return step_oximetry_day_locked();
 
         case WorkPhase::LoadInventory:
             return step_load_inventory_locked();
@@ -4523,7 +4516,8 @@ ExportStep SleepHqSyncEngine::step(bool yield_turn) {
     }
 
     const WorkPhase phase = phase_;
-    if (yield_turn && (phase == WorkPhase::NextFile || phase == WorkPhase::ProcessImport ||
+    if (yield_turn && (phase == WorkPhase::OximetryDay ||
+                       phase == WorkPhase::NextFile || phase == WorkPhase::ProcessImport ||
                        phase == WorkPhase::WaitImport || phase == WorkPhase::FetchImport)) {
         client_.disconnect();
         status_.state = SleepHqSyncState::Paused;

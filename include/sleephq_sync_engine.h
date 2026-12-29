@@ -144,6 +144,7 @@ private:
     enum class WorkPhase : uint8_t {
         Idle,
         Connect,
+        OximetryDay,
         LoadInventory,
         LoadDatalogDay,
         ReadIdentification,
@@ -294,6 +295,7 @@ private:
 
     // run lifecycle
     bool begin_run_locked(uint32_t now_ms);
+    ExportStep step_oximetry_day_locked();
     ExportStep step_load_inventory_locked();
     void next_oximetry_source_locked();
     ExportStep step_load_datalog_day_locked();
