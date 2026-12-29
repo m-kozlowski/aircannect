@@ -16,6 +16,7 @@ constexpr char DeltaHeader[] = "ACEWIN02";
 constexpr char DeltaRleHeader[] = "ACEWIN03";
 constexpr size_t SpanHeaderBytes = 12;
 constexpr size_t RingBytes = 16 * 1024;
+constexpr size_t EncodedReadBatch = 4 * 1024;
 constexpr uint32_t ConsumerTimeoutMs = 60000;
 
 }  // namespace
@@ -104,7 +105,11 @@ bool ReportEdfWindowService::start(StorageReadPort &port) {
 
     output_->bytes_ = LargeByteBuffer::allocate_shared(RingBytes);
     if (!output_->bytes_) return finish(State::Failed);
-    output_->transfer.bind(output_->bytes_->data(), RingBytes);
+
+    // Never wait for more bytes than ready() can leave in the ring
+    // while still admitting a whole worst-case record.
+    const size_t batch = request_.encoded() ? std::min(EncodedReadBatch, RingBytes - record_bytes_) : 1;
+    output_->transfer.bind(output_->bytes_->data(), RingBytes, batch);
 
     if (request_.packed_bytes) {
         packed_plan_ = plan.plan;

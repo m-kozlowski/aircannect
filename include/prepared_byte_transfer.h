@@ -30,9 +30,9 @@ public:
     PreparedByteTransfer &operator=(const PreparedByteTransfer &) = delete;
 
     // producer
-    // Each transfer is one-shot; bind only attaches its ring storage. Callers
-    // must use a fresh transfer rather than reusing one after completion.
-    void bind(uint8_t *storage, size_t capacity);
+    // One-shot: binding storage does not reset cancellation. A producer
+    // opting into batching must leave room for its next indivisible write.
+    void bind(uint8_t *storage, size_t capacity, size_t read_batch = 1);
     uint8_t *write_span(size_t &length) { return ring_.write_span(length); }
     bool commit_write(size_t length);
     size_t readable() const { return ring_.readable(); }
@@ -67,6 +67,7 @@ public:
     bool cancel_requested() const;
 
 private:
+    bool batch_ready() const;
     void arm(const std::shared_ptr<PreparedReadSignal> &signal, uint32_t generation) override;
     void notify_reader();
 
@@ -74,6 +75,7 @@ private:
     std::shared_ptr<PreparedReadSignal> signal_;
     std::atomic<uint32_t> waiting_{0};
     PreparedByteRing ring_;
+    size_t read_batch_ = 1;
     std::atomic<uint32_t> consumed_{0};
     std::atomic<uint32_t> consumer_activity_ms_{0};
     std::atomic<bool> consumer_attached_{false};

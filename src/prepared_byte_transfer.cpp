@@ -2,13 +2,20 @@
 
 namespace aircannect {
 
-void PreparedByteTransfer::bind(uint8_t *storage, size_t capacity) {
+void PreparedByteTransfer::bind(uint8_t *storage, size_t capacity, size_t read_batch) {
+    read_batch_ = read_batch;
     ring_.bind(storage, capacity);
+}
+
+bool PreparedByteTransfer::batch_ready() const {
+    // The first read must be able to start HTTP even with a short record.
+    const size_t bytes = readable();
+    return bytes && (bytes >= read_batch_ || !consumed());
 }
 
 bool PreparedByteTransfer::commit_write(size_t length) {
     if (!ring_.commit_write(length)) return false;
-    if (length) notify_reader();
+    if (length && (read_batch_ <= 1 || batch_ready())) notify_reader();
     return true;
 }
 
@@ -16,7 +23,7 @@ void PreparedByteTransfer::arm(const std::shared_ptr<PreparedReadSignal> &signal
                                uint32_t generation) {
     if (!signal_) signal_ = signal;
     waiting_.exchange(generation, std::memory_order_acq_rel);
-    if (readable() || producer_done()) notify_reader();
+    if (batch_ready() || producer_done()) notify_reader();
 }
 
 void PreparedByteTransfer::notify_reader() {
@@ -43,7 +50,10 @@ PreparedByteRead PreparedByteTransfer::read(uint8_t *buffer, size_t max_length,
     // Observe completion before reading: its release publishes the final bytes.
     // An empty read followed by a newly published completion is not EOF.
     const bool producer_finished = producer_done();
-    result.bytes = ring_.read(buffer, max_length);
+    if (producer_finished || read_batch_ <= 1 || batch_ready()) {
+        result.bytes = ring_.read(buffer, max_length);
+    }
+
     if (result.bytes > 0) {
         consumed_.store(consumed + static_cast<uint32_t>(result.bytes),
                         std::memory_order_release);
