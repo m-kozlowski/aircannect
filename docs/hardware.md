@@ -150,6 +150,10 @@ available, and a second page of current respiratory values. BOOT and PLUS move
 between pages. PWR toggles the backlight on a short press and starts or stops
 therapy on a long press. The touchscreen is not used.
 
+The LCD and the System card on the Dashboard show the estimated battery level
+or a charging indicator. This profile assumes a battery is installed, so a
+board running on USB alone can still show a level.
+
 To add CAN, a custom environment can extend this profile, remove its
 inherited `-DAC_CAN_ENABLED=0` with `build_unflags`, then set
 `AC_CAN_ENABLED=1`, `AC_CAN_TX_GPIO`, and `AC_CAN_RX_GPIO` after an external

@@ -1333,6 +1333,8 @@
   "state.subscribed": "Subscribed",
   "status.api_error": "API error",
   "status.api_unavailable": "API unavailable",
+  "status.battery": "Battery about {percent}%",
+  "status.battery_charging": "Battery charging",
   "status.auto_download": "Download recordings",
   "status.autoconnect": "Auto-connect",
   "status.import_recordings": "Download recordings from oximeter",

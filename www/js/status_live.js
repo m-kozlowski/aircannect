@@ -75,6 +75,25 @@
       element.appendChild(wrapper);
     }
 
+    function setBattery(battery) {
+      const indicator = document.getElementById("systemBattery");
+      indicator.hidden = !battery;
+      if (!battery) return;
+
+      const {percent, charging} = battery;
+      indicator.classList.toggle("charging", charging);
+      if (!charging) {
+        document.getElementById("batteryLevel").setAttribute("width", 17 * percent / 100);
+        AirCANnect.ui.text("batteryPercent", percent + "%");
+      }
+
+      const label = charging
+        ? AirCANnect.i18n.message("status.battery_charging")
+        : AirCANnect.i18n.message("status.battery", {percent});
+      AirCANnect.i18n.text(indicator, label, "title");
+      AirCANnect.i18n.text(indicator, label, "aria-label");
+    }
+
     function fmtIsoMinute(value, ageMs) {
       value = String(value || "");
       if (!value) return "";
@@ -613,6 +632,7 @@
       AirCANnect.ui.text("heap", AirCANnect.i18n.join(memory));
       AirCANnect.ui.text("uptime", AirCANnect.i18n.message("status.uptime", {duration: fmtUp(data.uptime || 0)}));
       setWifiTop(data);
+      setBattery(data.battery);
       AirCANnect.ui.text("productName", data.device_name || AirCANnect.i18n.message("status.resmed_device"));
       AirCANnect.ui.text("serial", data.serial);
       AirCANnect.ui.text("firmware", fmtFirmware(data.software_id || data.application));

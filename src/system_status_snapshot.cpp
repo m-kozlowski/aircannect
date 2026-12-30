@@ -71,6 +71,7 @@ SystemStatusSnapshot collect_system_status(
 
     // Periodic presentation does not use largest-block sizes.
     out.memory = Memory::status(false);
+    out.battery = board_battery_status();
     if (service_pending_work) service_pending_work();
 
     out.storage = collect_storage_status_snapshot();

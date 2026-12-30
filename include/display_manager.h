@@ -55,12 +55,11 @@ private:
     void render_idle_dashboard(const DisplaySnapshot &snapshot, uint8_t part);
     void render_idle_latest(const DisplaySnapshot &snapshot, uint8_t part);
     void render_idle_period(const DisplaySnapshot &snapshot, uint8_t part);
-    void render_therapy(const DisplaySnapshot &snapshot,
-                        uint8_t page, uint8_t count);
+    void render_therapy(const DisplaySnapshot &snapshot, uint8_t page);
     void render_therapy_primary(const DisplaySnapshot &snapshot);
     void render_therapy_metrics(const DisplaySnapshot &snapshot);
     void render_therapy_detail(const DisplaySnapshot &snapshot, uint8_t part);
-    void draw_page_indicator(uint8_t page, uint8_t count);
+    void draw_footer(const DisplaySnapshot &snapshot, uint8_t page, uint8_t count);
     void draw_status_page(const char *title, uint16_t title_color,
                           uint8_t title_size, const StatusRow *rows,
                           uint8_t count, uint8_t part, bool pair_exports = false);

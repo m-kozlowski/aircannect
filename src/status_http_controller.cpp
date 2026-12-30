@@ -58,6 +58,16 @@ bool build_status_json(LargeTextBuffer &json,
     json_add_int(json, "heap", static_cast<long>(mem.heap_free));
     json_add_bool(json, "psram_available", mem.psram_available);
     json_add_int(json, "psram_free", static_cast<long>(mem.psram_free));
+
+    if (snap.battery.millivolts) {
+        json += ",\"battery\":{";
+        json_add_int(json, "millivolts", snap.battery.millivolts, false);
+        if (snap.battery.percent >= 0) json_add_int(json, "percent", snap.battery.percent);
+        else json += ",\"percent\":null";
+        json_add_bool(json, "charging", snap.battery.charging);
+        json += '}';
+    }
+
     json_add_string(json, "storage_state",
                     Storage::state_name(storage.state));
     json_add_uint64(json, "storage_total", storage.total_bytes);

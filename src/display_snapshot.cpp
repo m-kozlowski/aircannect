@@ -134,6 +134,7 @@ DisplaySnapshot compose_display_snapshot(
     out.aerivue = display_state(exports.endpoint(ExportEndpoint::Aerivue));
     out.breathingroom = display_state(exports.endpoint(ExportEndpoint::BreathingRoom));
 
+    out.battery = system.battery;
     out.storage_low_space = system.storage_low_space;
     out.storage_free_mib = system.storage.free_bytes / (1024 * 1024);
 

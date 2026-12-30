@@ -185,6 +185,7 @@ struct DisplayManager::Field {
     int16_t width = 0;
     int16_t height = 0;
     uint16_t background = COLOR_BACKGROUND;
+    int8_t battery_fill = -1;
     Text text[2];
 
     bool same_layout(const Field &other) const {
@@ -194,7 +195,8 @@ struct DisplayManager::Field {
     }
 
     bool same_content(const Field &other) const {
-        return text[0].equals(other.text[0]) &&
+        return battery_fill == other.battery_fill &&
+               text[0].equals(other.text[0]) &&
                text[1].equals(other.text[1]);
     }
 };
@@ -527,23 +529,69 @@ void DisplayManager::render(const DisplaySnapshot &snapshot, bool force) {
     const uint8_t page = (snapshot.therapy_active
         ? therapy_page_.load() : idle_page_.load()) % count;
 
-    if (snapshot.therapy_active) render_therapy(snapshot, page, count);
+    if (snapshot.therapy_active) render_therapy(snapshot, page);
     else render_idle(snapshot, page);
-
-    if (snapshot.storage_low_space) {
-        char text[24];
-        snprintf(text, sizeof(text), "SD LOW %luM",
-                 static_cast<unsigned long>(snapshot.storage_free_mib));
-        const int16_t margin = device_->width() / 20;
-        draw_text(margin, device_->height() - 10,
-                  device_->width() - margin * 2 - 24,
-                  text, COLOR_PENDING, 1);
-    }
+    draw_footer(snapshot, page, count);
 
     flush_fields(force || state.therapy != snapshot.therapy_active ||
                  state.page != page);
     state.therapy = snapshot.therapy_active;
     state.page = page;
+}
+
+void DisplayManager::draw_footer(const DisplaySnapshot &snapshot,
+                                 uint8_t page, uint8_t count) {
+    const int16_t margin = device_->width() / 20;
+    const int16_t footer_y = device_->height() - 10;
+    int16_t left = margin;
+    int16_t right = device_->width() - margin;
+    if (count > 1) {
+        char text[8];
+        snprintf(text, sizeof(text), "%u/%u", static_cast<unsigned>(page + 1),
+                 static_cast<unsigned>(count));
+
+        const int16_t width = strlen(text) * 6;
+        draw_text(right - width, footer_y, width, text, COLOR_MUTED, 1);
+        right -= width + 6;
+    }
+
+    char notice[24] = {};
+    if (snapshot.storage_low_space) {
+        snprintf(notice, sizeof(notice), "SD LOW %luM",
+                 static_cast<unsigned long>(snapshot.storage_free_mib));
+    }
+
+    constexpr int16_t icon = 20;
+    constexpr int16_t width = icon + 4 * 6;  // Gauge and "100%" or "CHG"
+    const int16_t available = right - left - static_cast<int16_t>(strlen(notice) * 6);
+    if (snapshot.battery.millivolts && available >= icon + 6) {
+        // On narrow screens the SD warning takes priority over the reading.
+        Field &field = next_field();
+        field.x = left;
+        field.y = footer_y;
+        field.width = available >= width + 6 ? width : icon;
+        field.height = 8;
+
+        if (snapshot.battery.charging) {
+            field.battery_fill = 0;
+            field.text[0].set(icon, 0, field.width == width ? "CHG" : "", COLOR_READY, 1);
+            field.text[1].set(4, 0, "+", COLOR_READY, 1);
+        } else {
+            field.battery_fill = (snapshot.battery.percent + 5) / 10;
+
+            char text[6];
+            snprintf(text, sizeof(text), "%u%%",
+                     static_cast<unsigned>(snapshot.battery.percent));
+
+            field.text[0].set(icon, 0, field.width == width ? text : "", COLOR_TEXT, 1);
+        }
+
+        left += field.width + 6;
+    }
+
+    if (snapshot.storage_low_space) {
+        draw_text(left, footer_y, right - left, notice, COLOR_PENDING, 1);
+    }
 }
 
 void DisplayManager::render_idle(const DisplaySnapshot &snapshot,
@@ -553,8 +601,6 @@ void DisplayManager::render_idle(const DisplaySnapshot &snapshot,
     if (section == 1) render_idle_latest(snapshot, part);
     else if (section == 2) render_idle_period(snapshot, part);
     else render_idle_dashboard(snapshot, part);
-
-    draw_page_indicator(page, idle_page_count());
 }
 
 uint8_t DisplayManager::idle_page_count() const {
@@ -701,13 +747,11 @@ void DisplayManager::draw_status_page(const char *title, uint16_t title_color,
 }
 
 void DisplayManager::render_therapy(const DisplaySnapshot &snapshot,
-                                    uint8_t page, uint8_t count) {
+                                    uint8_t page) {
     if (compact_layout_ && page == 1) render_therapy_metrics(snapshot);
     else if (page > 0) {
         render_therapy_detail(snapshot, compact_layout_ ? page - 2 : 0);
     } else render_therapy_primary(snapshot);
-
-    draw_page_indicator(page, count);
 }
 
 void DisplayManager::render_therapy_primary(
@@ -883,19 +927,6 @@ void DisplayManager::render_therapy_detail(
     }
 }
 
-void DisplayManager::draw_page_indicator(uint8_t page, uint8_t count) {
-    if (count < 2) return;
-
-    char text[8] = {};
-    snprintf(text, sizeof(text), "%u/%u",
-             static_cast<unsigned>(page + 1),
-             static_cast<unsigned>(count));
-    const int16_t width = device_->width();
-    const int16_t text_width = static_cast<int16_t>(strlen(text) * 6);
-    draw_text(width - width / 20 - text_width, device_->height() - 10,
-              text_width, text, COLOR_MUTED, 1);
-}
-
 DisplayManager::Field &DisplayManager::next_field() {
     RenderState &state = *render_state_;
     assert(state.count < RenderState::MAX_FIELDS);
@@ -924,6 +955,17 @@ void DisplayManager::flush_fields(bool full) {
         if (!full || field.background != COLOR_BACKGROUND) {
             device_->fill_rect(field.x, field.y, field.width,
                                field.height, field.background);
+        }
+
+        if (field.battery_fill >= 0) {
+            const uint16_t color = field.text[0].color;
+            device_->fill_rect(field.x, field.y, 14, 8, color);
+            device_->fill_rect(field.x + 14, field.y + 2, 2, 4, color);
+            device_->fill_rect(field.x + 1, field.y + 1, 12, 6, field.background);
+
+            if (field.battery_fill) {
+                device_->fill_rect(field.x + 2, field.y + 2, field.battery_fill, 4, color);
+            }
         }
 
         for (const Field::Text &text : field.text) {

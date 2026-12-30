@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "board_power.h"
 #include "report_catalog_summary.h"
 
 namespace aircannect {
@@ -62,6 +63,7 @@ struct DisplaySnapshot {
     DisplayExportState aerivue = DisplayExportState::Disabled;
     DisplayExportState breathingroom = DisplayExportState::Disabled;
 
+    BoardBatteryStatus battery;
     bool storage_low_space = false;
     uint32_t storage_free_mib = 0;
 

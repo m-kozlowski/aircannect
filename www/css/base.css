@@ -436,6 +436,20 @@
       transform: translateY(-2px) rotate(45deg);
     }
 
+    .system-battery:not([hidden]) {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      white-space: nowrap;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .system-battery.charging #batteryLevel,
+    .system-battery.charging #batteryPercent,
+    .system-battery:not(.charging) .charge { display: none; }
+    .system-battery.charging { color: var(--accent); }
+
     .subsystem-head { flex-wrap: wrap; }
 
     .card-status {

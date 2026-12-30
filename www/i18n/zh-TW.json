@@ -1295,6 +1295,8 @@
   "state.subscribed": "已訂閱",
   "status.api_error": "API 錯誤",
   "status.api_unavailable": "API 無法使用",
+  "status.battery": "電池電量約 {percent}%",
+  "status.battery_charging": "電池充電中",
   "status.auto_download": "下載記錄",
   "status.autoconnect": "自動連線",
   "status.ble_off": "BLE 關閉",

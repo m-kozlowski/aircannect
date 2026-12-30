@@ -1345,6 +1345,8 @@
   "state.subscribed": "Subskrypcja aktywna",
   "status.api_error": "Błąd API",
   "status.api_unavailable": "API niedostępne",
+  "status.battery": "Poziom akumulatora około {percent}%",
+  "status.battery_charging": "Trwa ładowanie akumulatora",
   "status.auto_download": "Pobieraj nagrania",
   "status.autoconnect": "Autołączenie",
   "status.import_recordings": "Pobieraj nagrania z pulsoksymetru",

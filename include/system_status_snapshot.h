@@ -84,6 +84,7 @@ struct SystemStatusSnapshot {
     // Registry-owned tag with static lifetime, also used for WebUI bootstrap.
     const char *ui_language = "auto";
     MemoryStatus memory;
+    BoardBatteryStatus battery;
     StorageStatus storage;
     bool storage_low_space = false;
     bool storage_browser_paused = false;

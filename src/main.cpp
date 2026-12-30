@@ -2054,6 +2054,7 @@ void loop() {
     // Session and EDF capture
     session_manager.poll(as11_device_service.state(), now_ms);
 
+    board_power_poll(now_ms);
     local_inputs.poll(now_ms);
     poll_scheduled_actions(now_ms);
     drain_can_rx();
