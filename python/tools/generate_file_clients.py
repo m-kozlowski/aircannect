@@ -134,31 +134,41 @@ def fetch_upstream_archive(name, commit):
     return archive_dir
 
 
+def submodule_revision(path):
+    if run(["git", "status", "--porcelain", "--untracked-files=normal"], cwd=path):
+        fail(f"{path.relative_to(PROJECT_DIR).as_posix()} has local changes")
+    return run(["git", "rev-parse", "HEAD"], cwd=path)
+
+
 def upstream(name, commit):
-    path = PROJECT_DIR / "third_party" / name
-    if not git_repo_available(path):
-        if source_available(path):
-            return path, f"tree:{hash_tree(path)}"
-        if not git_repo_available(PROJECT_DIR):
-            path = fetch_upstream_archive(name, commit)
-            return path, f"archive:{commit}:{hash_tree(path)}"
+    relative = f"third_party/{name}"
+    path = PROJECT_DIR / relative
+    revision = None
+    if git_repo_available(path):
+        revision = submodule_revision(path)
+    elif source_available(path):
+        return path, f"tree:{hash_tree(path)}"
+    elif not git_repo_available(PROJECT_DIR):
+        path = fetch_upstream_archive(name, commit)
+        return path, f"archive:{commit}:{hash_tree(path)}"
+
+    if revision != commit:
+        # Submodule update checks out the gitlink in the parent index.
+        indexed = run(["git", "rev-parse", "--verify", f":{relative}"], cwd=PROJECT_DIR)
+        if indexed != commit:
+            fail(f"{relative} is pinned to {indexed} in the Git index, expected {commit}")
 
         diagnostics = []
-        update = ["git", "submodule", "update", "--init"]
-        for args in (["--", f"third_party/{name}"], ["--recursive"]):
-            result = run_completed(update + args, cwd=PROJECT_DIR,
-                                   diagnostics=diagnostics)
-            if result.returncode == 0:
-                break
-        if not git_repo_available(path, diagnostics):
-            fail(f"{name} auto-init failed\n" + "\n".join(diagnostics))
+        result = run_completed(
+            ["git", "submodule", "update", "--init", "--checkout", "--", relative],
+            cwd=PROJECT_DIR, diagnostics=diagnostics)
+        if result.returncode or not git_repo_available(path, diagnostics):
+            fail(f"{relative} update failed\n" + "\n".join(diagnostics))
 
-    if run(["git", "status", "--porcelain"], cwd=path):
-        fail(f"third_party/{name} has local changes")
-    revision = run(["git", "rev-parse", "HEAD"], cwd=path)
-    if revision != commit:
-        fail(f"third_party/{name} is at {revision}, expected {commit}. "
-             f"Run git submodule update --init -- third_party/{name}")
+        revision = submodule_revision(path)
+        if revision != commit:
+            fail(f"{relative} is at {revision} after update, expected {commit}")
+
     return path, "git:" + revision
 
 
