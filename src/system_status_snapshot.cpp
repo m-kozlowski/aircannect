@@ -72,7 +72,12 @@ SystemStatusSnapshot collect_system_status(
     // Periodic presentation does not use largest-block sizes.
     out.memory = Memory::status(false);
     if (service_pending_work) service_pending_work();
+
     out.storage = collect_storage_status_snapshot();
+    out.storage_browser_paused = StorageService::storage_availability(
+        StorageAdmissionKind::BrowserRead, out.storage.mounted) ==
+        StorageAdmissionResult::BrowserPausedForTherapy;
+
     (void)StorageService::try_edf_overview_snapshot(cached_edf_overview);
     out.edf = cached_edf_overview;
     if (service_pending_work) service_pending_work();

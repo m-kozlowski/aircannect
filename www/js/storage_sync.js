@@ -8,6 +8,7 @@
     let storageNextOffset = null;
     let storageListController = null;
     let storageRefreshOnOpen = false;
+    let storageBrowserPaused = false;
     let storageOperationData = null;
     let storageUsbState = "local";
     let storageUsbRequestPending = false;
@@ -119,6 +120,7 @@
 
     function storageSelectionUi() {
       const selected = storageSelectedNames.size;
+      const browserBlocked = storageBrowserPaused || storageUsbState !== "local";
       const storageJobBusy = storageArchiveBusy || storageDeleteBusy ||
         storageRenameBusy || storageUploadBusy || storageUsbState !== "local";
       const exportBusy = Object.values(destinations).some(target => target.busy);
@@ -151,7 +153,7 @@
           i18n.message("ui.delete.selected"));
       }
       const uploadBtn = document.getElementById("storageUploadBtn");
-      if (uploadBtn) uploadBtn.disabled = storageJobBusy || exportBusy;
+      if (uploadBtn) uploadBtn.disabled = storageBrowserPaused || storageJobBusy || exportBusy;
       for (const [id, unavailable] of [
         ["storageUpBtn", storagePath === "/"],
         ["storagePrevBtn", storageOffset <= 0],
@@ -159,7 +161,7 @@
         ["storageRefreshBtn", false],
       ]) {
         const button = document.getElementById(id);
-        if (button) button.disabled = storageUsbState !== "local" || unavailable;
+        if (button) button.disabled = browserBlocked || unavailable;
       }
       for (const target of Object.values(destinations)) {
         const blocked = endpointBusy || !target.configured;
@@ -330,9 +332,37 @@
       storageSelectionUi();
     }
 
+    function updateStorageAccess() {
+      const local = storageUsbState === "local";
+      document.getElementById("storageTherapyMsg").classList.toggle("warn",
+        local && storageBrowserPaused);
+
+      if (!local || storageBrowserPaused) {
+        storageListController?.abort();
+        clearStorageListing();
+        storageSetBadge(local ? i18n.message("ui.therapy") : "USB", "warn");
+      } else {
+        storageRefreshOnOpen = true;
+        refreshStorageIfVisible();
+      }
+    }
+
+    function refreshStorageIfVisible() {
+      if (!storageRefreshOnOpen || document.hidden || !AirCANnect.pages.isActive("storage")) return;
+
+      storageRefreshOnOpen = false;
+      loadStorageList(true);
+    }
+
+    function applyStorageBrowserPause(paused) {
+      if (typeof paused !== "boolean" || paused === storageBrowserPaused) return;
+      storageBrowserPaused = paused;
+      if (storageUsbState === "local") updateStorageAccess();
+    }
+
     async function loadStorageList(reset, result = null) {
       if (result) AirCANnect.ui.message("storageMsg", result.text, result.ok, true);
-      if (storageUsbState !== "local") return;
+      if (storageBrowserPaused || storageUsbState !== "local") return;
       storageListController?.abort();
       const controller = new AbortController();
       storageListController = controller;
@@ -348,6 +378,11 @@
         else AirCANnect.ui.clearMessage("storageMsg");
       } catch (error) {
         if (controller.signal.aborted) return;
+        if (error.message === "storage_therapy_active") {
+          applyStorageBrowserPause(true);
+          return;
+        }
+
         storageSetBadge(i18n.message("status.unavailable"), "bad");
         const detail = i18n.error(error);
         AirCANnect.ui.message("storageMsg",
@@ -1070,15 +1105,8 @@
       if (usb.error) AirCANnect.ui.message("storageUsbMsg", usb.error, false, true);
       else AirCANnect.ui.clearMessage("storageUsbMsg");
 
-      if (previous !== storageUsbState && storageUsbState !== "local") {
-        storageListController?.abort();
-        clearStorageListing();
-        storageSetBadge("USB", "warn");
-      }
+      if (previous !== storageUsbState) updateStorageAccess();
       storageSelectionUi();
-      if (previous !== "local" && storageUsbState === "local") {
-        if (AirCANnect.pages.isActive("storage")) loadStorageList(true);
-      }
     }
 
     async function storageSetUsb(enabled) {
@@ -1242,6 +1270,7 @@
       renderEdfOverview(AirCANnect.snapshots.read("status").data);
       loadExportStatus(refresh);
     });
+    document.addEventListener("visibilitychange", refreshStorageIfVisible);
     AirCANnect.pages.onLeave("storage", () => storageListController?.abort());
     AirCANnect.pages.onLoad("storage", (refresh) => {
       const path = new URLSearchParams(location.hash.split("?")[1]).get("path") || "/";
@@ -1250,8 +1279,8 @@
         clearStorageListing();
       }
       document.getElementById("storagePath").value = path;
-      loadStorageList(refresh || storageRefreshOnOpen);
-      storageRefreshOnOpen = false;
+      if (storageRefreshOnOpen) refreshStorageIfVisible();
+      else loadStorageList(refresh);
       loadExportStatus(false);
     });
     AirCANnect.events.subscribe("exports", (data) => {
@@ -1263,6 +1292,7 @@
     AirCANnect.events.subscribe(
       "storage_operation", applyStorageOperationSnapshot);
     AirCANnect.snapshots.subscribe("status", (status) => {
+      applyStorageBrowserPause(status.storage_browser_paused);
       renderEdfOverview(status);
       for (const target of Object.values(destinations)) {
         const data = target.lastStatus;

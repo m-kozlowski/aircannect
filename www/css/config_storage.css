@@ -386,6 +386,8 @@
       min-height: 34px;
     }
 
+    #storageTherapyMsg.warn ~ :is(#storageUsbRow, .storage-toolbar,
+        .storage-selection-bar, .storage-list, .btns),
     #storageUsbRow[hidden],
     .storage-upload-progress[hidden] {
       display: none;

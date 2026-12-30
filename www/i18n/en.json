@@ -1378,6 +1378,7 @@
   "storage.archive_failed": "Archive failed",
   "storage.archive_ready": "Archive ready",
   "storage.authentication_failed": "Authentication failed",
+  "storage.browsing_paused": "File browsing is paused during therapy. This folder will refresh automatically when therapy ends.",
   "storage.building": "Building {done}/{total}{percent}",
   "storage.checked": "Checked{when}; files: {count}",
   "storage.checked_count": "{label}{when} (files: {count})",

@@ -86,6 +86,7 @@ struct SystemStatusSnapshot {
     MemoryStatus memory;
     StorageStatus storage;
     bool storage_low_space = false;
+    bool storage_browser_paused = false;
     EdfRecordingOverviewSnapshot edf;
     bool edf_storage_blocked = false;
     char edf_storage_error[96] = {};

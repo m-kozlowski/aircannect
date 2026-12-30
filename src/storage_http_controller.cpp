@@ -837,8 +837,9 @@ void send_storage_list_page(AsyncWebServerRequest *request,
     const StorageDirectorySnapshot *snapshot, const char *error,
     size_t offset, size_t limit, bool reverse) {
     if (error[0] || !snapshot) {
-        const int code = strcmp(error, "storage_busy") == 0
-            ? 409
+        const bool busy = strcmp(error, "storage_busy") == 0 ||
+                          strcmp(error, "storage_therapy_active") == 0;
+        const int code = busy ? 409
             : (strcmp(error, "not_found") == 0 ||
                strcmp(error, "not_directory") == 0 ? 404 : 503);
         char body[128] = {};

@@ -1338,6 +1338,7 @@
   "storage.archive_failed": "封存失敗",
   "storage.archive_ready": "封存就緒",
   "storage.authentication_failed": "驗證失敗",
+  "storage.browsing_paused": "治療期間暫停瀏覽檔案。治療結束後，此資料夾會自動重新整理。",
   "storage.building": "正在建置 {done}/{total}{percent}",
   "storage.checked": "已檢查{when}；檔案數：{count}",
   "storage.checked_count": "{label}{when} (檔案數：{count})",

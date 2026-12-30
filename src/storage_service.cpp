@@ -3551,19 +3551,19 @@ StorageWorkloadSnapshot workload_snapshot() {
     return out;
 }
 
+StorageAdmissionResult storage_availability(StorageAdmissionKind kind, bool mounted) {
+    return storage_request_availability(
+        kind, mounted, storage_therapy_active.load(std::memory_order_acquire),
+        capture_paused.load());
+}
+
 StorageAdmissionResult storage_request_admission(
     StorageAdmissionKind kind) {
     if (StorageUsb::suspended()) return StorageAdmissionResult::Busy;
 
-    const bool recovery_access = capture_paused.load() &&
-        (kind == StorageAdmissionKind::BrowserRead ||
-         kind == StorageAdmissionKind::BrowserDownload ||
-         kind == StorageAdmissionKind::Maintenance);
     const StorageAdmissionResult availability =
-        storage_request_availability(
-            Storage::mounted(),
-            storage_therapy_active.load(std::memory_order_acquire) &&
-                !recovery_access);
+        storage_availability(kind, Storage::mounted());
+
     if (availability != StorageAdmissionResult::Accepted) {
         return availability;
     }

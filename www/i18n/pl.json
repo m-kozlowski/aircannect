@@ -1390,6 +1390,7 @@
   "storage.archive_failed": "Tworzenie archiwum nie powiodło się",
   "storage.archive_ready": "Archiwum gotowe",
   "storage.authentication_failed": "Uwierzytelnianie nie powiodło się",
+  "storage.browsing_paused": "Przeglądanie plików jest wstrzymane na czas terapii. Po jej zakończeniu katalog odświeży się automatycznie.",
   "storage.building": "Tworzenie {done}/{total}{percent}",
   "storage.checked": "Sprawdzono{when}; pliki: {count}",
   "storage.checked_count": "{label}{when} (pliki: {count})",
