@@ -15,8 +15,8 @@ from library_patches import apply_patches, patch_files
 env = DefaultEnvironment()
 PROJECT_DIR = Path(env["PROJECT_DIR"]).resolve()
 
-LIBSMB2_COMMIT = "b1b3887993e0cee5242d7fdebc116a0578bf29b8"
-LIBNFS_COMMIT = "18c5c73ee88bb7dc8da0d55dc95164bb77e49dc6"
+LIBSMB2_COMMIT = "40a99d7c83c9cc0e85d94eb42fa462041abf1d0f"
+LIBNFS_COMMIT = "5c48d277783073a1be5aa3ce8ff1ca9a690c20a0"
 
 
 def fail(message):

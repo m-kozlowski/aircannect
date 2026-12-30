@@ -1,6 +1,6 @@
 {
   "name": "libsmb2",
-  "version": "6.1.0",
+  "version": "6.3.2",
   "description": "SMB2/3 client library for ESP32",
   "keywords": "smb, smb2, smb3, cifs, network",
   "repository": {

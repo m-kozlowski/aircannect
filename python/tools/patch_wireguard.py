@@ -1,4 +1,4 @@
-"""Build the patched esp_wireguard platform source without editing its install."""
+"""Build the patched WireGuard platform source without editing its install."""
 
 from library_patches import build_patched_source
 
@@ -9,4 +9,4 @@ def build_source(env, node):
 
 if "Import" in globals():
     Import("env")
-    env.AddBuildMiddleware(build_source, "*/esp_wireguard/src/wireguard-platform.c")
+    env.AddBuildMiddleware(build_source, "*/wireguard/src/wireguard-platform.c")

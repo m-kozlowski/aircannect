@@ -1,6 +1,6 @@
 {
   "name": "libnfs",
-  "version": "6.0.2",
+  "version": "8.1.0",
   "description": "Asynchronous NFSv3 RPC client for ESP32",
   "repository": {
     "type": "git",
