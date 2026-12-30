@@ -51,7 +51,7 @@ def home_markdown(readme: str) -> str:
 
 
 def render_home(out: Path, repo: str) -> str:
-    parser = MarkdownIt("commonmark", {"html": False})
+    parser = MarkdownIt("commonmark")
     tokens = parser.parse(home_markdown((PROJECT_DIR / "README.md").read_text()))
     for block in tokens:
         for token in block.children or ():
@@ -92,7 +92,9 @@ def build(tag: str, release_dir: Path, vendor: Path, out: Path) -> None:
     assets = out / "assets"
     assets.mkdir()
     shutil.copyfile(PAGES / "site.css", assets / "site.css")
-    shutil.copyfile(PROJECT_DIR / "www/img/favicon.png", assets / "favicon.png")
+    shutil.copytree(PROJECT_DIR / "www/icons", assets / "icons")
+    shutil.copy(PROJECT_DIR / "www/img/aircannect-logo-header.svg", assets)
+    shutil.copytree(PROJECT_DIR / "docs/branding", out / "docs/branding")
 
     install = out / "install"
     images = install / tag
@@ -124,14 +126,15 @@ def build(tag: str, release_dir: Path, vendor: Path, out: Path) -> None:
 
     template = Template((PAGES / "layout.html").read_text())
     links = {"tag": escape(tag), "repo": escape(repo), "release": escape(release)}
-    home = template.substitute(links, title="AirCANnect", content=render_home(out, repo),
-                               page="home", root="./", install_current="")
+    home = template.substitute(
+        links, title="AirCANnect", content=render_home(out, repo), page="home",
+        root="./", brand="icons/aircannect-icon.svg", install_current="")
     (out / "index.html").write_text(home)
 
     content = Template((PAGES / "install.html").read_text()).substitute(links, options="\n".join(options))
     (install / "index.html").write_text(template.substitute(
         links, title="USB installer · AirCANnect", content=content, page="install",
-        root="../", install_current='aria-current="page"'))
+        root="../", brand="aircannect-logo-header.svg", install_current='aria-current="page"'))
 
 
 if __name__ == "__main__":

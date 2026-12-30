@@ -151,10 +151,10 @@
       border-bottom: 1px solid var(--line);
     }
 
-    .brand h1 {
-      font-size: 24px;
-      color: var(--accent);
-      font-weight: 700;
+    .brand h1 img {
+      display: block;
+      width: 100%;
+      margin-bottom: 4px;
     }
 
     .brand small {

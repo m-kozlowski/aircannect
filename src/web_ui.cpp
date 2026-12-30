@@ -1389,14 +1389,16 @@ bool WebUI::register_routes(HttpRouteModule *const *route_modules,
 
     routes.on("/", HTTP_GET, send_ui);
     routes.on(AsyncURIMatcher::exact("/wizard"), HTTP_GET, send_ui);
-    for (const auto &asset : WEB_UI_LANGUAGES) {
+    for (const auto &asset : WEB_UI_ASSETS) {
         routes.on(
             AsyncURIMatcher::exact(asset.url), HTTP_GET,
-            [data = asset.data, size = asset.size](AsyncWebServerRequest *request) {
+            [file = &asset](AsyncWebServerRequest *request) {
                 auto *response = request->beginResponse(
-                    200, "application/json", data, size);
+                    200, file->media_type, file->data, file->size);
+
                 response->addHeader("Content-Encoding", "gzip");
-                response->addHeader("Cache-Control", "private, max-age=31536000, immutable");
+                response->addHeader("Cache-Control", file->immutable
+                    ? "private, max-age=31536000, immutable" : "private, max-age=86400");
                 request->send(response);
             });
     }

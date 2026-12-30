@@ -220,19 +220,29 @@ if os.path.exists(html_path):
         f"#define HTML_PAGE_GZ_SIZE {len(compressed)}\n\n" +
         byte_array("HTML_PAGE_GZ", compressed)
     )
-    if languages:
-        for index, data in enumerate(languages.values()):
-            header += "\n" + byte_array(f"WEB_LANGUAGE_{index}", data)
+    assets = [(url, "application/json", data, True) for url, data in languages.items()]
+    icon_types = {".png": "image/png", ".svg": "image/svg+xml"}
+    for path in sorted(Path(web_dir, "icons").glob("*")):
+        if path.suffix in icon_types:
+            data = gzip.compress(path.read_bytes(), compresslevel=9, mtime=0)
+            assets.append((f"/icons/{path.name}", icon_types[path.suffix], data, False))
+
+    if assets:
+        entries = []
+        for index, (url, media_type, data, immutable) in enumerate(assets):
+            name = f"WEB_ASSET_{index}"
+            header += "\n" + byte_array(name, data)
+            entries.append(
+                f'    {{{json.dumps(url)}, "{media_type}", {name}, sizeof({name}), '
+                f'{"true" if immutable else "false"}}},\n')
 
         header += (
-            "\nstruct WebUiLanguageAsset {\n"
-            "    const char *url;\n    const uint8_t *data;\n    size_t size;\n"
-            "};\nstatic const WebUiLanguageAsset WEB_UI_LANGUAGES[] = {\n"
+            "\nstruct WebUiAsset {\n"
+            "    const char *url;\n    const char *media_type;\n"
+            "    const uint8_t *data;\n    size_t size;\n    bool immutable;\n"
+            "};\nstatic const WebUiAsset WEB_UI_ASSETS[] = {\n"
         )
-        for index, url in enumerate(languages):
-            header += (f'    {{"{url}", WEB_LANGUAGE_{index}, '
-                       f'sizeof(WEB_LANGUAGE_{index})}},\n')
-        header += "};\n"
+        header += "".join(entries) + "};\n"
 
     output = Path(header_path)
     if not output.exists() or output.read_text(encoding="utf-8") != header:

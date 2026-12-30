@@ -5,13 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#13292a">
   <title>$title</title>
-  <link rel="icon" href="${root}assets/favicon.png">
+  <link rel="icon" type="image/png" sizes="180x180" href="${root}assets/icons/apple-touch-icon.png">
+  <link rel="icon" type="image/svg+xml" sizes="any" href="${root}assets/icons/aircannect-icon.svg">
+  <link rel="apple-touch-icon" sizes="180x180" href="${root}assets/icons/apple-touch-icon.png">
   <link rel="stylesheet" href="${root}assets/site.css">
 </head>
 <body>
   <header>
     <nav class="wrap" aria-label="Main navigation">
-      <a class="brand" href="${root}"><img src="${root}assets/favicon.png" alt="" width="32" height="32">AirCANnect</a>
+      <a class="brand" href="${root}"><img src="${root}assets/$brand" alt="AirCANnect" height="32"></a>
       <a href="$repo/blob/HEAD/docs/quickstart.md">Quickstart</a>
       <a href="$repo">GitHub</a>
       <a class="install-link" href="${root}install/" $install_current>USB installer</a>

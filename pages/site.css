@@ -5,6 +5,14 @@
   background: #f9fbfa;
   --link: #006c68;
 }
+@media (prefers-color-scheme: dark) {
+  :root:has(.home) {
+    color-scheme: dark;
+    color: #f5f7fa;
+    background: #10171b;
+    --link: #00d4aa;
+  }
+}
 * { box-sizing: border-box; }
 body { margin: 0; }
 .wrap { width: min(70rem, calc(100% - 3rem)); margin-inline: auto; }
@@ -16,13 +24,14 @@ nav, footer .wrap, .actions { display: flex; align-items: center; flex-wrap: wra
 nav { padding-block: .75rem; font-size: .94rem; font-weight: 600; }
 nav a { color: inherit; text-decoration: none; }
 nav a:hover { text-decoration: underline; }
-.brand { display: inline-flex; gap: .65rem; align-items: center; margin-right: auto; font-size: 1.05rem; }
+.brand { display: flex; margin-right: auto; }
 .install-link { border: 1px solid #80dad0; border-radius: 4px; color: #c5fff5; padding: .42rem .9rem; }
 main { padding-block: 2.75rem 3.5rem; }
 h1, h2 { line-height: 1.12; }
 h1 { margin: 0; font-size: 3.25rem; }
 h2 { font-size: 2rem; margin: 2rem 0 1.25rem; }
 h1 + p { font-size: 1.2rem; margin: .8rem 0; }
+.home h1 img { display: block; max-width: 100%; height: auto; }
 .home p:has(img) { margin: 1.6rem 0 2.5rem; }
 .home p img { width: 100%; height: auto; display: block; }
 .home > ul { padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1.5rem 2rem; list-style: none; }
@@ -49,8 +58,8 @@ footer span { margin-right: auto; font-weight: 650; }
 }
 @media (max-width: 36rem) {
   .wrap { width: calc(100% - 2rem); }
-  nav { gap: .65rem 1rem; }
-  .brand { flex-basis: 100%; }
+  nav { gap: .65rem; }
+  body:has(.install) .brand { flex-basis: 100%; }
   main { padding-block: 1.7rem 2rem; }
   h1 { font-size: 2.5rem; }
   .home > ul { grid-template-columns: 1fr; }

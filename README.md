@@ -1,5 +1,10 @@
 <!-- pages:home:start -->
-# AirCANnect
+<h1 id="aircannect">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/branding/aircannect-logo-dark-bg.svg">
+    <img src="docs/branding/aircannect-logo-light-bg.svg" alt="AirCANnect" width="320">
+  </picture>
+</h1>
 
 ESP32 bridge for ResMed AirSense 11 / AirCurve 11 / AirMini CPAP.
 Gets every night's therapy and oximetry data into OSCAR, SleepHQ, Aerivue
