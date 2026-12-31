@@ -37,6 +37,8 @@ h1 + p { font-size: 1.2rem; margin: .8rem 0; }
 .home > ul { padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1.5rem 2rem; list-style: none; }
 .home > ul > li { padding-top: .8rem; border-top: 2px solid #a4cbc2; }
 .home > ul > li > strong { font-size: 1.08rem; }
+.home li > a[name] { scroll-margin-top: 2rem; }
+.home li > a:target + strong { color: var(--link); }
 .home li ul { margin-top: .45rem; padding-left: 1.15rem; }
 .home li li { margin-bottom: .25rem; }
 .install h1 { font-size: 2.4rem; }
