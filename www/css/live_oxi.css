@@ -117,7 +117,7 @@
       height: 120px;
     }
 
-    .progress {
+    #p-ota .progress {
       display: none;
       height: 8px;
       border-radius: 999px;
