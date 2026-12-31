@@ -5,7 +5,7 @@
 
     let otaData = null;
     const uploadStorageKey = "aircannect.ota.pending";
-    let fileUpload = restoreFileUpload();
+    let pendingInstall = restoreInstall();
     let lastOtaEventId = "";
     const resmedOtaRate = {
       phase: "",
@@ -56,7 +56,7 @@
 
     function applyOtaSnapshot(data) {
       otaData = data;
-      observeFileUpload(data);
+      observeInstall(data);
       renderOta(data);
       return data;
     }
@@ -76,7 +76,7 @@
     }
 
     // Keep the expected partition in this tab across the automatic reload.
-    function restoreFileUpload() {
+    function restoreInstall() {
       try {
         const saved = JSON.parse(sessionStorage.getItem(uploadStorageKey));
         if (saved?.until > Date.now() && saved.boot_id && saved.upload_id && saved.partition) {
@@ -87,79 +87,83 @@
       return null;
     }
 
-    function rememberFileUpload({boot_id, upload_id, partition, wireSize}) {
+    function rememberInstall({boot_id, upload_id, partition, wireSize, method, messageId}) {
       if (!upload_id) return;
       try {
         sessionStorage.setItem(uploadStorageKey, JSON.stringify({
-          boot_id, upload_id, partition, wireSize, until: Date.now() + 120000,
+          boot_id, upload_id, partition, wireSize, method, messageId, until: Date.now() + 120000,
         }));
       } catch {}
     }
 
-    function clearFileUpload() {
-      fileUpload = null;
+    function clearInstall() {
+      pendingInstall = null;
       try { sessionStorage.removeItem(uploadStorageKey); } catch {}
     }
 
-    function failFileUpload(error) {
-      clearFileUpload();
+    function failInstall(error) {
+      const messageId = pendingInstall.messageId || "otaMsg";
+      clearInstall();
       clearTimeout(otaReloadTimer);
       otaReloadTimer = null;
-      AirCANnect.ui.message("otaMsg", i18n.message("ota.failed", {error}), false, true);
+      AirCANnect.ui.message(messageId, i18n.message("ota.failed", {error}), false, true);
     }
 
-    function observeFileUpload(data) {
-      const attempt = fileUpload;
+    function observeInstall(data) {
+      const attempt = pendingInstall;
       if (!attempt) return;
 
-      const target = attempt.partition;
+      const {partition: target, method = "http", messageId = "otaMsg"} = attempt;
       if (attempt.upload_id) {
         if (data.boot_id !== attempt.boot_id) {
           if (!data.boot_id || !data.running_partition) {
-            failFileUpload(i18n.message("ota.upload_unconfirmed"));
+            failInstall(i18n.message("ota.upload_unconfirmed"));
           } else if (data.running_partition !== target) {
-            failFileUpload(i18n.message("ota.previous_image"));
+            failInstall(i18n.message("ota.previous_image"));
           } else if (attempt.restored) {
-            clearFileUpload();
-            AirCANnect.ui.message("otaMsg", i18n.message("ota.boot_confirmed", {
+            clearInstall();
+            AirCANnect.ui.message(messageId, i18n.message("ota.boot_confirmed", {
               version: data.version,
             }), true, true);
           } else {
             // A reconnect event may arrive before the automatic page reload.
-            rememberFileUpload(attempt);
+            rememberInstall(attempt);
             location.reload();
           }
           return;
         }
 
+        // A page loaded before the ESP restarted still has the old WebUI.
+        attempt.restored = false;
         if (data.upload_id !== attempt.upload_id ||
             (data.partition && data.partition !== target)) {
-          failFileUpload(i18n.message("ota.upload_unconfirmed"));
+          failInstall(i18n.message("ota.upload_unconfirmed"));
           return;
         }
       } else if (target && data.running_partition === target) {
-        clearFileUpload();
+        clearInstall();
         location.reload();
         return;
       }
 
-      if (data.http_ready && data.method === "http" && data.partition === target) {
+      if (data.http_ready && data.method === method && data.partition === target) {
         if (attempt.ready) return;
-        if (attempt.upload_id && data.wire_bytes !== attempt.wireSize) {
-          failFileUpload(i18n.message("ota.upload_incomplete"));
+        if (method === "http" && attempt.upload_id && data.wire_bytes !== attempt.wireSize) {
+          failInstall(i18n.message("ota.upload_incomplete"));
           return;
         }
         attempt.ready = true;
-        if (!attempt.restored) rememberFileUpload(attempt);
-        if (!attempt.upload_id) clearFileUpload();
+        // HTTP may still serve the old image. Do not renew a restored deadline.
+        if (!attempt.until) rememberInstall(attempt);
+        if (!attempt.upload_id) clearInstall();
         const message = attempt.upload_id ? "ota.verifying_restart" : "ota.restarting";
-        AirCANnect.ui.message("otaMsg", i18n.message(message), true, true);
+        AirCANnect.ui.message(messageId, i18n.message(message), true, true);
         scheduleOtaReload();
         return;
       }
 
       if (data.method === "idle" && data.last_error) {
-        failFileUpload(otaError(data, null, attempt.wireSize));
+        failInstall(otaError(data, null, attempt.wireSize));
       }
     }
 
@@ -182,7 +186,7 @@
           AirCANnect.snapshots.publish("ota", data);
         }
       } catch (error) {
-        if (!quiet && !fileUpload && !otaReloadTimer) {
+        if (!quiet && !pendingInstall && !otaReloadTimer) {
           AirCANnect.ui.message("otaMsg", i18n.error(error), false);
         }
       }
@@ -255,7 +259,7 @@
 
       const install = document.getElementById("otaInstall");
       if (install) {
-        install.disabled = active || !!otaReloadTimer || !!(fileUpload && !fileUpload.responseLost);
+        install.disabled = active || !!otaReloadTimer || !!(pendingInstall && !pendingInstall.responseLost);
       }
 
       const progress = document.getElementById("otaUploadProgress");
@@ -499,23 +503,34 @@
     async function otaRunUrlUpdate(endpoint, messageId) {
       const eventSerial = AirCANnect.snapshots.read("ota").serial;
       const response = await AirCANnect.http.request(endpoint, {method: "POST"});
-      let data = await response.json();
-      renderOta(data);
-      if (!response.ok) {
-        throw i18n.failure(otaError(data, i18n.message("ota.url_rejected")));
+      const accepted = await response.json();
+      if (!response.ok || (accepted.last_error && !accepted.url_active)) {
+        throw i18n.failure(otaError(accepted, i18n.message("ota.url_rejected")));
       }
 
-      data = await waitForOtaSnapshot(
-        (next) => next.reboot_pending || next.http_ready ||
-          (!!next.last_error && !next.url_active),
-        eventSerial, 15 * 60 * 1000, i18n.message("ota.url_timeout"));
-      if (data.last_error && !data.url_active && !data.reboot_pending) {
-        throw i18n.failure(otaError(data));
+      const {boot_id, upload_id, partition} = accepted;
+      if (!boot_id || !upload_id || !partition) {
+        throw i18n.failure("ota.upload_unconfirmed");
       }
 
-      AirCANnect.ui.message(messageId, i18n.message("ota.restarting"), true, true);
-      scheduleOtaReload();
-      return true;
+      const attempt = {boot_id, upload_id, partition, method: "url", messageId};
+      pendingInstall = attempt;
+      rememberInstall(attempt);
+
+      // The first OTA event can beat the POST response, even across a reboot.
+      const latest = AirCANnect.snapshots.read("ota");
+      if (latest.serial !== eventSerial &&
+          (latest.data.boot_id !== boot_id || latest.data.upload_id === upload_id)) {
+        applyOtaSnapshot(latest.data);
+      } else {
+        AirCANnect.snapshots.publish("ota", accepted);
+      }
+
+      const finished = () => pendingInstall !== attempt || attempt.ready;
+      if (!finished()) {
+        await waitForOtaSnapshot(finished, latest.serial, 15 * 60 * 1000);
+        if (!finished()) failInstall(i18n.message("ota.url_timeout"));
+      }
     }
 
     async function otaInstallFromUrl(url) {
@@ -529,15 +544,13 @@
       if (button) button.disabled = true;
       AirCANnect.ui.message("otaUpdateMsg", i18n.message("ota.release_starting"), true, true);
 
-      let restarting = false;
       try {
-        restarting = await otaRunUrlUpdate(
-          "/api/ota/install-update", "otaUpdateMsg");
+        await otaRunUrlUpdate("/api/ota/install-update", "otaUpdateMsg");
       } catch (error) {
         AirCANnect.ui.message("otaUpdateMsg", i18n.message("ota.failed", {error: i18n.error(error)}), false, true);
         loadEspOta();
       } finally {
-        if (button && !restarting) button.disabled = false;
+        if (button && !pendingInstall && !otaReloadTimer) button.disabled = false;
       }
     }
 
@@ -594,7 +607,7 @@
 
       const {boot_id, upload_id, partition} = prepared;
       const attempt = {boot_id, upload_id, partition, wireSize: plan.wireSize};
-      fileUpload = attempt;
+      pendingInstall = attempt;
       let result, data;
       try {
         result = await AirCANnect.http.upload("/api/ota/upload?" + otaUploadQuery(attempt), form);
@@ -603,18 +616,18 @@
         // The device can reboot before the final HTTP response reaches us.
       }
 
-      if (fileUpload !== attempt || attempt.ready) return;
+      if (pendingInstall !== attempt || attempt.ready) return;
       if (result && result.status >= 400 && result.status < 500) {
-        clearFileUpload();
+        clearInstall();
         throw i18n.failure(otaError(data, result.statusText, plan.wireSize));
       }
       if (data?.http_ready) {
         applyOtaSnapshot(data);
-        if (fileUpload !== attempt || attempt.ready) return;
+        if (pendingInstall !== attempt || attempt.ready) return;
       }
 
       attempt.responseLost = true;
-      rememberFileUpload(attempt);
+      rememberInstall(attempt);
       AirCANnect.ui.message("otaMsg", i18n.message("ota.upload_unconfirmed"), null, true);
       await loadEspOta({quiet: true});
     }
@@ -640,7 +653,7 @@
       bar.style.width = "0%";
       AirCANnect.ui.text("otaProgress", "--");
 
-      clearFileUpload();
+      clearInstall();
       try {
         if (file) await otaInstallFromFile(file);
         else await otaInstallFromUrl(url);
@@ -648,7 +661,7 @@
         AirCANnect.ui.message("otaMsg", i18n.message("ota.failed", {error: i18n.error(error)}), false, true);
         loadEspOta({prepareTimedOut: error?.ui?.key === "ota.prepare_timeout", quiet: true});
       } finally {
-        if (!fileUpload && !otaReloadTimer) button.disabled = false;
+        if (!pendingInstall && !otaReloadTimer) button.disabled = false;
       }
     }
 

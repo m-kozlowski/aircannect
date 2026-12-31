@@ -374,8 +374,12 @@ bool FirmwareInstaller::reserve_source(FirmwareInstallSource source,
         return false;
     }
 
-    clear_install_state_locked();
-    status_.upload_id = 0;
+    // The browser needs the target and ID before the URL worker knows the size.
+    if (!reserve_target_locked()) {
+        unlock();
+        return false;
+    }
+
     status_.source = source;
     status_.encoding = encoding;
     status_.source_reserved = true;
@@ -395,6 +399,20 @@ bool FirmwareInstaller::owned_by(FirmwareInstallSource source) const {
     const bool owned = status_.source == source && active;
     unlock();
     return owned;
+}
+
+bool FirmwareInstaller::reserve_target_locked() {
+    clear_install_state_locked();
+    status_.upload_id = next_upload_id_locked();
+    partition_ = esp_ota_get_next_update_partition(nullptr);
+    status_.partition_size = partition_ ? partition_->size : 0;
+    if (!partition_) {
+        set_error_locked("no_ota_partition");
+        return false;
+    }
+
+    status_.partition = partition_->label;
+    return true;
 }
 
 uint32_t FirmwareInstaller::next_upload_id_locked() {
@@ -446,10 +464,13 @@ bool FirmwareInstaller::request_prepare(size_t image_size,
         return false;
     }
 
-    clear_install_state_locked();
+    if (!reserved_by_source && !reserve_target_locked()) {
+        unlock();
+        return false;
+    }
+
     force_install_ = force;
-    status_.upload_id = source == FirmwareInstallSource::HttpUpload
-        ? next_upload_id_locked() : 0;
+    status_.source_reserved = false;
     status_.source = source;
     status_.encoding = encoding;
     status_.prepare_pending = true;
@@ -461,14 +482,6 @@ bool FirmwareInstaller::request_prepare(size_t image_size,
     prepared_wire_size_ = wire_size;
     prepared_encoding_ = encoding;
 
-    partition_ = esp_ota_get_next_update_partition(nullptr);
-    status_.partition_size = partition_ ? partition_->size : 0;
-    if (!partition_) {
-        clear_install_state_locked();
-        set_error_locked("no_ota_partition");
-        unlock();
-        return false;
-    }
     if (image_size > partition_->size ||
         (encoding == OtaUploadEncoding::Plain && image_size == 0)) {
         abort(image_size ? "image_too_large" : "image_size_invalid");
@@ -485,7 +498,6 @@ bool FirmwareInstaller::request_prepare(size_t image_size,
     const size_t sector = partition_->erase_size;
     erase_size_ = image_size
         ? ((image_size + sector - 1) / sector) * sector : partition_->size;
-    status_.partition = partition_->label;
     if (force) Log::logf(CAT_OTA, LOG_WARN,
         "forced ESP update: not waiting for device traffic or pending recording writes\n");
     Log::logf(CAT_OTA, LOG_INFO,

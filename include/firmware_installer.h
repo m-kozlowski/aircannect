@@ -117,6 +117,7 @@ public:
 
 private:
     // Partition writer
+    bool reserve_target_locked();
     uint32_t next_upload_id_locked();
     bool erase_partition_step();
     bool begin_zlib_decoder();
