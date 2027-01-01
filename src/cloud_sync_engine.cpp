@@ -83,7 +83,7 @@ void CloudSyncEngine::rearm_oximetry() {
 
 bool CloudSyncEngine::current() const {
     return background_operation_result_current(
-        status_.config_generation, requested_generation_.load(), blocked_.load());
+        status_.config_generation, requested_generation_.load(), runtime_block_.load() != nullptr);
 }
 
 BackgroundOperationControl CloudSyncEngine::operation(bool draft) {
@@ -94,7 +94,7 @@ BackgroundOperationControl CloudSyncEngine::operation(bool draft) {
 
     if (draft) {
         op.should_abort = [](void *ctx) {
-            return static_cast<CloudSyncEngine *>(ctx)->blocked_.load();
+            return static_cast<CloudSyncEngine *>(ctx)->runtime_block_.load() != nullptr;
         };
     } else {
         op.should_abort = [](void *ctx) {
@@ -200,10 +200,7 @@ ExportStep CloudSyncEngine::check_account() {
     ExportAccount account;
     const auto op = operation();
     const bool ok = client().check_account(config_.key, account, &op);
-    if (!current()) {
-        status_.state = ExportState::Pending;
-        return ExportStep::Waiting;
-    }
+    if (!current()) return preempt();
     if (!ok) return remote_failure();
 
     if (resume_after_check_ && account_.fingerprint != account.fingerprint) selection_ = {};
@@ -375,7 +372,23 @@ ExportStep CloudSyncEngine::stop_with_error(const char *error, uint64_t delay, b
     return ExportStep::Idle;
 }
 
+ExportStep CloudSyncEngine::preempt() {
+    const auto *cause = runtime_block_.load();
+    if (!cause) cause = status_.network_available ? "configuration" : "network";
+    const auto &active = status_.activity;
+
+    Log::logf(CAT_EXPORT, LOG_INFO, "[%s] preempted phase=%s day=%s cause=%s\n", tag_,
+              active.phase, *active.day ? active.day : "*", cause);
+
+    // Keep the request and its journals just as we do between steps.
+    release_media();
+    status_.updated_ms = millis();
+    return ExportStep::Waiting;
+}
+
 ExportStep CloudSyncEngine::fail(const char *error, uint64_t delay) {
+    if (!strcmp(error, "preempted")) return preempt();
+
     const bool waiting_for_heap = !strcmp(error, "tls_heap_guard");
     if (!waiting_for_heap) status_.last_failure_epoch = storage_export_current_epoch_seconds_or_zero();
 
@@ -411,10 +424,7 @@ ExportStep CloudSyncEngine::fail(const char *error, uint64_t delay) {
 }
 
 ExportStep CloudSyncEngine::remote_failure() {
-    if (!current()) {
-        release_media();
-        return ExportStep::Waiting;
-    }
+    if (!current()) return preempt();
 
     const char *error = client().last_error();
     uint64_t delay = client().retry_after_ms();
@@ -532,7 +542,7 @@ ExportStep CloudSyncEngine::step_once(bool yield_turn) try {
     if (!status_.pending) return ExportStep::Idle;
     if (!status_.network_available || !current()) {
         if (status_.state == ExportState::Paused) return ExportStep::Waiting;
-        if (status_.state == ExportState::Working) release_media();
+        if (status_.state == ExportState::Working) return preempt();
         status_.state = ExportState::Pending;
         return ExportStep::Waiting;
     }

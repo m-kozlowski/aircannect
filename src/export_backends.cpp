@@ -1,5 +1,7 @@
 #include "export_backends.h"
 
+#include <type_traits>
+
 #include "cloud_sync_engine.h"
 #include "board_report.h"
 #include "sleephq_sync_engine.h"
@@ -162,8 +164,10 @@ const ExportBackend::Operations &operations() {
         [](void *e, bool v) {
             static_cast<Engine *>(e)->set_network_available(v);
         },
-        [](void *e, bool v) {
-            static_cast<Engine *>(e)->set_runtime_blocked(v);
+        [](void *e, const char *reason) {
+            auto &engine = *static_cast<Engine *>(e);
+            if constexpr (std::is_same_v<Engine, CloudSyncEngine>) engine.set_runtime_block(reason);
+            else engine.set_runtime_blocked(reason != nullptr);
         },
         [](void *e, uint32_t until_ms) {
             defer_engine(*static_cast<Engine *>(e), until_ms);

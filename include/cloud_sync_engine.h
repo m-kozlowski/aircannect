@@ -73,7 +73,7 @@ public:
 
     // These signals can arrive while the export worker is in TLS.
     uint32_t invalidate_account();
-    void set_runtime_blocked(bool blocked) { blocked_.store(blocked); }
+    void set_runtime_block(const char *reason) { runtime_block_.store(reason); }
     void cancel_automatic_sync() { cancel_automatic_.store(true); }
 
     // Only the export worker accesses the configuration and status.
@@ -115,6 +115,7 @@ protected:
     CloudSyncActivity activity() const;
     ExportStep check_account();
     ExportStep next(Work work);
+    ExportStep preempt();
     ExportStep stop_with_error(const char *error, uint64_t delay, bool defer_check);
     ExportStep fail(const char *error, uint64_t delay = 0);
     ExportStep remote_failure();
@@ -154,7 +155,7 @@ protected:
     Settings settings_;
     StorageExportPlannerScope scope_;
     std::atomic<uint32_t> requested_generation_{1};
-    std::atomic<bool> blocked_{true};
+    std::atomic<const char *> runtime_block_{"startup"};
     std::atomic<bool> cancel_automatic_{false};
     CloudExportConfig config_;
     ExportAccount account_;

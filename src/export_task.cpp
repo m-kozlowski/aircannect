@@ -161,11 +161,12 @@ bool ExportTask::publish_config(const ExportEndpointConfig &config) {
 }
 
 bool ExportTask::publish_activity(const ActivitySnapshot &activity) {
-    if (runtime_ && activity_block_reason(activity)) {
+    const auto *reason = activity_block_reason(activity);
+    if (runtime_ && reason) {
         // The export task may be inside blocking network I/O. Its operation
         // controls must observe the gate before the task can process inputs.
         for (const auto &backend : runtime_->backends) {
-            backend.set_runtime_blocked(true);
+            backend.set_runtime_block(reason);
         }
     }
 
@@ -781,7 +782,7 @@ void ExportTask::set_storage_suspended(bool suspended) {
     if (storage_suspend_requested_.exchange(suspended) == suspended) return;
     if (suspended && runtime_) {
         for (const auto &backend : runtime_->backends) {
-            backend.set_runtime_blocked(true);
+            backend.set_runtime_block("storage_usb");
         }
     }
     wake();
@@ -829,8 +830,9 @@ void ExportTask::run() {
         // Block run startup, but still let engines publish due retries and
         // process cancellation/configuration while a check is shutting down.
         const bool admitted = try_begin_endpoint_step();
+        const char *block = activity_block_ ? activity_block_ : (admitted ? nullptr : "update_check");
         for (const auto &backend : runtime_->backends) {
-            backend.set_runtime_blocked(activity_block_ || !admitted);
+            backend.set_runtime_block(block);
         }
 
         const ExportStep result = testing
