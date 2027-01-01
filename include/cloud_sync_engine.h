@@ -19,6 +19,14 @@ struct CloudRefusal {
     char reason[192]{};
 };
 
+struct CloudSyncActivity {
+    const char *phase = nullptr;
+    char day[9]{};
+    char previous_day[9]{};
+    uint32_t file_number = 0;  // One-based, only for steps that handle one file at a time.
+    uint32_t file_count = 0;
+};
+
 struct CloudSyncStatus {
     ExportState state = ExportState::Disabled;
     const char *wait_reason = nullptr;  // Static code, only while waiting.
@@ -41,6 +49,7 @@ struct CloudSyncStatus {
     uint32_t retry_due_ms = 0;
     char last_error[96] = {};
 
+    CloudSyncActivity activity;
     char current_path[AC_STORAGE_PATH_MAX]{};
     uint32_t files_uploaded = 0;
     uint64_t bytes_uploaded = 0;
@@ -102,6 +111,8 @@ protected:
 
     bool current() const;
     BackgroundOperationControl operation(bool draft = false);
+    ExportStep step_once(bool yield_turn);
+    CloudSyncActivity activity() const;
     ExportStep check_account();
     ExportStep next(Work work);
     ExportStep stop_with_error(const char *error, uint64_t delay, bool defer_check);

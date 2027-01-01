@@ -237,6 +237,7 @@ ExportStep CloudSyncEngine::check_account() {
 
 ExportStep CloudSyncEngine::next(Work work) {
     work_ = work;
+    status_.current_path[0] = 0;
     if (work == Work::Upload) {
         const auto &files = journal_.batch.files;
         while (cursor_ < files.size() && files[cursor_].outcome != Outcome::Pending) ++cursor_;
@@ -436,7 +437,68 @@ ExportStep CloudSyncEngine::remote_failure() {
     return fail(error, delay);
 }
 
-ExportStep CloudSyncEngine::step(bool yield_turn) try {
+CloudSyncActivity CloudSyncEngine::activity() const {
+    CloudSyncActivity out;
+    const auto &batch = journal_.batch;
+    const bool recordings = sync_ && sync_->reason == ExportReason::Oximetry;
+
+    if (status_.durable_state_pending) {
+        out.phase = *receipt_path_ || work_ == Work::Remove ? "confirming" : "saving";
+    } else {
+        switch (work_) {
+            case Work::Check: out.phase = "checking"; break;
+            case Work::Read:
+            case Work::Decode:
+            case Work::Quarantine: out.phase = "recovering"; break;
+            case Work::Select:
+            case Work::PlanCatalog:
+            case Work::PlanDay:
+            case Work::Plan: out.phase = recordings ? "oximetry" : "scanning"; break;
+            case Work::OximetryDay:
+            case Work::OximetrySource:
+            case Work::OximetryFile: out.phase = "oximetry"; break;
+            case Work::Catalog:
+            case Work::Day:
+                out.phase = oximetry_ && !saved_ ? "oximetry" : "scanning";
+                break;
+            case Work::Inspect: out.phase = preparing_ ? "preparing" : "verifying"; break;
+            case Work::Create:
+                // Breathing Room sends the entire CPAP batch in this request.
+                out.phase = scope_ == StorageExportPlannerScope::BreathingRoom ? "uploading" : "creating";
+                break;
+            case Work::Upload: out.phase = "uploading"; break;
+            case Work::Process:
+            case Work::Status: out.phase = "processing"; break;
+            case Work::VerifyMissing: out.phase = "verifying"; break;
+            case Work::Receipts:
+            case Work::Remove: out.phase = "confirming"; break;
+        }
+    }
+
+    if (work_ == Work::PlanDay) {
+        planner_.pending_datalog_day_inventory(out.day, sizeof(out.day));
+    } else if (work_ != Work::Select) {
+        copy_cstr(out.day, sizeof(out.day), batch.day);
+        copy_cstr(out.previous_day, sizeof(out.previous_day), batch.previous_day);
+    }
+    if (!*out.day && sync_) copy_cstr(out.day, sizeof(out.day), sync_->day);
+
+    if (!status_.durable_state_pending && (work_ == Work::Upload || work_ == Work::Inspect)) {
+        out.file_count = batch.files.size();
+        if (cursor_ < out.file_count) out.file_number = cursor_ + 1;
+    } else if (work_ == Work::Create && !status_.durable_state_pending) {
+        out.file_count = batch.files.size();
+    }
+    return out;
+}
+
+ExportStep CloudSyncEngine::step(bool yield_turn) {
+    const auto result = step_once(yield_turn);
+    status_.activity = status_.state == ExportState::Working ? activity() : CloudSyncActivity{};
+    return result;
+}
+
+ExportStep CloudSyncEngine::step_once(bool yield_turn) try {
     if (status_.durable_state_pending) return persist();
 
     if (cancel_automatic_.exchange(false) && sync_ && sync_->reason != ExportReason::Manual) {

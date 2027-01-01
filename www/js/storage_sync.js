@@ -854,6 +854,11 @@
       const failed = Number(data.files_failed) || 0;
       if (data.checking) return i18n.message("storage.account_checking", {name});
       if (state === "working") {
+        if (data.phase) {
+          return uploaded ? i18n.message("storage.uploaded_size", {
+            count: uploaded, size: i18n.bytes(Number(data.bytes_uploaded) || 0),
+          }) : accountSyncNowText(data);
+        }
         if (uploaded) {
           return i18n.message("storage.uploading", {count: uploaded});
         }
@@ -896,10 +901,38 @@
       return i18n.message("status.ready");
     }
 
+    const cloudPhases = {
+      checking: "storage.checking",
+      recovering: "storage.checking_imports",
+      scanning: "storage.scanning_files",
+      oximetry: "storage.checking_oximetry",
+      preparing: "storage.preparing",
+      saving: "storage.saving_progress",
+      creating: "storage.creating_import",
+      uploading: "storage.uploading_batch",
+      processing: "storage.processing_import",
+      verifying: "storage.verifying_import",
+      confirming: "storage.saving_confirmations",
+    };
+
     function accountSyncNowText(data) {
       if (!data || data.ok === false || !data.configured) return "--";
       const state = data.state || "unknown";
       if (state === "working") {
+        if (Object.hasOwn(cloudPhases, data.phase)) {
+          const parts = [i18n.message(cloudPhases[data.phase])];
+          if (data.day) {
+            const first = data.previous_day ? syncDay(data.previous_day) + " – " : "";
+            parts.push(first + syncDay(data.day));
+          }
+          if (data.file_number) {
+            parts.push(i18n.message("storage.batch_file", {number: data.file_number, total: data.file_count}));
+          } else if (data.file_count) {
+            parts.push(i18n.message("storage.file_count", {count: data.file_count}));
+          }
+          if (data.phase === "uploading" && data.current_path) parts.push(data.current_path.split("/").pop());
+          return i18n.join(parts, " · ");
+        }
         if (data.import_status) return i18n.message("storage.import_status", {
           status: data.import_status,
         });

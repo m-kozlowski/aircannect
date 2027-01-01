@@ -111,6 +111,16 @@ void append_cloud_json(LargeTextBuffer &json, const CloudSyncStatus &status) {
     json_add_bool(json, "ready", status.config_generation &&
                   status.completed_check_generation == status.config_generation);
     json_add_bool(json, "checking", status.checking);
+
+    const auto &active = status.activity;
+    if (status.state == ExportState::Working && active.phase) {
+        json_add_string(json, "phase", active.phase);
+        if (*active.day) json_add_string(json, "day", active.day);
+        if (*active.previous_day) json_add_string(json, "previous_day", active.previous_day);
+        if (active.file_number) json_add_uint64(json, "file_number", active.file_number);
+        if (active.file_count) json_add_uint64(json, "file_count", active.file_count);
+    }
+
     if (status.oximetry_requires_premium) json_add_bool(json, "oximetry_requires_premium", true);
     json_add_string(json, "rejected_day", status.cpap_refusal.day);
     json_add_string(json, "rejected_reason", status.cpap_refusal.reason);
