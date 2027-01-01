@@ -4516,6 +4516,12 @@ ExportStep SleepHqSyncEngine::step(bool yield_turn) {
             unlock();
             return status_.pending ? ExportStep::Waiting : ExportStep::Idle;
         }
+
+        // Let ExportTask publish the account check before the blocking HTTP requests.
+        if (current_run_kind_ == RunKind::Check) {
+            unlock();
+            return ExportStep::Working;
+        }
     }
     if (status_.state != SleepHqSyncState::Working) {
         unlock();
