@@ -38,14 +38,18 @@ struct ExportTaskControlSnapshot {
     ExportEndpointOrder order;
     std::array<ExportEndpointStatus, AC_EXPORT_ENDPOINT_CAPACITY> endpoints;
 
-    bool accepts(ExportWorkPolicy incoming) const {
+    bool accepts(const ExportRequest &request) const {
         if (command_pending) return false;
+
+        const auto *definition = endpoint(request.endpoint).definition;
+        const auto *rule = definition ? definition->rule(request.operation, request.reason) : nullptr;
+        if (!rule) return false;
 
         for (const auto id : order) {
             const auto &current = endpoint(id);
-            if (!current.busy()) continue;
-            if (current.can_preempt(incoming)) continue;
-            if (current.durable_state_pending || incoming.exclusive ||
+            if (!current.busy() || current.admits_while_busy(request)) continue;
+            if (current.can_preempt(rule->work)) continue;
+            if (current.durable_state_pending || rule->work.exclusive ||
                 current.work.exclusive) return false;
         }
         return true;
@@ -157,7 +161,7 @@ private:
     // task loop
     static void task_entry(void *context);
     void run();
-    ExportStep step_endpoint();
+    ExportStep step_endpoint(const ExportRequest *waiting = nullptr);
     uint32_t next_wait_ms(const PublishedInputs &inputs, ExportStep result) const;
     ExportStep step_connection_test(const Command &command, bool admitted);
     bool try_begin_endpoint_step();
@@ -199,6 +203,7 @@ private:
     const char *activity_block_ = "queued";
     bool hold_history_ = false;
     size_t next_idle_endpoint_ = 0;
+    size_t turn_endpoint_ = AC_EXPORT_ENDPOINT_CAPACITY;
     uint32_t turn_started_ms_ = 0;
     uint32_t next_command_sequence_ = 1;
     std::atomic<uint8_t> work_reservation_{0};

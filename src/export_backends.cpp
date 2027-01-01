@@ -134,6 +134,8 @@ ExportEndpointStatus engine_status(SleepHqSyncEngine &engine) {
 ExportEndpointStatus engine_status(CloudSyncEngine &engine) {
     const auto &source = engine.status();
     auto out = import_status(source);
+    // Both import clients can retain an unstarted batch across a check.
+    out.can_check_pending = source.state == ExportState::Pending;
     out.durable_state_pending = source.durable_state_pending;
     return out;
 }

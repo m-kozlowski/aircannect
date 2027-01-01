@@ -123,8 +123,7 @@ bool BackgroundWorkCoordinator::request(const ExportRequest &work, const char **
         return false;
     }
 
-    const auto *rule = definition->rule(work.operation, work.reason);
-    if (!current.accepts(rule->work) || !task_->request(work)) return false;
+    if (!current.accepts(work) || !task_->request(work)) return false;
 
     if (work.operation != ExportOperation::Check) {
         record_request(work, current.endpoint(work.endpoint));
@@ -210,7 +209,7 @@ void BackgroundWorkCoordinator::poll(
         !activity.therapy_active && !activity.realtime_stream_active &&
         !activity.ota_install_active;
 
-    if (startup_idle) queue_startup_checks(status);
+    if (startup_idle && queue_startup_checks(status)) return;
     poll_idle_backfill(report, activity, status, now_ms);
 }
 
@@ -428,8 +427,8 @@ bool BackgroundWorkCoordinator::startup_idle_work_allowed(uint32_t now_ms) {
     return true;
 }
 
-void BackgroundWorkCoordinator::queue_startup_checks(const ExportTaskControlSnapshot &status) {
-    if (!status.network_ready) return;
+bool BackgroundWorkCoordinator::queue_startup_checks(const ExportTaskControlSnapshot &status) {
+    if (!status.network_ready) return false;
 
     for (const auto id : status.order) {
         const auto &current = status.endpoint(id);
@@ -439,18 +438,17 @@ void BackgroundWorkCoordinator::queue_startup_checks(const ExportTaskControlSnap
             continue;
         }
 
-        if (check_settled(id, status)) {
-            if (current.active()) return;
-            continue;
-        }
+        if (check_settled(id, status)) continue;
 
-        if (status.busy || !current.config_generation ||
-            state.check_requested_generation == current.config_generation) return;
+        if (!current.config_generation ||
+            state.check_requested_generation == current.config_generation) return false;
 
         const ExportRequest work{id, ExportOperation::Check, ExportReason::Startup};
-        if (task_->request(work)) record_request(work, current);
-        return;
+        if (!status.accepts(work) || !task_->request(work)) return false;
+        record_request(work, current);
+        return true;
     }
+    return false;
 }
 
 void BackgroundWorkCoordinator::storage_returned() {
@@ -529,10 +527,6 @@ void BackgroundWorkCoordinator::poll_idle_backfill(
     for (const auto id : status.order) {
         const auto &current = status.endpoint(id);
         if (!current.configured) schedule(id).backfill_queued_generation = 0;
-        if (!check_settled(id, status)) {
-            idle_backfill_due_ms_ = 0;
-            return;
-        }
         if (current.state == ExportState::Working && current.shares_turn) history_running = true;
     }
 

@@ -41,6 +41,7 @@ struct ExportTask::Runtime {
     PublishedInputs inputs;
     PublishedInputs input_snapshot;
     ExportTaskControlSnapshot control_status;
+    uint32_t published_next_sequence = 0;
     ExportStatusSnapshot published;
     bool task_stack_external = false;
 };
@@ -372,19 +373,21 @@ void ExportTask::apply_inputs(const PublishedInputs &inputs,
 bool ExportTask::apply_command(const Command &command) {
     if (command.sequence == 0) return true;
 
+    const auto *destination = runtime_->backends.find(command.request.endpoint);
+    if (!destination || !destination->status().configured) {
+        finish_command(command, true);
+        return true;
+    }
+
     for (const auto &backend : runtime_->backends) {
         const auto status = backend.status();
         if (!status.busy()) continue;
 
-        const bool peer = command.request.shares_turn() && status.shares_turn &&
-                          backend.definition().id != command.request.endpoint;
-        if (!peer || status.durable_state_pending) return false;
-    }
+        if (!status.admits_while_busy(command.request) || status.durable_state_pending) return false;
 
-    const auto *backend = runtime_->backends.find(command.request.endpoint);
-    if (!backend || !backend->status().configured) {
-        finish_command(command, true);
-        return true;
+        // A manual SMB or NFS check enters Working as soon as the engine accepts it.
+        // Keep it in the command slot until the current transfer has yielded.
+        if (command.request.saved_check() && status.executing()) return false;
     }
 
     // Cancellation can withdraw the command after take_inputs(). Hand it
@@ -392,7 +395,7 @@ bool ExportTask::apply_command(const Command &command) {
     if (!lock_inputs(0)) return false;
     auto &queued = runtime_->inputs.command;
     const bool current = queued.sequence == command.sequence;
-    const bool accepted = current && backend->request(command.request);
+    const bool accepted = current && destination->request(command.request);
     if (accepted) queued = Command();
     unlock_inputs();
     return !current || accepted;
@@ -440,12 +443,15 @@ void ExportTask::finish_command(const Command &command, bool failed) {
     }
 }
 
-ExportStep ExportTask::step_endpoint() {
+ExportStep ExportTask::step_endpoint(const ExportRequest *waiting) {
     const auto &backends = runtime_->backends;
     const uint32_t now_ms = millis();
+    const bool expired = now_ms - turn_started_ms_ >= AC_BACKGROUND_TURN_MS;
     size_t running = backends.count;
     bool can_yield = false;
+    bool check = false;
     size_t history = backends.count;
+    bool resume = false;
     size_t priority = backends.count;
 
     for (size_t i = 0; i < backends.count; ++i) {
@@ -454,6 +460,12 @@ ExportStep ExportTask::step_endpoint() {
         // A receipt still owns the atomic writer even after a transfer ends.
         if (status.durable_state_pending) return backends[index].step();
 
+        // The target may have acquired work since the last published status.
+        // Yield only if releasing the connection would let the check run.
+        if (waiting && waiting->saved_check() && waiting->endpoint == status.definition->id) {
+            check = !status.busy() || status.admits_while_busy(*waiting);
+        }
+
         if (status.state == ExportState::Working) {
             running = index;
             can_yield = status.shares_turn;
@@ -461,8 +473,14 @@ ExportStep ExportTask::step_endpoint() {
         }
 
         if (status.shares_turn) {
-            if (!activity_block_ && status.history_ready(now_ms) && history == backends.count)
+            if (activity_block_ || !status.history_ready(now_ms)) continue;
+
+            // A short check can interrupt a turn with other uploads already queued.
+            const bool interrupted = index == turn_endpoint_ && status.state == ExportState::Paused;
+            if (history == backends.count || (interrupted && !expired)) {
                 history = index;
+                resume = interrupted;
+            }
             continue;
         }
 
@@ -476,22 +494,26 @@ ExportStep ExportTask::step_endpoint() {
     // Ask for a handoff, never interrupt a transfer or a receipt write.
     // The engine stays Working until it has released its connection.
     if (running != backends.count) {
-        next_idle_endpoint_ = (running + 1) % backends.count;
+        if (can_yield) next_idle_endpoint_ = (running + 1) % backends.count;
         const bool peer = history != backends.count || priority != backends.count;
-        const bool rotate = peer && now_ms - turn_started_ms_ >= AC_BACKGROUND_TURN_MS;
         const bool yield_turn = can_yield && !activity_block_ && network_ready_ &&
-                                (hold_history_ || rotate);
+                                (hold_history_ || check || (peer && expired));
         return backends[running].step(yield_turn);
     }
 
     // The fallback step can also resume a paused destination.
     if (hold_history_ && priority == backends.count) return ExportStep::Idle;
 
-    // Waiting for storage before starting a turn must not skip this peer.
-    // Advance the cursor above once the engine actually runs.
-    turn_started_ms_ = now_ms;
-    if (priority == backends.count && history != backends.count)
+    // Checks do not consume a destination's place in the rotation or give
+    // the interrupted backfill another five minutes when it resumes.
+    if (history != backends.count) {
+        if (priority != backends.count) return backends[priority].step();
+        if (!resume) {
+            turn_endpoint_ = history;
+            turn_started_ms_ = now_ms;
+        }
         return backends[history].step();
+    }
 
     const size_t selected = priority == backends.count ? next_idle_endpoint_ : priority;
     next_idle_endpoint_ = (selected + 1) % backends.count;
@@ -567,6 +589,7 @@ void ExportTask::publish_status() {
 
     if (!lock_inputs()) return;
     const auto &command = runtime_->inputs.command;
+    const uint32_t next_sequence = next_command_sequence_;
     const bool command_pending = command.sequence != 0;
     const bool queued = command_pending && !command.request.test;
     const auto destination = command.request.endpoint;
@@ -587,6 +610,7 @@ void ExportTask::publish_status() {
     control.network_ready = network_ready_;
     control.runtime_blocked = activity_block_ != nullptr;
     control.command_pending = command_pending;
+    runtime_->published_next_sequence = next_sequence;
 
     published.sleephq.enabled = shq.enabled;
 
@@ -615,6 +639,7 @@ void ExportTask::publish_status() {
     const auto publish_sync = [&](ExportEndpoint id, const auto &engine, auto &out) {
         out = engine.status();
         const auto &job = control.endpoint(id);
+        out.check_deferred = out.check_deferred || !control.accepts({id, ExportOperation::Check});
         if (job.executing()) return;
 
         // A command can be waiting in our slot before engine admission.
@@ -683,15 +708,18 @@ bool ExportTask::try_begin_endpoint_step() {
 
 ExportTaskControlSnapshot ExportTask::control_snapshot() const {
     ExportTaskControlSnapshot out;
+    uint32_t next_sequence = 0;
     if (runtime_ && status_lock_ &&
         xSemaphoreTake(status_lock_, pdMS_TO_TICKS(20)) == pdTRUE) {
         out = runtime_->control_status;
+        next_sequence = runtime_->published_next_sequence;
         xSemaphoreGive(status_lock_);
     }
 
     if (runtime_ && lock_inputs()) {
-        out.command_pending =
-            runtime_->inputs.command.sequence != 0;
+        // A command can enter and leave the slot between publications.
+        // Wait for the engine status covering that command before admission.
+        out.command_pending = out.command_pending || next_sequence != next_command_sequence_;
         out.busy = out.busy || out.command_pending;
         unlock_inputs();
     }
@@ -796,7 +824,7 @@ void ExportTask::run() {
         }
         storage_paused_.store(false);
         const bool testing = bool(inputs.command.request.test);
-        if (!testing) (void)apply_command(inputs.command);
+        const bool waiting = !testing && !apply_command(inputs.command);
 
         // Block run startup, but still let engines publish due retries and
         // process cancellation/configuration while a check is shutting down.
@@ -807,7 +835,7 @@ void ExportTask::run() {
 
         const ExportStep result = testing
             ? step_connection_test(inputs.command, admitted)
-            : step_endpoint();
+            : step_endpoint(waiting ? &inputs.command.request : nullptr);
         const bool claim_published = publish_work_claim();
         if (admitted && claim_published) {
             work_reservation_.fetch_and(static_cast<uint8_t>(~EndpointStep));

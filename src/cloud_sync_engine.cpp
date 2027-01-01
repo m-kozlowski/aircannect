@@ -222,6 +222,14 @@ ExportStep CloudSyncEngine::check_account() {
         resume_after_check_ = false;
         status_.shares_turn = sync_ && sync_->shares_turn();
         reset_import(JournalSlot::PostTherapy);
+
+        // The worker still decides when this queued upload gets its turn.
+        if (status_.shares_turn) {
+            client().disconnect();
+            status_.state = ExportState::Pending;
+            status_.updated_ms = millis();
+            status_.last_error[0] = 0;
+        }
         return next(Work::Read);
     }
     return complete();
@@ -379,8 +387,9 @@ ExportStep CloudSyncEngine::fail(const char *error, uint64_t delay) {
 
         if (!waiting_for_heap && retry_attempt_ < UINT8_MAX) ++retry_attempt_;
     } else {
-        sync_.reset();
-        resume_after_check_ = false;
+        // A later manual retry can release an import queued before this check.
+        resume_after_check_ = work_ == Work::Check && sync_ && sync_->shares_turn();
+        if (!resume_after_check_) sync_.reset();
     }
 
     Log::logf(CAT_EXPORT, LOG_WARN,
@@ -475,7 +484,7 @@ ExportStep CloudSyncEngine::step(bool yield_turn) try {
         status_.files_uploaded = 0;
         status_.bytes_uploaded = 0;
         saw_refusal_ = false;
-        if (sync_) {
+        if (sync_ && !status_.checking) {
             const auto reason = sync_->reason == ExportReason::PostTherapy ? "post_therapy"
                 : sync_->reason == ExportReason::IdleBackfill ? "idle_backfill"
                 : sync_->reason == ExportReason::Oximetry ? "oximetry" : "manual";

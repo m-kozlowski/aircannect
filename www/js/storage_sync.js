@@ -166,7 +166,7 @@
       for (const target of Object.values(destinations)) {
         const blocked = endpointBusy || !target.configured;
         target.start.disabled = blocked || target.waitForCheck;
-        target.check.disabled = blocked || target.checkDeferred;
+        target.check.disabled = storageJobBusy || !target.configured || target.checkDeferred;
       }
       document.querySelectorAll("[data-storage-action]").forEach((button) => {
         button.disabled = storageJobBusy ||
@@ -702,6 +702,7 @@
         "storage.export_starting";
       target.checking = checking;
       target.busy = true;
+      target.checkDeferred = true;
       storageSelectionUi();
       AirCANnect.ui.message(msg, i18n.message(message, {name}), true, false);
 
@@ -713,6 +714,7 @@
         if (!response.ok) throw new Error(storageErrorText(text, response.status));
       } catch (error) {
         target.busy = false;
+        target.checkDeferred = false;
         await loadSyncStatus(target);
         if (target.busy) {
           AirCANnect.ui.message(msg, i18n.message("storage.export_busy", {name}), true, false);
@@ -928,14 +930,17 @@
       if (wasBusy && !active && data?.configured && data.enabled !== false &&
           target.settledMs != null && target.settledMs === data.updated_ms) return;
 
+      // The upload can still be queued after the account check succeeds.
+      const checked = wasBusy && target.checking && data?.ready && data.last_check_epoch &&
+        data.last_check_epoch !== target.lastStatus?.last_check_epoch;
       target.lastStatus = data;
       target.settledMs = active ? null : data?.updated_ms;
       target.busy = active;
       target.configured = !!data?.configured && data.enabled !== false;
       const hasCheck = typeof data?.ready === "boolean";
       target.waitForCheck = hasCheck && (!data.ready || data.state === "error");
-      target.checkDeferred = !!data?.check_deferred;
-      if (target.busy && !wasBusy) {
+      target.checkDeferred = data?.check_deferred ?? active;
+      if (active && (!wasBusy || checked || data.state === "working")) {
         target.checking = data.pending_reason === "startup_check" ||
           checkingShare(data) || data.last_run_verify;
       }
@@ -959,8 +964,8 @@
           "storage.mask_error", {error: i18n.error(data.masks_error)}), false, true);
       } else if (!target.busy && !target.checking && syncHasNotice(data)) {
         AirCANnect.ui.clearMessage(msg);
-      } else if (wasBusy && !target.busy && data.state === "idle") {
-        const key = target.checking ? (account ? "storage.account_checked" : "storage.file_checked") :
+      } else if (checked || (wasBusy && !target.busy && data.state === "idle")) {
+        const key = (checked || target.checking) ? (account ? "storage.account_checked" : "storage.file_checked") :
           "storage.export_complete";
         AirCANnect.ui.message(msg, i18n.message(key, {name}), true, false);
       }

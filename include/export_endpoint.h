@@ -93,6 +93,11 @@ struct ExportRequest {
         return reason == ExportReason::IdleBackfill || reason == ExportReason::Oximetry;
     }
 
+    bool saved_check() const {
+        return operation == ExportOperation::Check &&
+               (reason == ExportReason::Startup || reason == ExportReason::Manual);
+    }
+
     bool supported(const ExportBackendDefinition &definition) const {
         if (endpoint != definition.id ||
             (reason == ExportReason::ConnectionTest) != bool(test)) return false;
@@ -112,6 +117,7 @@ struct ExportEndpointStatus {
     bool network_available = false;
     bool pending = false;
     bool shares_turn = false;
+    bool can_check_pending = false;
     bool durable_state_pending = false;
     uint32_t retry_due_ms = 0;
     uint32_t oximetry_generation = 0; // Zero while supplemental imports are off.
@@ -144,6 +150,12 @@ struct ExportEndpointStatus {
     bool can_preempt(ExportWorkPolicy incoming) const {
         return !durable_state_pending && work.preemptible &&
                incoming.priority > work.priority;
+    }
+
+    bool admits_while_busy(const ExportRequest &request) const {
+        if (!shares_turn || !definition) return false;
+        if (definition->id == request.endpoint) return can_check_pending && request.saved_check();
+        return request.shares_turn() || request.saved_check();
     }
 
     bool executing() const {

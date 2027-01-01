@@ -107,7 +107,7 @@ private:
     bool startup_idle_work_allowed(uint32_t now_ms);
     bool check_settled(ExportEndpoint endpoint,
                        const ExportTaskControlSnapshot &status) const;
-    void queue_startup_checks(const ExportTaskControlSnapshot &status);
+    bool queue_startup_checks(const ExportTaskControlSnapshot &status);
     void distribute_publications(const ExportTaskControlSnapshot &status);
     void poll_idle_backfill(
         const ReportWorkSnapshot &report,

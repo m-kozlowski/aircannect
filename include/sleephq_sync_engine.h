@@ -38,6 +38,7 @@ using SleepHqSyncState = ExportState;
 struct SleepHqSyncStatus {
     SleepHqSyncState state = SleepHqSyncState::Disabled;
     const char *wait_reason = nullptr;  // Static code, only while waiting.
+    bool check_deferred = false;
     bool configured = false;
     bool network_available = false;
     bool pending = false;
