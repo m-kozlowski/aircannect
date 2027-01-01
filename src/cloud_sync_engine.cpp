@@ -303,14 +303,22 @@ ExportStep CloudSyncEngine::complete() {
 }
 
 ExportStep CloudSyncEngine::finish_sync() {
-    status_.last_sync_epoch = storage_export_current_epoch_seconds_or_zero();
-    status_.last_sync_files_uploaded = status_.files_uploaded;
-    status_.last_sync_bytes_uploaded = status_.bytes_uploaded;
+    // The automatic recording sweep can follow a full backfill immediately.
+    const bool recordings = sync_ && sync_->reason == ExportReason::Oximetry;
+    if (recordings) {
+        Log::logf(CAT_EXPORT, LOG_INFO, "[%s] done reason=oximetry confirmed=%u bytes=%llu\n",
+                  tag_, unsigned(status_.files_uploaded), static_cast<unsigned long long>(status_.bytes_uploaded));
+    }
+
+    if (!recordings || status_.files_uploaded) {
+        status_.last_sync_epoch = storage_export_current_epoch_seconds_or_zero();
+        status_.last_sync_files_uploaded = status_.files_uploaded;
+        status_.last_sync_bytes_uploaded = status_.bytes_uploaded;
+    }
 
     // Checks, interrupted runs and work for another day cannot clear a refusal.
     if (sync_ && !saw_refusal_) {
-        auto &refusal = sync_->reason == ExportReason::Oximetry
-            ? status_.oximetry_refusal : status_.cpap_refusal;
+        auto &refusal = recordings ? status_.oximetry_refusal : status_.cpap_refusal;
         const auto &days = sync_->session_days;
         const bool covered = sync_->reason == ExportReason::PostTherapy
             ? days && std::find(days->begin(), days->end(), refusal.day) != days->end()
