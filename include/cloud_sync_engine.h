@@ -111,6 +111,7 @@ protected:
 
     bool current() const;
     BackgroundOperationControl operation(bool draft = false);
+    void queue_run();
     ExportStep step_once(bool yield_turn);
     CloudSyncActivity activity() const;
     ExportStep check_account();
@@ -200,6 +201,8 @@ protected:
     bool saw_refusal_ = false;
     std::shared_ptr<const LargeByteBuffer> writing_;
     char receipt_path_[AC_STORAGE_PATH_MAX]{};
+    uint32_t receipt_files_ = 0;
+    uint64_t receipt_bytes_ = 0;
 };
 
 }  // namespace aircannect

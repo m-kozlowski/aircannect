@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <string.h>
+#include <utility>
 
 #include "debug_log.h"
 #include "export_upload_reader.h"
@@ -123,6 +124,15 @@ ExportStep CloudSyncEngine::test_connection(ExportConnectionTest &test) {
     return ExportStep::Idle;
 }
 
+void CloudSyncEngine::queue_run() {
+    status_.pending = true;
+    status_.state = ExportState::Pending;
+    status_.started_ms = 0;
+    status_.files_uploaded = 0;
+    status_.bytes_uploaded = 0;
+    saw_refusal_ = false;
+}
+
 bool CloudSyncEngine::request_check() {
     if (!status_.configured || status_.state == ExportState::Working ||
         status_.state == ExportState::Paused) return false;
@@ -137,8 +147,7 @@ bool CloudSyncEngine::request_check() {
 
     if (status_.check_deferred && !millis_deadline_reached(millis(), status_.retry_due_ms)) return true;
 
-    status_.pending = true;
-    status_.state = ExportState::Pending;
+    if (!status_.pending) queue_run();
     status_.checking = true;
     status_.check_deferred = false;
     status_.retry_due_ms = 0;
@@ -153,8 +162,7 @@ bool CloudSyncEngine::request_import(CloudBatch selection) {
     selection_ = std::move(selection);
     work_ = Work::Read;
     status_.shares_turn = sync_ && sync_->shares_turn();
-    status_.pending = true;
-    status_.state = ExportState::Pending;
+    queue_run();
     return true;
 }
 
@@ -268,6 +276,8 @@ void CloudSyncEngine::reset_import(JournalSlot slot) {
     status_.durable_state_pending = false;
     status_.current_path[0] = 0;
     receipt_path_[0] = 0;
+    receipt_files_ = 0;
+    receipt_bytes_ = 0;
 
     journal_ = {};
     cursor_ = 0;
@@ -535,8 +545,7 @@ ExportStep CloudSyncEngine::step_once(bool yield_turn) try {
 
         status_.retry_due_ms = 0;
         status_.check_deferred = false;
-        status_.pending = true;
-        status_.state = ExportState::Pending;
+        queue_run();
     }
 
     if (!status_.pending) return ExportStep::Idle;
@@ -560,10 +569,8 @@ ExportStep CloudSyncEngine::step_once(bool yield_turn) try {
     } else if (status_.state == ExportState::Pending) {
         status_.state = ExportState::Working;
         status_.checking = work_ == Work::Check;
-        status_.started_ms = millis();
-        status_.files_uploaded = 0;
-        status_.bytes_uploaded = 0;
-        saw_refusal_ = false;
+        if (!status_.started_ms) status_.started_ms = nonzero_millis(millis());
+
         if (sync_ && !status_.checking) {
             const auto reason = sync_->reason == ExportReason::PostTherapy ? "post_therapy"
                 : sync_->reason == ExportReason::IdleBackfill ? "idle_backfill"
@@ -784,6 +791,11 @@ ExportStep CloudSyncEngine::persist() {
         Log::logf(CAT_EXPORT, LOG_WARN,
                   "[%s] damaged journal preserved, using receipts, files may be imported again\n", tag_);
     } else {
+        // A report can interrupt the writes between receipts. Recovery
+        // replays the batch until its journal is durably removed.
+        status_.files_uploaded += std::exchange(receipt_files_, 0);
+        status_.bytes_uploaded += std::exchange(receipt_bytes_, 0);
+
         Log::logf(CAT_EXPORT, LOG_INFO, "[%s] closed id=%s day=%s phase=%s\n", tag_,
                   *journal_.id.text ? journal_.id.text : "-", journal_.batch.day, journal_.phase_name());
     }
@@ -1339,8 +1351,8 @@ ExportStep CloudSyncEngine::receipts() {
             if (!receipts.add(receipt_path_, batch.paths, file.location.path, file.size, file.modified)) {
                 return fail("receipt_alloc_failed");
             }
-            ++status_.files_uploaded;
-            status_.bytes_uploaded += file.size - file.offset;
+            ++receipt_files_;
+            receipt_bytes_ += file.size - file.offset;
             continue;
         }
 
