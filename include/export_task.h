@@ -134,12 +134,22 @@ private:
         EndpointStep = 2,
         UpdateCheck = 4,
         EndpointActive = 8,
-        ParkedHistory = 16,
+        ParkedWork = 16,
     };
 
     struct Command {
         ExportRequest request;
         uint32_t sequence = 0;
+
+        bool manual_check() const {
+            return request.operation == ExportOperation::Check && request.reason == ExportReason::Manual;
+        }
+
+        // Reserve the next turn without cancelling an update check already in progress.
+        uint8_t claim(bool hold_history) const {
+            if (!sequence) return 0;
+            return manual_check() || (hold_history && request.shares_turn()) ? ParkedWork : ExportDemand;
+        }
     };
 
     struct PublishedInputs {

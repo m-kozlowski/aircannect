@@ -250,8 +250,7 @@ bool ExportTask::request(const ExportRequest &request) {
     command.sequence = next_command_sequence_++;
     if (next_command_sequence_ == 0) next_command_sequence_++;
 
-    const bool parked = request.shares_turn() && runtime_->inputs.activity.hold_export_history();
-    work_reservation_.fetch_or(parked ? ParkedHistory : ExportDemand);
+    work_reservation_.fetch_or(command.claim(runtime_->inputs.activity.hold_export_history()));
     unlock_inputs();
     if (request.test) {
         wake();
@@ -556,10 +555,10 @@ uint32_t ExportTask::next_wait_ms(const PublishedInputs &inputs, ExportStep resu
 bool ExportTask::publish_work_claim() {
     if (!runtime_ || !lock_inputs(0)) return false;
 
-    bool active = runtime_->inputs.command.request.test != nullptr;
     const auto &command = runtime_->inputs.command;
-    bool pending = command.sequence && !command.request.shares_turn();
-    bool history = command.sequence && command.request.shares_turn();
+    bool active = command.request.test != nullptr;
+    bool pending = false;
+    bool history = false;
     for (const auto &backend : runtime_->backends) {
         const auto status = backend.status();
         active = active || status.executing();
@@ -571,14 +570,15 @@ bool ExportTask::publish_work_claim() {
     // update check. Only release the card once all active I/O has drained.
     uint8_t claim = active ? ExportDemand | EndpointActive : 0;
     if (network_ready_ && !activity_block_) {
+        claim |= command.claim(hold_history_);
         if (pending) claim |= ExportDemand;
-        if (history) claim |= hold_history_ ? ParkedHistory : ExportDemand;
+        if (history) claim |= hold_history_ ? ParkedWork : ExportDemand;
     }
 
     uint8_t current = work_reservation_.load();
     uint8_t next;
     do {
-        next = static_cast<uint8_t>(current & ~(ExportDemand | EndpointActive | ParkedHistory));
+        next = static_cast<uint8_t>(current & ~(ExportDemand | EndpointActive | ParkedWork));
         next |= claim;
     } while (!work_reservation_.compare_exchange_weak(current, next));
     unlock_inputs();
@@ -681,7 +681,7 @@ bool ExportTask::endpoint_work_claimed() const {
 bool ExportTask::try_begin_update_check(bool manual) {
     uint8_t current = work_reservation_.load();
     const uint8_t blocked = EndpointStep | EndpointActive | UpdateCheck |
-                            (manual ? 0 : ExportDemand | ParkedHistory);
+                            (manual ? 0 : ExportDemand | ParkedWork);
     while ((current & blocked) == 0) {
         if (work_reservation_.compare_exchange_weak(
                 current, static_cast<uint8_t>(current | UpdateCheck))) {
@@ -824,8 +824,6 @@ void ExportTask::run() {
             continue;
         }
         storage_paused_.store(false);
-        const bool testing = bool(inputs.command.request.test);
-        const bool waiting = !testing && !apply_command(inputs.command);
 
         // Block run startup, but still let engines publish due retries and
         // process cancellation/configuration while a check is shutting down.
@@ -834,6 +832,12 @@ void ExportTask::run() {
         for (const auto &backend : runtime_->backends) {
             backend.set_runtime_block(block);
         }
+
+        // A saved share check enters Working on dispatch. Keep it in the
+        // command slot until the update checker releases its reservation.
+        const bool testing = bool(inputs.command.request.test);
+        const bool defer_check = !admitted && inputs.command.manual_check();
+        const bool waiting = !testing && (defer_check || !apply_command(inputs.command));
 
         const ExportStep result = testing
             ? step_connection_test(inputs.command, admitted)
