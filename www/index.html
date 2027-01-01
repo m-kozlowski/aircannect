@@ -501,9 +501,17 @@
                   <span class="label" data-status="Title"></span>
                   <span class="badge" data-status="Badge">--</span>
                 </button>
-                <div class="row">
+                <div class="row export-last">
                   <label data-i18n="ui.last.sync"></label>
                   <span class="value wrap" data-status="Last">--</span>
+                </div>
+                <div class="row export-activity">
+                  <label data-i18n="ui.activity"></label>
+                  <div class="value export-output">
+                    <div class="msg" data-control="Msg"></div>
+                    <span data-status="Result">--</span>
+                    <small data-status="Error"></small>
+                  </div>
                 </div>
                 <div class="btns">
                   <button class="btn primary" data-action="sync.start" data-i18n="ui.sync.export" disabled></button>
@@ -511,24 +519,21 @@
                   <button class="btn" data-control="EditBtn" data-action="config.endpoint-toggle" data-i18n="ui.edit"></button>
                 </div>
                 <div class="export-body">
-                  <div class="msg" data-control="Msg"></div>
                   <div class="export-panel export-details" data-control="Details" hidden>
                     <div class="row">
                       <label data-i18n="ui.endpoint"></label>
                       <span class="value wrap" data-status="Endpoint">--</span>
                     </div>
                     <div class="row">
-                      <label data-i18n="ui.status"></label>
-                      <span class="value wrap" data-status="Result">--</span>
-                      <small class="export-error"></small>
-                    </div>
-                    <div class="row">
                       <label data-i18n="ui.last.check"></label>
                       <span class="value wrap" data-status="Check">--</span>
                     </div>
-                    <div class="row">
-                      <label data-i18n="ui.activity"></label>
-                      <span class="value wrap" data-status="Current">--</span>
+                    <div class="row export-progress">
+                      <label data-i18n="ui.progress"></label>
+                      <div class="value wrap" data-status="Progress">
+                        <span data-status="Current">--</span>
+                        <small data-status="Path"></small>
+                      </div>
                     </div>
                   </div>
                   <div class="export-panel endpoint-config" data-control="Config" hidden>

@@ -287,22 +287,9 @@
 
     .edf-grid > .card { min-width: 0; }
     .edf-grid > .card:first-child { grid-column: 1 / -1; }
-    .edf-grid .card-toggle { margin-bottom: 6px; }
-
-    /* Align summaries and actions across a pair, but let an open card
-       grow without stretching its neighbour. */
-    .edf-grid > .card:not(:first-child) {
-      display: grid;
-      grid-row: span 4;
-      grid-template-rows: subgrid;
-      grid-template-columns: minmax(0, 1fr);
-    }
-
-    .edf-grid > .card:has(.export-panel:not([hidden])),
-    .edf-grid > .card:nth-child(even):has(+ .card .export-panel:not([hidden])),
-    .edf-grid > .card:nth-child(even):has(.export-panel:not([hidden])) + .card {
-      display: block;
-    }
+    .edf-grid > .card:not(:first-child) { container-type: inline-size; }
+    .edf-grid .card-toggle { margin-bottom: 6px; min-height: 30px; line-height: 1.3; }
+    .edf-grid .card-toggle .badge { flex: none; }
 
     .edf-grid .row { align-items: baseline; }
     .edf-grid .row label { flex: none; }
@@ -310,22 +297,55 @@
     .export-details { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 3px; }
     .export-details .row:last-child { padding-bottom: 0; }
     .export-body .msg { overflow-wrap: anywhere; line-height: 1.45; }
-    .export-error:empty, .export-notice label { display: none; }
-    .export-notice .value { font: inherit; color: var(--text); }
 
-    .export-notice .export-error:not(:empty) {
-      display: block;
-      margin-top: 4px;
-      font: 12px Consolas, monospace;
+    .edf-grid .export-last, .edf-grid .export-activity, .export-details .row {
+      align-items: center;
+      flex-direction: row;
+      line-height: 18px;
     }
 
-    .export-notice.progress {
-      display: block;
-      border: 1px solid var(--line);
-      background: var(--surface);
+    .edf-grid :is(.export-last, .export-activity, .export-progress) .value {
+      font-family: inherit;
+      font-variant-numeric: tabular-nums;
     }
 
-    .export-notice.progress .value { color: var(--blue); }
+    /* Reserve two lines for routine updates. A longer diagnostic can
+       still wrap without clipping the explanation. */
+    .export-last, .export-activity {
+      box-sizing: content-box;
+      min-height: 2lh;
+      padding: 1px 0;
+      text-wrap: balance;
+    }
+
+    .export-activity .msg {
+      font: inherit;
+      margin: 0;
+      padding: 0;
+      border: 0;
+      background: none;
+    }
+
+    .export-output .msg:is(.ok, .err, .warn) ~ * { display: none; }
+    .export-output .error { color: var(--red); }
+    .export-output .warning { color: var(--orange); }
+    .export-output small { display: inline; line-height: 1; }
+    .edf-grid small:empty { display: none; }
+    .export-progress { box-sizing: content-box; min-height: 2lh; }
+    .export-progress small { line-height: 16px; }
+
+    @container (max-width: 440px) {
+      .edf-grid .export-progress { min-height: 3lh; }
+      .edf-grid :is(.export-last, .export-details) label { max-width: 42%; }
+    }
+
+    @container (max-width: 320px) {
+      .edf-grid .card-toggle .label { font-size: 10px; letter-spacing: 0; }
+      .edf-grid .card-toggle .badge { padding-inline: 5px; }
+      .edf-grid .export-activity { min-height: 3lh; }
+      .edf-grid .export-progress { min-height: 4lh; }
+      .export-progress small { word-break: break-all; }
+    }
 
     .edf-grid .endpoint-config .row {
       flex-direction: column;

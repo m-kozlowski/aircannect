@@ -98,12 +98,12 @@
 
       .edf-grid > .card { padding: 14px; }
       .edf-grid .card-toggle { min-height: 36px; margin: -5px 0 0; }
-      .edf-grid .row { flex-flow: row wrap; gap: 4px 10px; }
-      .edf-grid .row .value { flex: 0 0 max-content; text-align: left; line-height: 1.35; }
+      .edf-grid > .card:first-child .row { flex-flow: row wrap; gap: 4px 10px; }
+      .edf-grid > .card:first-child .value { text-align: left; line-height: 1.35; }
 
       .edf-grid > .card > .btns {
         display: grid;
-        grid-template-columns: repeat(3, minmax(0, 1fr));
+        grid-template-columns: repeat(3, minmax(max-content, 1fr));
         gap: 7px;
       }
 
