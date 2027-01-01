@@ -168,7 +168,9 @@ def minify_html(html):
     def minify_css(match):
         css = match.group(1)
         css = re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL)
-        css = re.sub(r"\s*([{}:;,>+~])\s*", r"\1", css)
+        # A space before a pseudo-class such as :is() selects descendants.
+        css = re.sub(r"\s*([{};,>+~])\s*", r"\1", css)
+        css = re.sub(r":\s+", ":", css)
         css = re.sub(r";\}", "}", css)
         css = re.sub(r"\s+", " ", css).strip()
         return "<style>" + css + "</style>"
