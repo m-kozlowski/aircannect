@@ -915,17 +915,24 @@
 
         <section class="pane" id="p-config">
           <div class="card" data-backup-kind="config">
-            <h3 data-i18n="ui.device.config"></h3>
-            <div class="config-search">
-              <label id="configSearchLabel" for="configSearch" data-i18n="config.search.label"></label>
-              <input id="configSearch" type="search" role="combobox" autocomplete="off"
-                     aria-autocomplete="list" aria-expanded="false" aria-controls="configSearchResults"
-                     data-i18n-placeholder="config.search.hint" data-input-action="config.search">
-              <div id="configSearchPopup" hidden>
-                <div id="configSearchResults" role="listbox" aria-labelledby="configSearchLabel"></div>
-                <div id="configSearchEmpty" role="status" hidden data-i18n="config.search.empty"></div>
+            <div class="card-head">
+              <h3 id="configHeading" data-i18n="ui.device.config"></h3>
+              <div class="config-search">
+                <svg width="16" height="16" viewBox="0 0 16 16" stroke="currentColor" fill="none" aria-hidden="true">
+                  <circle cx="7" cy="7" r="5"></circle><path d="M11 11l4 4"></path>
+                </svg>
+                <label id="configSearchLabel" for="configSearch" data-i18n="config.search.label"></label>
+                <input id="configSearch" type="search" role="combobox" autocomplete="off" spellcheck="false"
+                       aria-autocomplete="list" aria-expanded="false" aria-controls="configSearchResults"
+                       data-i18n-placeholder="config.search.hint" data-input-action="config.search">
+                <div id="configSearchPopup" hidden>
+                  <div id="configSearchResults" role="listbox" aria-labelledby="configSearchLabel"></div>
+                  <div id="configSearchEmpty" role="status" hidden data-i18n="config.search.empty"></div>
+                </div>
               </div>
             </div>
+            <div id="configTabs" role="tablist" aria-labelledby="configHeading"></div>
+            <span id="configUnsaved" hidden data-i18n="config.unsaved"></span>
             <div id="configFields"></div>
             <div class="btns" data-backup-toolbar>
               <button class="btn primary" data-action="config.save" data-i18n="ui.save"></button>

@@ -252,6 +252,7 @@
           input.value = "UTC0";
           AirCANnect.i18n.text(input, AirCANnect.i18n.message("config.timezone_failed"), "title");
         }
+        input.dispatchEvent(new Event("input", {bubbles: true}));
       };
       wrapper.appendChild(detect);
 
@@ -314,6 +315,7 @@
       AirCANnect.i18n.text(world, AirCANnect.i18n.message("config.default"));
       world.onclick = () => {
         input.value = "01";
+        input.dispatchEvent(new Event("input", {bubbles: true}));
         AirCANnect.i18n.text(input, AirCANnect.i18n.message("config.worldwide_hint"), "title");
       };
       wrapper.appendChild(world);

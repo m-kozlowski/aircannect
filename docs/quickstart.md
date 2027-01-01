@@ -98,8 +98,7 @@ no pairing is required.
 AirMini is detected automatically and is supported over CAN only. Keep the
 AirMini app closed while AirCANnect is recording.
 
-For Bluetooth, pair from the setup wizard or the AS11 connection section of the
-Config tab:
+For Bluetooth, pair from the setup wizard or open **Config > Device > AS11 connection**.
 
 1. Select the **BLE** transport and save it, then select **Pair**.
 2. On the AirSense or AirCurve, open **More > myAir App** and select

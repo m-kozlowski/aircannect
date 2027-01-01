@@ -299,7 +299,7 @@
       timing.append(kind, time, count, unit);
       panel.append(action, enabledLabel, timing, weekdays, raw);
       const label = AirCANnect.i18n.message("config.field." + field.key + ".label", {}, field.label);
-      const row = AirCANnect.ui.row(label, panel);
+      const row = AirCANnect.ui.row(label, panel, field.key);
       row.classList.add("schedule-field");
       root.appendChild(row);
     }
@@ -421,7 +421,12 @@
       const rendered = AirCANnect.forms.decorate(field.key, control);
       const label = AirCANnect.i18n.message(
         "config.field." + field.key + ".label", {}, field.label || field.key);
-      root.appendChild(AirCANnect.ui.row(label, rendered, field.key));
+      const row = AirCANnect.ui.row(label, rendered, field.key);
+      if (root.closest("#configFields")) {
+        control.id = "config-" + field.key;
+        row.querySelector("label").htmlFor = control.id;
+      }
+      root.appendChild(row);
     }
 
     function as11BleStateLabel(data) {
@@ -445,6 +450,8 @@
 
       panel.dataset.snapshot = snapshot;
       panel.innerHTML = "";
+      panel.classList.toggle("pairing-idle", configFields.contains(panel) && !data.active && !data.error &&
+        !data.passkey_required && (!data.selected_address || data.selected_address === data.paired_address));
 
       const state = AirCANnect.ui.valueSpan(as11BleStateLabel(data));
       panel.appendChild(AirCANnect.ui.row(AirCANnect.i18n.message("pairing.ble"), state));
@@ -546,7 +553,15 @@
       message.classList.add("as11-ble-msg");
       AirCANnect.i18n.text(message, data.error ||
         (!data.enabled ? AirCANnect.i18n.message("pairing.enable") : ""));
-      panel.appendChild(message);
+      if (panel.classList.contains("pairing-idle") && !data.enabled) buttons.prepend(message);
+      else panel.appendChild(message);
+    }
+
+    function appendAs11BlePairing(root) {
+      const pairing = document.createElement("div");
+      pairing.className = "endpoint-config";
+      pairing.dataset.as11BlePairing = "true";
+      root.appendChild(pairing);
     }
 
     function as11BlePairingPanels() {
@@ -593,6 +608,11 @@
 
     function startAs11PairingFromDashboard() {
       AirCANnect.pages.show("config");
+      const pairing = configFields.querySelector("[data-as11-ble-pairing]");
+      if (pairing) {
+        showConfigTab(configTabs.find(tab => tab.panel.contains(pairing)));
+        pairing.closest("details").open = true;
+      }
       as11BleAction("pair");
     }
 
@@ -600,6 +620,137 @@
       if (!confirm(AirCANnect.i18n.t("pairing.forget_confirm"))) return;
       as11BleAction("forget");
     }
+
+    const configTabList = document.getElementById("configTabs");
+    const configFields = document.getElementById("configFields");
+    const configTabs = [];
+
+    function showConfigTab(active) {
+      for (const {button, panel} of configTabs) {
+        const selected = panel === active.panel;
+        panel.hidden = !selected;
+        button.tabIndex = selected ? 0 : -1;
+        button.setAttribute("aria-selected", String(selected));
+      }
+      AirCANnect.ui.clearMessage("configMsg");
+    }
+
+    configTabList.addEventListener("keydown", event => {
+      if (event.altKey || event.ctrlKey || event.metaKey) return;
+      const index = configTabs.findIndex(tab => tab.button === event.target);
+      const count = configTabs.length;
+      if (index < 0) return;
+
+      const next = {
+        ArrowLeft: (index + count - 1) % count,
+        ArrowRight: (index + 1) % count,
+        Home: 0, End: count - 1,
+      }[event.key];
+      if (next === undefined) return;
+
+      event.preventDefault();
+      showConfigTab(configTabs[next]);
+      configTabs[next].button.focus();
+    });
+
+    function addConfigSection(tab, section, title, fields = section.fields) {
+      if (!fields.length) return;
+      const wrapper = document.createElement("details");
+      wrapper.className = "config-section";
+      wrapper.open = true;
+
+      const heading = document.createElement("summary");
+      heading.className = "section-title";
+      AirCANnect.i18n.text(heading, title);
+      const root = document.createElement("div");
+      root.className = "config-section-fields";
+      wrapper.append(heading, root);
+      tab.panel.append(wrapper);
+      tab.sections.push({root, section, fields});
+    }
+
+    function createConfigTabs() {
+      const {message, text} = AirCANnect.i18n;
+      const layout = {
+        device: ["device", "as11", "time", "oximetry", "display", "keybindings", "ota"],
+        network: ["network", "access", "vpn"],
+        sync: ["smb", "nfs", "sleephq", "aerivue", "breathingroom"],
+        automation: ["schedule", "alerts"],
+        logging: ["logging"],
+      };
+      const labels = {sync: "ui.sync", automation: "config.automation"};
+
+      // Keep new schema groups visible until they have an explicit place.
+      const placed = Object.values(layout).flat();
+      for (const {id} of configSections) {
+        if (!placed.includes(id)) layout.device.push(id);
+      }
+
+      for (const [id, groups] of Object.entries(layout)) {
+        const button = document.createElement("button");
+        const panel = document.createElement("div");
+        const tab = {button, panel, sections: []};
+        for (const group of groups) {
+          const section = configSectionById[group];
+          if (!section) continue;
+
+          if (group === "logging") {
+            const syslog = [], file = [], levels = [];
+            for (const field of section.fields) {
+              if (field.key.startsWith("syslog_")) syslog.push(field);
+              else if (field.key.startsWith("file_log_")) file.push(field);
+              else levels.push(field);
+            }
+            addConfigSection(tab, section, message("config.field.syslog_en.label"), syslog);
+            addConfigSection(tab, section, message("config.field.file_log_en.label"), file);
+            addConfigSection(tab, section, message("config.log_levels"), levels);
+          } else {
+            const title = group === "device" ? message("config.general") :
+              group === "network" ? "Wi-Fi" : message("config.section." + group, {}, section.title);
+            addConfigSection(tab, section, title);
+          }
+        }
+        if (!tab.sections.length) continue;
+
+        button.id = "configTab-" + id;
+        button.type = "button";
+        button.setAttribute("role", "tab");
+        text(button, message(labels[id] || "config.section." + id));
+        panel.id = "configPanel-" + id;
+        panel.setAttribute("role", "tabpanel");
+        panel.setAttribute("aria-labelledby", button.id);
+        button.setAttribute("aria-controls", panel.id);
+        button.onclick = () => showConfigTab(tab);
+        configTabList.append(button);
+        configFields.append(panel);
+        configTabs.push(tab);
+      }
+      if (configTabs.length) showConfigTab(configTabs[0]);
+    }
+
+    function renderConfigTab(tab) {
+      for (const {root, section, fields} of tab.sections) {
+        root.replaceChildren();
+        fields.forEach(field => renderConfigField(root, section, field));
+
+        if (section.id === "as11") appendAs11BlePairing(root);
+        if (section.id === "vpn") renderWireguardImport(root);
+      }
+      tab.button.removeAttribute("aria-describedby");
+    }
+
+    function markConfigChanges(event) {
+      const row = event.target.closest(".config-section-fields > .row");
+      if (!row) return;
+      const changed = Object.keys(collectConfigChanges(row)).length > 0;
+      row.querySelector("label").classList.toggle("pending", changed);
+
+      const tab = configTabs.find(item => item.panel.contains(row));
+      if (tab.panel.querySelector(".pending")) tab.button.setAttribute("aria-describedby", "configUnsaved");
+      else tab.button.removeAttribute("aria-describedby");
+    }
+    configFields.addEventListener("input", markConfigChanges);
+    configFields.addEventListener("change", markConfigChanges);
 
     const searchInput = document.getElementById("configSearch");
     const searchPopup = document.getElementById("configSearchPopup");
@@ -611,32 +762,56 @@
       searchInput.removeAttribute("aria-activedescendant");
     }
 
+    function searchText(value) {
+      return value.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+        .replace(/ł/g, "l").replace(/oxym/g, "oxim").replace(/wi[\s‑-]?fi/g, "wifi");
+    }
+
     function renderConfigSearch() {
-      const query = searchInput.value.trim().toLowerCase();
+      const query = searchText(searchInput.value.trim()).replace(/^oxy$/, "oxi");
       searchResults.replaceChildren();
       closeConfigSearch();
       if (!query || document.activeElement !== searchInput) return;
 
-      const fields = document.getElementById("configFields");
-      for (const control of fields.querySelectorAll("[data-key], [data-keybindings]")) {
-        const key = control.dataset.key || control.dataset.keybindings;
-        const row = control.closest(".config-section-fields > .row");
-        const label = row.querySelector(":scope > label > span").textContent;
-        const section = row.closest("details");
-        const group = section.querySelector("summary").textContent;
-        if (![group, label, key].some(text => text.toLowerCase().includes(query))) continue;
+      const terms = query.split(/\s+/);
+      const matches = [];
+      for (const tab of configTabs) {
+        for (const {root, fields} of tab.sections) {
+          const section = root.parentElement;
+          const path = tab.button.textContent + " › " + section.querySelector("summary").textContent;
+          const category = searchText(path);
+          for (const {key, label} of fields) {
+            const name = AirCANnect.i18n.t("config.field." + key + ".label", {}, label || key);
+            const pairing = key === "as11_transport" ? AirCANnect.i18n.t("pairing.ble") : "";
+            const text = searchText([name, label, key, pairing].join(" "));
+            if (!terms.every(term => text.includes(term) || category.includes(term))) continue;
 
+            const rank = key === query ? 0 : searchText(name) === query ? 1 : text.includes(query) ? 2 : 3;
+            matches.push({tab, section, path, key, name, rank});
+          }
+        }
+      }
+
+      matches.sort((a, b) => a.rank - b.rank);
+      for (const {tab, section, path, key, name} of matches) {
         const result = document.createElement("button");
         result.type = "button";
         result.id = "configSearchOption-" + key;
         result.tabIndex = -1;
         result.setAttribute("role", "option");
         result.setAttribute("aria-selected", "false");
-        result.textContent = group + " › " + label + " · " + key;
+        const context = document.createElement("small");
+        context.textContent = path;
+        const code = document.createElement("span");
+        code.textContent = key;
+        result.append(context, name, code);
         result.onclick = () => {
           closeConfigSearch();
+          showConfigTab(tab);
           section.open = true;
-          const target = row.querySelector('input:enabled:not([type="hidden"]), select:enabled, button:enabled');
+          const control = section.querySelector('[data-key="' + key + '"], [data-keybindings="' + key + '"]');
+          const row = control.closest(".config-section-fields > .row");
+          const target = row.querySelector('input:enabled:not([type="hidden"], [hidden]), select:enabled, button:enabled');
           if (!target) row.tabIndex = -1;
           (target || row).focus({preventScroll: true});
           row.classList.add("config-search-target");
@@ -656,35 +831,8 @@
         await ensureConfigSchema();
         configData = await fetchConfigData();
 
-        const root = document.getElementById("configFields");
-        root.innerHTML = "";
-        configSections.forEach((section) => {
-          const wrapper = document.createElement("details");
-          wrapper.className = "config-section";
-          wrapper.open = section.id !== "logging" && (section.id !== "schedule" ||
-            section.fields.some(field => configData[field.key]));
-
-          const heading = document.createElement("summary");
-          heading.className = "section-title";
-          AirCANnect.i18n.text(heading, AirCANnect.i18n.message(
-            "config.section." + section.id, {}, section.title));
-          wrapper.appendChild(heading);
-
-          const fields = document.createElement("div");
-          fields.className = "config-section-fields";
-          wrapper.appendChild(fields);
-          root.appendChild(wrapper);
-
-          section.fields.forEach((field) =>
-            renderConfigField(fields, section, field));
-          if (section.id === "as11") {
-            const pairing = document.createElement("div");
-            pairing.className = "endpoint-config";
-            pairing.dataset.as11BlePairing = "true";
-            fields.appendChild(pairing);
-          }
-          if (section.id === "vpn") renderWireguardImport(fields);
-        });
+        if (!configTabs.length) createConfigTabs();
+        configTabs.forEach(renderConfigTab);
         renderConfigSearch();
         await loadAs11BlePairing(true);
       } catch (error) {
@@ -904,7 +1052,10 @@
           control.dispatchEvent(new Event("input", {bubbles: true}));
         });
         const modeControl = root.querySelector('[data-key="wg_mode"]');
-        if (modeControl && modeControl.value === "off") modeControl.value = "away";
+        if (modeControl && modeControl.value === "off") {
+          modeControl.value = "away";
+          modeControl.dispatchEvent(new Event("input", {bubbles: true}));
+        }
         const text = AirCANnect.i18n.message("wg.imported", {file: file.name, notes: parsed.notes.length ? AirCANnect.i18n.join([" (", AirCANnect.i18n.join(parsed.notes, "; "), ")"]) : ""});
         if (status) AirCANnect.i18n.text(status, text);
         AirCANnect.ui.message("configMsg", text, true, true);
@@ -1055,6 +1206,8 @@
         return false;
       }
 
+      const form = root.closest("#p-config");
+      if (form) form.inert = true;
       try {
         const update = await postConfigChanges(changes);
         await waitForConfigUpdate(update.revision, update.afterSerial);
@@ -1069,12 +1222,17 @@
       } catch (error) {
         AirCANnect.ui.message(messageId, AirCANnect.i18n.error(error), false);
         return false;
+      } finally {
+        if (form) form.inert = false;
       }
     }
 
     async function saveConfig() {
-      await saveConfigFields(document.getElementById("configFields"),
-        "configMsg", loadConfig);
+      const tab = configTabs.find(item => !item.panel.hidden);
+      if (!tab || !await saveConfigFields(tab.panel, "configMsg")) return;
+
+      renderConfigTab(tab);
+      if (tab.panel.querySelector("[data-as11-ble-pairing]")) await loadAs11BlePairing(true);
     }
 
     function exportConfigPanel(section, prefix) {
@@ -1289,10 +1447,7 @@
         transport.addEventListener("change", onboardingApplyAs11Transport);
       }
 
-      const pairing = document.createElement("div");
-      pairing.className = "endpoint-config";
-      pairing.dataset.as11BlePairing = "true";
-      root.appendChild(pairing);
+      appendAs11BlePairing(root);
       await loadAs11BlePairing(true);
     }
 
@@ -1679,7 +1834,7 @@
       if (searchPopup.hidden) renderConfigSearch();
     });
     searchInput.addEventListener("blur", closeConfigSearch);
-    document.getElementById("configFields").addEventListener("focusout", event => {
+    configFields.addEventListener("focusout", event => {
       const row = event.target.closest(".config-search-target");
       if (row && !row.contains(event.relatedTarget)) row.classList.remove("config-search-target");
     });

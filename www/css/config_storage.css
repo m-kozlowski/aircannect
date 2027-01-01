@@ -1,16 +1,32 @@
+    #p-config { container-type: inline-size; }
+    #p-config .card-head h3 { margin: 0; }
+
     .config-search {
       position: relative;
+      width: min(53%, 430px);
     }
+
+    .config-search svg, #configSearchLabel {
+      position: absolute;
+      top: 50%;
+      transform: translateY(-50%);
+      pointer-events: none;
+      color: var(--muted);
+    }
+
+    .config-search svg { left: 11px; }
+    #configSearchLabel { left: 34px; font-size: 14px; clip-path: inset(50%); }
 
     #configSearch {
       display: block;
       width: 100%;
-      margin-top: 4px;
+      padding-left: 34px;
     }
 
     #configSearchPopup {
       position: absolute;
-      inset: calc(100% + 4px) 0 auto;
+      inset: 100% 0 auto;
+      margin-top: 4px;
       z-index: 4;
       max-height: min(35vh, 20rem);
       overflow-y: auto;
@@ -36,7 +52,14 @@
       color: var(--text);
       cursor: pointer;
       font: inherit;
+      font-size: 13px;
+      line-height: 1.45;
+      font-weight: 600;
+      overflow-wrap: anywhere;
     }
+
+    #configSearchResults small { display: block; color: var(--blue); font-size: 11px; font-weight: 400; }
+    #configSearchResults span { margin-left: 8px; color: var(--muted); font-size: 12px; font-weight: 400; }
 
     #configSearchResults button:hover, #configSearchResults [aria-selected="true"] {
       background: var(--panel);
@@ -50,6 +73,90 @@
       border-radius: 4px;
     }
 
+    #configTabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 3px;
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      padding: 3px;
+    }
+
+    #configTabs:empty { display: none; }
+    #configTabs button {
+      position: relative;
+      flex: 1 1 0;
+      min-height: 35px;
+      padding: 6px;
+      border: none;
+      border-radius: 4px;
+      background: transparent;
+      color: #b9c3d1;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    #configTabs [aria-selected="false"]:hover { background: var(--panel); }
+    #configTabs [aria-selected="true"] {
+      color: var(--accent);
+      background: color-mix(in srgb, var(--accent) 15%, var(--bg));
+      box-shadow: inset 0 -2px var(--accent);
+    }
+
+    #configTabs [aria-describedby]::after,
+    .config-section:has(.pending) > summary::after {
+      content: "";
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--orange);
+    }
+
+    #configTabs [aria-describedby]::after { position: absolute; top: 4px; right: 4px; }
+    #configFields { --control-width: clamp(238px, 32cqi, 310px); margin: 4px 0; }
+    .config-section { border-bottom: 1px solid var(--line); }
+    .config-section-fields { padding-bottom: 12px; }
+    .config-section-fields > .row { padding-block: 7px; }
+    .config-section-fields > .row:first-child { padding-top: 2px; }
+    .config-section-fields > .row > label.pending { border-left: 3px solid var(--orange); padding-left: 7px; }
+    .config-section-fields > .row > :is(input, select), .config-section-fields .keybindings-config .row select {
+      width: var(--control-width);
+      min-width: 0;
+      max-width: 52%;
+    }
+
+    #configFields .config-helper { width: 100%; min-width: 0; max-width: 660px; }
+    #configFields .config-helper input { min-width: 0; }
+    #configFields .config-helper select { min-width: 80px; max-width: 100%; }
+    #configFields .keybinding-add { margin-left: auto; }
+    #configFields .schedule-rule { justify-content: flex-end; }
+    #configFields .config-helper select:has(+ [data-key=update_url]),
+    #configFields .schedule-rule > select { width: var(--control-width); }
+    #configFields .schedule-rule:has(> label input:disabled) > :not(select) { display: none; }
+
+    #configFields .pairing-idle, #configFields .pairing-idle .row {
+      display: flex;
+      align-items: center;
+      flex-flow: row wrap;
+      gap: 8px 12px;
+    }
+
+    #configFields .pairing-idle { margin-top: 0; }
+    #configFields .pairing-idle .row { border: 0; padding: 0; }
+    #configFields .pairing-idle .row + .row label { display: none; }
+    #configFields .pairing-idle .row + .row .value { background: var(--surface); padding: 2px 6px; border-radius: 4px; }
+    #configFields .pairing-idle .btns { margin: 0 0 0 auto; align-items: center; }
+    #configFields .pairing-idle .btn:disabled { opacity: .45; }
+    #configFields .pairing-idle .as11-ble-msg:not(.err):not(:empty) {
+      display: block;
+      padding: 0;
+      margin: 0;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
     .section-title {
       font-size: 13px;
       color: var(--blue);
@@ -58,6 +165,14 @@
     }
 
     details.config-section > summary.section-title {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-height: 44px;
+      margin: 0;
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: .4px;
       cursor: pointer;
       list-style: none;
       user-select: none;
@@ -68,14 +183,46 @@
     }
 
     details.config-section > summary.section-title::before {
-      content: ">";
-      display: inline-block;
-      width: 14px;
-      color: var(--muted);
+      content: "";
+      width: 6px;
+      height: 6px;
+      margin: 0 2px 0 1px;
+      border: solid currentColor;
+      border-width: 0 1px 1px 0;
+      transform: rotate(-45deg);
     }
 
     details.config-section[open] > summary.section-title::before {
-      content: "v";
+      transform: rotate(45deg);
+      margin-top: -3px;
+    }
+
+    @container (max-width: 620px) {
+      #p-config .card { padding: 14px; }
+      #p-config .card-head { display: block; }
+      .config-search { width: 100%; margin-top: 12px; }
+      .config-search:has(:placeholder-shown) #configSearchLabel { clip-path: none; }
+      #configSearch::placeholder { color: transparent; }
+      #configTabs button { flex-basis: 26%; font-size: 12px; padding-inline: 2px; }
+      #configTabs button:nth-child(n+4) { flex-basis: 44%; }
+      #configTabs:lang(pl) button:nth-child(2) { flex-basis: 16%; }
+      #configTabs:lang(pl) button:nth-child(3) { flex-basis: 36%; }
+    }
+
+    @container (max-width: 728px) {
+      #configFields { --control-width: 100%; }
+      #configFields .row { flex-direction: column; align-items: stretch; gap: 8px; }
+      #configFields .schedule-field { grid-template-columns: minmax(0, 1fr); }
+      #configFields .schedule-rule { justify-content: flex-start; }
+      #configFields .row > :is(input, select), #configFields .config-helper > * { width: 100%; max-width: 100%; }
+      #configFields .config-helper { max-width: none; }
+      #configFields .config-helper input { flex-basis: 100%; }
+      #configFields .pairing-idle .btns { margin-left: 0; }
+    }
+
+    @media (pointer: coarse) {
+      #configTabs button, #p-config :is(.btn, select, input:not([type=checkbox])) { min-height: 44px; }
+      #p-config :is(input, select) { font-size: 16px; }
     }
 
     .onboarding {
